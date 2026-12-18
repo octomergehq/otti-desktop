@@ -1,0 +1,243 @@
+# Otti Desktop
+
+Otti Desktop is a desktop app for Octomerge on macOS, Windows and Linux. It shows your server's
+web app in a window of its own, keeps an icon in the tray (the menu bar on macOS) with what needs
+you, notifies you when a chat asks you something, and runs this computer's worker and browser for
+you, so one download gets everything going.
+
+- **The web app** of the server you sign in to, in the app's own window: the same chats, New Chat,
+  Settings and everything else, always at the server's own version. Inside the app it adds what
+  only the app can do: **Start worker on this computer** and **Start browser on this computer** in
+  the worker and browser menus, and Settings → **This computer**.
+- **A tray icon** with the count of chats that need you, a menu of them, and your worker's and
+  browser's status with Start and Stop.
+- **Notifications** when a chat asks you something, even while the window is closed.
+- **This computer's clients:** the app installs and runs `otti-worker` and `otti-browser` for the
+  server you are signed in to, and keeps them updating themselves. Otti Connect can run the same
+  way.
+- **Keyboard shortcuts** and a deep link (`otti-desktop://session/<id>`).
+
+## Install
+
+Download the build for your computer from the release (see [Releases and updates](#releases-and-updates))
+and open it:
+
+| Platform | Files |
+| --- | --- |
+| macOS 13 or later (Apple silicon and Intel) | `.dmg`, or `.zip` |
+| Windows 10 or later (x64) | `-setup-x64.exe` installer, or `.zip` |
+| Linux (x64 and arm64) | `.AppImage`, `.deb`, or `.tar.gz` |
+
+- **macOS:** the app is signed with a Developer ID and notarized by Apple: it opens without a warning.
+  Notifications on macOS need such a signed build: macOS refuses the notifications of an unsigned
+  build, such as one you build from source yourself ("UNErrorDomain error 1" in the app's log). The
+  dock badge and the tray's count work either way.
+- **Windows:** builds aren't code-signed yet, so SmartScreen shows "Windows protected your PC" when
+  you open the installer. Choose **More info**, then **Run anyway**.
+- **Check your download** against the release's `SHA256SUMS`: `sha256sum -c SHA256SUMS
+  --ignore-missing` on Linux, `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS, or compare
+  `Get-FileHash <file>` with its line on Windows.
+- **Linux:** on distributions that restrict unprivileged user namespaces (Ubuntu 24.04 and later),
+  Chromium's sandbox needs the AppArmor profile the `.deb` installs; the `.tar.gz` doesn't install
+  it, so prefer the `.deb` there, or start it with `--no-sandbox` (the AppImage adds that flag
+  itself when it must).
+
+Open the app and choose **Sign in with your browser**: it signs in to Octomerge
+(`https://octomerge.dev`). Your browser opens the approval page, where you approve the sign-in; the
+app never asks for your password itself, and its window never holds a web session. The sign-in is
+saved in the computer's shared otti configuration
+(`~/.config/r5d/r5dctl/config.json`), which `otti`, `otti-worker` and `otti-browser` on the same
+computer use too: if one of them is signed in already, the app uses that sign-in.
+
+### Another server
+
+The app connects to `https://octomerge.dev` until you choose another server, such as your own
+installation or a test deployment. To choose one:
+
+- on the sign-in screen, or on the app's own page when a server can't be shown, hold the Otti logo
+  for a moment (click and hold, touch and hold, or focus it with Tab and hold Enter or Space);
+- or choose **Change Server…** in the app menu on macOS, or in the File menu on Windows and Linux
+  (press Alt to show the menu bar);
+- or, signed in, choose **Change server…** next to the server in Settings → This computer.
+
+Each opens the server picker: Octomerge and the servers this computer used, and a field for another
+server's `https://` address (plain `http://` only for `localhost`). The app then shows that server's
+web app, signed in or not: sign-ins are kept per server, and the app remembers the server you chose.
+
+Closing the window keeps the app running in the tray. Quit it from the tray's menu; quitting stops
+the worker and browser the app started. Signing out asks first: it signs out `otti`, `otti-worker`
+and `otti-browser` on the computer too, since they share the sign-in. A sign-in made with a device
+code is revoked; an API key is only forgotten on this computer, since you may use it elsewhere too
+(revoke it in the web app's Settings → CLI & API).
+
+## What the clients need
+
+The app gets what the clients run on. If the computer has no [Bun](https://bun.sh) 1.4 or newer,
+it downloads Bun's official release for your platform from Bun's GitHub releases; if it has no
+[Node.js](https://nodejs.org) 20 or newer, which the worker's terminals, its automatic updates
+(npm) and Otti Connect's agents use, it downloads the official Node.js LTS release from
+nodejs.org. It checks each download against the checksum the app pins and the one the project
+publishes, and keeps it in the app's own data folder. It installs the clients at the version your
+server expects, from the server's package registry, into the app's data folder too, and starts
+them with your computer's default state folders, so starting them by hand later finds the same
+worker and browser.
+
+- The worker uses Git 2.42 or newer: install Git if your computer doesn't have it.
+- The browser needs Google Chrome.
+- On Windows, the computer connects as a remote: a worker with a workspace runs in WSL2.
+
+Each client's output is in the app's logs folder and in Settings → This computer. To make the app use
+its own Bun and Node.js even when the computer has them, start it with `OTTI_DESKTOP_OWN_RUNTIMES=1`.
+
+### One worker per computer
+
+Otti Desktop runs one worker per computer. A worker that already runs on the computer is that
+computer's worker, whether the app started it or something else did (you, by hand; a service; an
+earlier install), and whichever server it serves. The app finds it two ways: by the locks a running
+worker keeps in its state folder under the default root (`~/.local/share/r5d`, or
+`OTTI_WORKER_ROOT` when the app's environment sets it), and in the server's list of your workers,
+where a connected worker or remote with this computer's name and platform counts. It looks when you
+sign in, when you change servers, every 30 seconds, and when a worker menu or Settings opens.
+
+While such a worker runs:
+
+- the app shows it as this computer's worker: "Worker <label> runs on this computer (started
+  outside the app)", in the worker menus, Settings → This computer and the tray, and marks it
+  "this computer" in the lists of workers;
+- Start worker isn't offered, and a start (from the tray, at launch, or through the app's bridge)
+  is refused with that worker's status and why;
+- quitting the app leaves it running: the app stops only what it started.
+
+To have the app run the worker instead, stop that one (Ctrl+C where it runs, or its service). Start
+worker comes back once the app sees it gone.
+
+## Build from source
+
+You need [Bun](https://bun.sh) 1.3 or newer.
+
+```sh
+bun install
+bun run dev            # build and run a development build; edits rebuild and reload
+bun run build          # build dist/ (main process, preload and the shell page)
+bun run dist:linux     # AppImage, .deb and .tar.gz in release/
+bun run dist:win       # NSIS installer and .zip (x64)
+bun run dist:mac       # .dmg and .zip for arm64 and x64 (run on a Mac)
+bun run typecheck
+```
+
+If Bun skipped Electron's download during `bun install`, `bun run dev` downloads it, or run
+`node node_modules/electron/install.js`. `bun run icons` regenerates the icons in `assets/` from
+the mark (it needs `@napi-rs/canvas`).
+
+The app signs in and reads the machine's otti configuration with `@ricsam/r5d-api`, the API client
+that `otti`, `otti-worker` and `otti-browser` use, so all of them share one sign-in. It is a released
+package, installed from Octomerge's npm registry (`https://npm.octomerge.dev`, as `.npmrc` says), and
+its source is `packages/r5d-api` in [octomergehq/otti](https://github.com/octomergehq/otti).
+
+Packages land in `release/` as `otti-desktop-<version>-<os>-<arch>.<ext>`. Build each platform's
+packages on that platform: a Windows package built on macOS or Linux without Wine keeps
+Electron's icon and version information in its executable, and macOS packages need a Mac.
+
+The layout:
+
+| Path | What it is |
+| --- | --- |
+| `src/main/` | The main process: the windows, sign-in, how the page's requests get the sign-in (`ui-session.ts`), the UI host for a local UI (`ui-host.ts`), the clients, the tray and menus |
+| `src/preload/` | The preload script, which exposes the bridge as `window.otti` |
+| `src/shared/bridge.ts` | The bridge: every call and event between the page and the main process |
+| `src/shell/` | The app's own small page: the server picker, and when the server's web app can't be shown |
+| `build.ts` | The build (Bun) |
+| `electron-builder.yml` | Packaging |
+
+## Builds, forks and updates
+
+The window shows the web app of the server you are signed in to, loaded from the server itself, so
+the app always shows the server's own version. `OTTI_DESKTOP_BUILD` at build time decides what
+else a build does:
+
+- **Official builds** (`OTTI_DESKTOP_BUILD=official`, made by the project's release process) always
+  show the server's web app, and update themselves (below).
+- **Fork builds** (the default for any build from source) show the server's web app too, or a UI
+  you choose in Settings → This computer → UI source: a folder with `index.html` (your own build of
+  the web app), an `http://localhost` development server, or another server's `https://` web app.
+  The app serves such a UI on this computer and passes its API requests to your server with the
+  sign-in (see [Security](#security)). Fork builds never update themselves.
+- **Development builds** (`bun run dev`) behave like fork builds, with developer tools.
+
+The app's own small page appears only for the server picker, when the server can't be reached (the
+app tries again by itself), when its address now redirects elsewhere, or when its web app doesn't
+start in the app (a server older than the app). Fork and development builds connect to
+`https://octomerge.dev` at first too, and offer the same server picker.
+
+## Releases and updates
+
+Official releases are published at `https://downloads.octomerge.dev/otti-desktop/<version>/`: the
+packages above, the files the app updates from (`latest*.yml` and `.blockmap` files), `SHA256SUMS`,
+and `release.json`, which names the version, the source revision it was built from, every file with
+its size and SHA-256, and each platform's signing. A published release never changes.
+`https://downloads.octomerge.dev/otti-desktop/stable/release.json` names the newest one.
+
+Official builds check that stable channel when they start and every four hours (Settings → This
+computer → **Check now** checks at once):
+
+- **Installed from the `.dmg` or `.zip` on macOS, with the Windows installer, or as an AppImage**,
+  the app downloads the new version in the background and offers **Restart to update** in the
+  tray's menu, a notification and Settings → This computer. On macOS a downloaded update also installs when
+  you quit the app.
+- **Installed from a `.deb`, a `.tar.gz` or the Windows `.zip`**, the app says that a new version
+  is available and links its download.
+
+What the app checks: it updates only from the https channel built into it, and only from files in
+the new version's own folder; every download must match the SHA-512 the channel gives. On macOS it
+installs only an update signed by the same Developer ID as the running app; on Windows, once builds
+are signed, only an installer signed by the same publisher. Builds from source never update.
+
+To build releases yourself, `scripts/dist.ts` signs when the environment provides electron-builder's
+signing variables (documented in the script), and `OTTI_DESKTOP_UPDATE_TEST_FEED` lets a build from
+source update from a feed on your own computer, for testing.
+
+## Security
+
+- The sign-in's token stays in the app's main process. The web app calls its API as in a browser,
+  and the app adds the token on the way out, only to requests that the main frame of the app's own
+  window makes to your server's API (`/api/`, and `/preview-api/` for the images and previews the
+  API serves). Iframes in the page (such as an MCP App's sandbox, or an embed), other sites and
+  pages the app doesn't trust never get it. The page can't read it: no cookie, storage, answer or
+  bridge call holds it.
+- The window holds no web session: it sends no cookies to the server and keeps none it sets.
+- The window runs with context isolation and the sandbox, without Node integration. Its preload
+  exposes only the bridge (`src/shared/bridge.ts`), in the main frame only, and the main process
+  answers bridge calls only from the main frame of the app's own window showing the server's web
+  app (or the local UI, or the app's own page). Switching servers withdraws the bridge and the
+  sign-in from the page before anything else.
+- The window can't navigate away from the server's web app: other links open in your browser
+  (http and https only), an iframe can't move the window, and only the web app itself opens its
+  own pages in another app window. Permission requests (camera, location, …) are denied; the web
+  app may only copy to the clipboard and show a video full screen.
+- A local UI (fork builds) is served on `127.0.0.1` at a random port. It answers only requests that
+  carry a random key made when the app starts, which the app adds to its own window's requests:
+  other programs on the computer and pages in your browser are refused. It checks the Host header,
+  sends no CORS headers and passes no cookies on.
+- Sign-in happens in your browser, never in the app's window. What only a browser session may do
+  (such as signing out of browser sessions or deleting the account) opens in your browser.
+- The app can only reveal local files in their folder, never open them. Downloads go to your
+  Downloads folder.
+- A server can't start software on this computer by itself: the first time it starts a client, the
+  app asks in a native dialog (again when its registry or packages change), and Settings can
+  withdraw it. Installs download each package from the registry's own origin, check its SHA-512
+  against what the server states (the working packages also against the release's source revision)
+  and run no package scripts, except a rebuild of the worker's terminal library when its prebuilt
+  binary doesn't load on the computer. The front doors' digests are what the server reads from its registry,
+  so they are as trustworthy as that registry, as with any npm install of them.
+- Servers must be https (plain http only for localhost).
+- Official releases also lock Electron's fuses (no `NODE_OPTIONS` or `--inspect`, the app only from
+  its integrity-checked archive). Cookie encryption stays off: the window keeps no cookies, and on
+  macOS it would ask the keychain on the first request.
+
+## License
+
+MIT License: see [LICENSE](LICENSE). The Octomerge and Otti names and logos are trademarks that the
+license doesn't grant.
+
+Otti Desktop's packaged builds include Electron (MIT License) and Chromium, whose licenses ship with
+them, and the open-source libraries its build bundles, under their own licenses.

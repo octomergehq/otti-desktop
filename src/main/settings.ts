@@ -1,0 +1,127 @@
+import fs from "node:fs";
+import path from "node:path";
+import { app } from "electron";
+import type { LocalClientKind, UiSource } from "../shared/bridge";
+import { DEFAULT_SERVER } from "../shared/servers";
+import { normalizeServerOrigin } from "./http";
+
+/** What the app remembers between runs: <userData>/settings.json. Nothing secret lives here;
+ * the sign-in stays in the machine's shared otti configuration. */
+export interface StoredSettings {
+  /** The connected server's origin: DEFAULT_SERVER until the person chooses another. */
+  server: string;
+  recentServers: string[];
+  /** Where a build from source takes its UI; official builds always show the server's web app. */
+  ui: UiSource;
+  window: { x?: number; y?: number; width: number; height: number; maximized: boolean } | null;
+  /** Per server origin: the clients to start whenever the app starts. */
+  autoStart: Record<string, Partial<Record<LocalClientKind, boolean>>>;
+  /** Per server origin: the worker label last used. */
+  workerLabels: Record<string, string>;
+  /** Per server origin: who the sign-in was the last time the server answered (no secrets), so the
+   * app shows the person as signed in while the server is out of reach. */
+  knownAccounts: Record<string, unknown>;
+  /** Per server origin: the registry and packages the person allowed it to install and run here. */
+  clientConsent: Record<string, { registry: string; packages: string[] }>;
+  openAtLogin: boolean;
+  notifyQuestions: boolean;
+  badge: boolean;
+  /** The one-time hint that closing the window keeps the app in the tray. */
+  trayHintShown: boolean;
+  /** The newest app version a notification announced (each version is announced once). */
+  updateNotified: string | null;
+}
+
+const defaults = (): StoredSettings => ({
+  server: DEFAULT_SERVER,
+  recentServers: [],
+  ui: { source: "server", local: null },
+  window: null,
+  autoStart: {},
+  workerLabels: {},
+  knownAccounts: {},
+  clientConsent: {},
+  openAtLogin: false,
+  notifyQuestions: true,
+  badge: true,
+  trayHintShown: false,
+  updateNotified: null,
+});
+
+function settingsFile(): string {
+  return path.join(app.getPath("userData"), "settings.json");
+}
+
+let cached: StoredSettings | null = null;
+
+/** A stored server: an origin as the server picker saves it; anything else (none, or a file edited by hand) is the
+ * default server. */
+function storedServer(value: unknown): string {
+  if (typeof value !== "string") return DEFAULT_SERVER;
+  try {
+    return normalizeServerOrigin(value) === value ? value : DEFAULT_SERVER;
+  } catch {
+    return DEFAULT_SERVER;
+  }
+}
+
+function sanitize(value: unknown): StoredSettings {
+  const base = defaults();
+  if (!value || typeof value !== "object") return base;
+  const raw = value as Partial<StoredSettings>;
+  const ui = raw.ui && typeof raw.ui === "object" ? raw.ui : base.ui;
+  return {
+    server: storedServer(raw.server),
+    recentServers: Array.isArray(raw.recentServers) ? raw.recentServers.filter((item): item is string => typeof item === "string").slice(0, 10) : [],
+    ui: {
+      source: ui.source === "local" ? "local" : "server",
+      local: typeof ui.local === "string" ? ui.local : null,
+    },
+    window:
+      raw.window && typeof raw.window === "object" && typeof raw.window.width === "number" && typeof raw.window.height === "number"
+        ? {
+            width: raw.window.width,
+            height: raw.window.height,
+            maximized: raw.window.maximized === true,
+            ...(typeof raw.window.x === "number" ? { x: raw.window.x } : {}),
+            ...(typeof raw.window.y === "number" ? { y: raw.window.y } : {}),
+          }
+        : null,
+    autoStart: raw.autoStart && typeof raw.autoStart === "object" ? raw.autoStart : {},
+    workerLabels: raw.workerLabels && typeof raw.workerLabels === "object" ? raw.workerLabels : {},
+    knownAccounts: raw.knownAccounts && typeof raw.knownAccounts === "object" ? raw.knownAccounts : {},
+    clientConsent: raw.clientConsent && typeof raw.clientConsent === "object" ? raw.clientConsent : {},
+    openAtLogin: raw.openAtLogin === true,
+    notifyQuestions: raw.notifyQuestions !== false,
+    badge: raw.badge !== false,
+    trayHintShown: raw.trayHintShown === true,
+    updateNotified: typeof raw.updateNotified === "string" && raw.updateNotified.length <= 50 ? raw.updateNotified : null,
+  };
+}
+
+export function settings(): StoredSettings {
+  if (cached) return cached;
+  try {
+    cached = sanitize(JSON.parse(fs.readFileSync(settingsFile(), "utf8")));
+  } catch {
+    cached = defaults();
+  }
+  return cached;
+}
+
+/** Changes the settings and saves them at once (atomically: a temporary file renamed into place). */
+export function updateSettings(change: (current: StoredSettings) => void): StoredSettings {
+  const next = structuredClone(settings());
+  change(next);
+  cached = next;
+  const file = settingsFile();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const temporary = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } catch {
+    // The app keeps working with the settings in memory.
+  }
+  return next;
+}

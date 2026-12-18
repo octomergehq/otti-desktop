@@ -1,0 +1,334 @@
+import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import { app } from "electron";
+import { AppImageUpdater, MacUpdater, NsisUpdater, type AppUpdater, type ProgressInfo, type UpdateInfo } from "electron-updater";
+import type { UpdateStatus } from "../shared/bridge";
+import { compareVersions, isLoopbackHttp, isReleaseVersion, parseReleaseManifest, RELEASE_MANIFEST, RELEASES_BASE, releaseDownload, releaseFileUrl, type InstallKind } from "../shared/releases";
+import { appVersion, isOfficial, UPDATE_FEED, UPDATE_RELEASES_BASE } from "./build-info";
+import { describeError, requestJson } from "./http";
+import { log } from "./log";
+
+/**
+ * The app's own updates. Forks and development builds never update. Official builds check the
+ * stable channel (`STABLE_CHANNEL`, an https feed built into the app, never one a server or a
+ * setting names) when the app starts and every four hours:
+ *
+ * - **automatic**, where the app can replace itself: electron-updater downloads the new version in
+ *   the background, and it installs on Restart to update (the tray, Settings → About, the window's
+ *   notice). macOS also installs it when the app quits. Squirrel.Mac installs only an update signed
+ *   by the same Developer ID as the running app; on Windows the installer's signature is checked
+ *   against the publisher name the build was signed with (its app-update.yml), once builds are
+ *   signed; an AppImage is checked against the feed's SHA-512.
+ * - **manual**, where it can't (a .deb or .tar.gz on Linux, the Windows .zip, an unsigned Mac build
+ *   or one run from a disk image): the app only says that a newer version exists, with the
+ *   download that fits how it was installed.
+ *
+ * Every file a check names must be in the new version's own folder of the releases, or nothing is
+ * downloaded. The release's manifest (`release.json`, in the channel) says which version is newest
+ * and which file to download by hand.
+ */
+
+const CHECK_EVERY_MS = 4 * 60 * 60_000;
+const FIRST_CHECK_AFTER_MS = 15_000;
+/** Checks the person asks for (Settings → About) wait this long after the last one. */
+const ASKED_CHECK_GAP_MS = 30_000;
+
+type Mode = { mode: "automatic" | "manual" | "none"; reason: string | null; install: InstallKind | null };
+
+type UpdateEvents = {
+  status: [UpdateStatus];
+  /** A downloaded version is ready to install (automatic). */
+  ready: [string];
+  /** A newer version exists that the person installs by hand (manual). */
+  available: [string];
+};
+
+export class Updates extends EventEmitter<UpdateEvents> {
+  private mode: Mode = UPDATE_FEED ? { mode: "manual", reason: null, install: null } : { mode: "none", reason: "Builds from source don't update themselves.", install: null };
+  private modeKnown: Promise<Mode> | null = null;
+  private updater: AppUpdater | null = null;
+  private state: NonNullable<UpdateStatus["state"]> = "idle";
+  private progress: number | null = null;
+  private ready: string | null = null;
+  private error: string | null = null;
+  private checkedAt: string | null = null;
+  /** What the feed said at its last answer. */
+  private feed: { latest: string | null; downloadUrl: string | null } = { latest: null, downloadUrl: null };
+  /** What the connected server says (its bootstrap): used only until the feed answers. */
+  private server: { latest: string | null; downloadUrl: string | null } = { latest: null, downloadUrl: null };
+  private checking: Promise<UpdateStatus> | null = null;
+  private lastCheck = 0;
+  private timer: NodeJS.Timeout | null = null;
+
+  /** Starts checking: soon after the app starts, then every four hours (also after the computer sleeps). */
+  start(): void {
+    if (!UPDATE_FEED || this.timer) return;
+    log.info(`Updates: checking ${UPDATE_FEED}${isOfficial ? "" : " (a test feed)"}`);
+    setTimeout(() => void this.check(), FIRST_CHECK_AFTER_MS);
+    this.timer = setInterval(() => {
+      if (Date.now() - this.lastCheck >= CHECK_EVERY_MS) void this.check();
+    }, 30 * 60_000);
+  }
+
+  /** Checks now, unless a check is running (its result) or the person asked less than 30 s ago. */
+  async checkNow(): Promise<UpdateStatus> {
+    if (!UPDATE_FEED) return this.status();
+    if (this.checking) return this.checking;
+    if (Date.now() - this.lastCheck < ASKED_CHECK_GAP_MS) return this.status();
+    return this.check();
+  }
+
+  /** The connected server's word on the newest version (its bootstrap), for until the feed answers. */
+  serverSays(latest: string | null, downloadUrl: string | null): void {
+    this.server = { latest: latest && isReleaseVersion(latest) ? latest : null, downloadUrl };
+    this.changed();
+  }
+
+  status(): UpdateStatus {
+    const answered = this.checkedAt !== null;
+    const latest = answered ? this.feed.latest : this.server.latest;
+    return {
+      checks: UPDATE_FEED !== null,
+      current: appVersion(),
+      latest,
+      available: !!latest && compareVersions(latest, appVersion()) > 0,
+      downloadUrl: answered ? this.feed.downloadUrl : this.server.downloadUrl,
+      mode: this.mode.mode,
+      modeReason: this.mode.reason,
+      state: this.state,
+      progress: this.state === "downloading" ? this.progress : null,
+      ready: this.ready,
+      checkedAt: this.checkedAt,
+      error: this.error,
+    };
+  }
+
+  /** Restarts into the downloaded version: `beforeQuit` stops what the app runs first. */
+  async install(beforeQuit: () => Promise<void>): Promise<void> {
+    const updater = this.updater;
+    if (!updater || this.state !== "ready" || !this.ready) throw new Error("No update is ready to install.");
+    log.info(`Updates: restarting to install ${this.ready}`);
+    await beforeQuit();
+    // macOS: Squirrel.Mac replaces the app once it quits, then opens it. Elsewhere the installer (or
+    // the AppImage) runs without asking and starts the app again.
+    if (process.platform === "darwin") updater.quitAndInstall();
+    else updater.quitAndInstall(true, true);
+  }
+
+  private check(): Promise<UpdateStatus> {
+    this.checking ??= this.runCheck().finally(() => {
+      this.checking = null;
+    });
+    return this.checking;
+  }
+
+  private async runCheck(): Promise<UpdateStatus> {
+    this.lastCheck = Date.now();
+    const mode = await (this.modeKnown ??= detectMode().then((value) => {
+      this.mode = value;
+      log.info(`Updates: ${value.mode}${value.reason ? ` (${value.reason})` : ""}`);
+      return value;
+    }));
+    if (mode.mode === "none") return this.status();
+    if (this.state !== "downloading") this.setState("checking");
+    this.error = null;
+    try {
+      const release = await readRelease(mode.install);
+      this.feed = release;
+      this.checkedAt = new Date().toISOString();
+      if (mode.mode === "automatic") await this.checkFeed();
+      else {
+        this.setState("idle");
+        if (release.latest && compareVersions(release.latest, appVersion()) > 0) this.emit("available", release.latest);
+      }
+    } catch (error) {
+      this.error = describeUpdateError(error);
+      log.warn("Updates: the check failed:", this.error);
+      if (this.state === "checking") this.setState(this.ready ? "ready" : "error");
+    }
+    this.changed();
+    return this.status();
+  }
+
+  /** electron-updater's check and download (automatic mode). */
+  private async checkFeed(): Promise<void> {
+    const updater = (this.updater ??= this.createUpdater());
+    const result = await updater.checkForUpdates();
+    const info = result?.updateInfo ?? null;
+    if (!result || !info) {
+      if (this.state === "checking") this.setState(this.ready ? "ready" : "idle");
+      return;
+    }
+    if (isReleaseVersion(info.version) && compareVersions(info.version, this.feed.latest ?? "0.0.0") > 0) this.feed = { ...this.feed, latest: info.version };
+    // A download under way goes on; its end sets the state.
+    if (this.state === "downloading") return;
+    if (!result.isUpdateAvailable || this.ready === info.version) {
+      this.setState(this.ready ? "ready" : "idle");
+      return;
+    }
+    const refusal = feedRefusal(info);
+    if (refusal) throw new Error(refusal);
+    this.ready = null;
+    this.progress = 0;
+    this.setState("downloading");
+    // A copy downloaded before is reused once its checksum matches. Failures arrive as the updater's error event.
+    updater.downloadUpdate().catch(() => undefined);
+  }
+
+  private createUpdater(): AppUpdater {
+    // One byte range per request: the release host's CDN answers a single range, not several in one request.
+    const options = { provider: "generic" as const, url: UPDATE_FEED!, useMultipleRangeRequest: false };
+    const updater = process.platform === "darwin" ? new MacUpdater(options) : process.platform === "win32" ? new NsisUpdater(options) : new AppImageUpdater(options);
+    // Downloads start only after the check's files are checked (feedRefusal).
+    updater.autoDownload = false;
+    // Squirrel.Mac's install when the app quits replaces the app in one step. The Windows installer
+    // or an AppImage's replacement could be cut off by a shutdown, so there only Restart to update installs.
+    updater.autoInstallOnAppQuit = process.platform === "darwin";
+    updater.allowPrerelease = false;
+    updater.allowDowngrade = false;
+    updater.disableWebInstaller = true;
+    // electron-updater sends a random identifier it keeps for this computer, for staged rollouts the
+    // channel doesn't use: the release host gets the same value from every computer instead.
+    updater.requestHeaders = { "x-user-staging-id": "00000000-0000-0000-0000-000000000000" };
+    updater.logger = {
+      info: (message?: unknown) => log.info(`Updates: ${String(message)}`),
+      warn: (message?: unknown) => log.warn(`Updates: ${String(message)}`),
+      error: (message?: unknown) => log.error(`Updates: ${String(message)}`),
+    };
+    updater.on("download-progress", (progress: ProgressInfo) => {
+      const percent = Math.max(0, Math.min(100, Math.floor(progress.percent)));
+      if (percent === this.progress) return;
+      this.progress = percent;
+      this.changed();
+    });
+    updater.on("update-downloaded", (event: UpdateInfo) => {
+      this.ready = event.version;
+      this.progress = null;
+      this.error = null;
+      this.setState("ready");
+      this.changed();
+      this.emit("ready", event.version);
+    });
+    updater.on("error", (error: Error) => {
+      this.error = describeUpdateError(error);
+      if (this.state === "downloading") {
+        this.progress = null;
+        this.setState(this.ready ? "ready" : "error");
+      }
+      this.changed();
+    });
+    return updater;
+  }
+
+  private setState(state: NonNullable<UpdateStatus["state"]>): void {
+    this.state = state;
+    this.changed();
+  }
+
+  private changed(): void {
+    this.emit("status", this.status());
+  }
+}
+
+/** How this copy can update, once per run: see the class's comment. */
+async function detectMode(): Promise<Mode> {
+  const automatic = (install: InstallKind): Mode => ({ mode: "automatic", reason: null, install });
+  const manual = (reason: string, install: InstallKind | null): Mode => ({ mode: "manual", reason, install });
+  if (!app.isPackaged) return manual("This copy runs from its source folder, so it can't replace itself.", null);
+  if (process.platform === "darwin") {
+    const bundle = path.resolve(process.execPath, "..", "..", "..");
+    if (bundle.includes("/AppTranslocation/") || bundle.startsWith("/Volumes/"))
+      return manual("It runs from a disk image or a quarantined folder: move Otti Desktop to Applications, and it updates itself.", "dmg");
+    return (await signingTeam(bundle)) ? automatic("dmg") : manual("This copy isn't signed, so it can't update itself.", "dmg");
+  }
+  if (process.platform === "win32") {
+    // The installer leaves its uninstaller beside the app; a copy unpacked from the .zip has none.
+    const uninstaller = path.join(path.dirname(process.execPath), `Uninstall ${path.parse(process.execPath).name}.exe`);
+    return fs.existsSync(uninstaller) ? automatic("nsis") : manual("This copy was unpacked from a .zip: download the new one, or install with the installer to update automatically.", "zip");
+  }
+  if (process.env.APPIMAGE) return automatic("appimage");
+  let packageType = "";
+  try {
+    packageType = fs.readFileSync(path.join(process.resourcesPath, "package-type"), "utf8").trim();
+  } catch {
+    // A .tar.gz has none.
+  }
+  // The .deb installs below /opt; the file can also end up in a .tar.gz packed beside it.
+  return packageType === "deb" && process.execPath.startsWith("/opt/")
+    ? manual("Installed from a .deb: install the new .deb to update.", "deb")
+    : manual("Unpacked from a .tar.gz: download the new one to update.", "tar.gz");
+}
+
+/** The Developer ID team that signed the app, or null (unsigned, or signed ad hoc). */
+function signingTeam(bundle: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile("/usr/bin/codesign", ["-dv", "--verbose=2", bundle], { timeout: 15_000 }, (error, stdout, stderr) => {
+      resolve(error ? null : (/^TeamIdentifier=([A-Z0-9]{10})$/m.exec(`${stdout}\n${stderr}`)?.[1] ?? null));
+    });
+  });
+}
+
+/** The channel's release manifest: the newest version, and the download that fits this copy. */
+async function readRelease(install: InstallKind | null): Promise<{ latest: string | null; downloadUrl: string | null }> {
+  const manifestUrl = new URL(RELEASE_MANIFEST, UPDATE_FEED!).toString();
+  const result = await requestJson(manifestUrl, { timeoutMs: 20_000, headers: { "cache-control": "no-cache" } });
+  // No release yet: nothing is newer.
+  if (result.status === 404) return { latest: null, downloadUrl: null };
+  if (!result.ok) throw new Error(`The update feed answered ${result.status}.`);
+  const manifest = parseReleaseManifest(result.body);
+  if (!manifest) throw new Error("The update feed's release.json isn't a release manifest.");
+  const file = releaseDownload(manifest, { platform: process.platform, arch: process.arch, kind: install });
+  return { latest: manifest.version, downloadUrl: file ? releaseFileUrl(file, manifestUrl, UPDATE_RELEASES_BASE!) : null };
+}
+
+/**
+ * Why a check's files can't be downloaded, or null: every file the feed names must resolve inside
+ * the new version's own folder of the releases (`<base><version>/`), over https (a test feed: http
+ * on this computer).
+ */
+function feedRefusal(info: UpdateInfo): string | null {
+  if (!isReleaseVersion(info.version)) return `The update feed names a version that isn't a release (${String(info.version).slice(0, 40)}).`;
+  const folder = new URL(`${info.version}/`, UPDATE_RELEASES_BASE!);
+  const files = Array.isArray(info.files) ? info.files : [];
+  if (!files.length) return "The update feed names no files.";
+  for (const file of files) {
+    let url: URL;
+    try {
+      url = new URL(String(file.url), UPDATE_FEED!);
+    } catch {
+      return "The update feed names a file that isn't an address.";
+    }
+    const secure = url.protocol === "https:" || (!isOfficial && isLoopbackHttp(url));
+    const inside = url.origin === folder.origin && url.pathname.startsWith(folder.pathname) && !url.pathname.slice(folder.pathname.length).includes("/");
+    if (!secure || !inside || url.username || url.password || url.search || url.hash) return `The update feed names a file outside ${folder.toString()}.`;
+  }
+  return null;
+}
+
+/** An updater's failure in words, without its stack. */
+function describeUpdateError(error: unknown): string {
+  const text = describeError(error).split("\n")[0] ?? "";
+  if (/ERR_UPDATER_INVALID_SIGNATURE|not signed by the application owner/i.test(text)) return "The new version's signature doesn't match this app's: it wasn't installed.";
+  if (/code (failed to satisfy|signature)/i.test(text)) return "The new version's signature doesn't match this app's: it wasn't installed.";
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text || "Unknown error";
+}
+
+/** Whether `value` may be offered as the app's download: https on the connected server's own
+ * origins, or in the official releases' folder (official builds; a test feed's folder for a test build). */
+export function acceptedDownloadUrl(value: string | null, serverOrigins: string[]): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (url.username || url.password) return null;
+    if (url.protocol === "https:" && serverOrigins.some((origin) => URL.canParse(origin) && new URL(origin).origin === url.origin)) return url.toString();
+    const base = isOfficial ? RELEASES_BASE : UPDATE_RELEASES_BASE;
+    if (!base) return null;
+    const root = new URL(base);
+    const secure = url.protocol === "https:" || (!isOfficial && isLoopbackHttp(url));
+    return secure && url.origin === root.origin && url.pathname.startsWith(root.pathname) ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}

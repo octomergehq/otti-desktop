@@ -1,0 +1,290 @@
+/**
+ * Otti Desktop's bridge: how the UI the window shows reaches the main process. The preload script
+ * exposes an object of this shape as `window.otti` with contextBridge, in the main frame only; the
+ * page never gets Node, Electron or the account's token.
+ *
+ * What the window shows:
+ * - "server": the connected server's own web app, loaded from its origin (`https://<server>/`), so
+ *   the UI always matches the server. Official builds always show it.
+ * - "local": a fork's UI (a folder, an `http://localhost` development server, or another server's
+ *   web app), served by the app's UI host on this computer. Only builds from source offer it.
+ * - "shell": the app's own small page: the server picker, or why the server's web app can't be shown (it can't be
+ *   reached, it moved, it didn't start in the app).
+ *
+ * The web app's requests to its own `/api/` reach the server through the main process, which adds
+ * the sign-in's token to those of the trusted page's main frame only: the page calls the API as it
+ * does in a browser (fetch, server-sent events, WebSockets, images, downloads), with no cookie. The
+ * bridge is for what only the app can do: the sign-in, this computer's clients, native features and
+ * the app's settings.
+ *
+ * The main process accepts bridge calls only from the main frame of a window it loaded with a page
+ * it trusts (the connected server's origin, the UI host, or the shell page) and rejects any other
+ * sender.
+ *
+ * Versioning: `BRIDGE_VERSION` increases when a call or event is added or changes. A UI checks
+ * `info().bridgeVersion` and `info().capabilities`, and asks the person to update the app when the
+ * app is older than it needs.
+ *
+ * - 2: `checkForUpdates` and `installUpdate` (capability "update-install"), the updater's state in
+ *   `UpdateStatus`, and the Settings section a "navigate" event may name.
+ * - 3: the web app is the UI. `api`, `upload`, `setBadge`, `rendererSettings` and
+ *   `setRendererSettings` and the change feed's events are gone (the page calls the API itself);
+ *   `uiSource` and `setUiSource` (capability "ui-source"), `chooseServer`, `DesktopInfo.ui` and
+ *   `ServerAccount.problem` are new.
+ *
+ * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
+ * app, the shell page). Change it only together.
+ */
+
+export const BRIDGE_VERSION = 3;
+
+/** The capabilities this app offers; UIs feature-check against them. */
+export type DesktopCapability =
+  /** `clients`, `startClient`, `stopClient`, `setClientAutoStart`, `clientLog`. */
+  | "local-clients"
+  | "context-menu"
+  | "notifications"
+  /** `openPath`: reveals a local file in its folder. */
+  | "local-files"
+  | "app-settings"
+  | "updates"
+  /** `checkForUpdates` and `installUpdate`. */
+  | "update-install"
+  /** `uiSource` and `setUiSource`: a build from source can show a fork's UI. */
+  | "ui-source";
+
+export type DesktopPlatform = "darwin" | "win32" | "linux";
+
+/** What the window shows (see above). */
+export type DesktopUiKind = "server" | "local" | "shell";
+
+export interface DesktopInfo {
+  bridgeVersion: number;
+  capabilities: DesktopCapability[];
+  /** The app's version (package version; "0.0.0-development" for a development build). */
+  appVersion: string;
+  /** "official": a release its maintainers build (OTTI_DESKTOP_BUILD=official at build time);
+   * "fork": any other build from source, the default; "development": `bun run dev`. */
+  build: "official" | "fork" | "development";
+  platform: DesktopPlatform;
+  arch: string;
+  /** What the window shows, and why it isn't what the settings ask for (in words; null when it is). */
+  ui: { kind: DesktopUiKind; notice: string | null };
+  /** Whether this app checks for updates (official builds only). */
+  updates: boolean;
+  hostname: string;
+}
+
+/** The app's own settings, kept by the main process. */
+export interface AppSettings {
+  /** Start the app (in the tray) when the person signs in to this computer. */
+  openAtLogin: boolean;
+  /** Whether this platform and build can start the app at login. */
+  openAtLoginSupported: boolean;
+  /** Notify when a chat newly asks something (the main process's notifications). */
+  notifyQuestions: boolean;
+  /** Show the count of chats that need the person on the dock or taskbar icon and the tray icon. */
+  badge: boolean;
+  /** The servers allowed to install and run clients on this computer (each asked once, in a
+   * native dialog of the app), with the registry and packages allowed. */
+  clientConsent: Array<{ server: string; registry: string; packages: string[] }>;
+}
+
+/** Whether a newer version of the app exists, and what the app's updater is doing. The fields
+ * after `downloadUrl` come from apps with the "update-install" capability. */
+export interface UpdateStatus {
+  /** Whether this app checks at all (official builds only; forks and development builds never do). */
+  checks: boolean;
+  current: string;
+  /** The newest version the update feed (or, until it answers, the server) knows of, or null. */
+  latest: string | null;
+  available: boolean;
+  /** Where to download it by hand: the package that fits how this copy was installed. */
+  downloadUrl: string | null;
+  /** How this copy updates: "automatic" downloads in the background and installs on Restart to
+   * update; "manual" only says that a newer version exists (a .deb or .tar.gz, the Windows .zip, an
+   * unsigned Mac build); "none" never (forks and development builds). */
+  mode?: "automatic" | "manual" | "none";
+  /** Why this copy updates by hand, in words; null otherwise. */
+  modeReason?: string | null;
+  state?: "idle" | "checking" | "downloading" | "ready" | "error";
+  /** Percent downloaded, while downloading. */
+  progress?: number | null;
+  /** The downloaded version that Restart to update installs. */
+  ready?: string | null;
+  /** When the update feed last answered (ISO 8601). */
+  checkedAt?: string | null;
+  /** Why the last check or download failed, in words. */
+  error?: string | null;
+}
+
+/** The server the app is connected to, and who is signed in there. */
+export interface ServerAccount {
+  /** The server's origin, such as https://octomerge.dev (a new install's, until the person chooses another). */
+  baseUrl: string;
+  signedIn: boolean;
+  user: { id: string; name: string; email: string; handle: string; image: string | null } | null;
+  /** The sign-in's scopes, as `GET /api/r5dctl/auth/status` reports them. */
+  scopes: string[];
+  /** Whether the sign-in can run this computer's worker (Full access). */
+  canRunWorker: boolean;
+  /** Where the sign-in lives: the machine's shared otti configuration (also used by otti,
+   * otti-worker and otti-browser on this computer). */
+  credentialFile: string | null;
+  /** Recently used servers, most recent first (for the server picker). A server's own web app sees
+   * only its own server here. */
+  recentServers: string[];
+  /** Why the sign-in couldn't be checked just now (the server out of reach), in words; null when it was. */
+  problem: string | null;
+}
+
+export type SignInState =
+  | { state: "idle" }
+  | {
+      state: "waiting";
+      userCode: string;
+      verificationUri: string;
+      verificationUriComplete: string;
+      expiresAt: string;
+    }
+  | { state: "approved"; account: ServerAccount }
+  | { state: "failed"; reason: "denied" | "expired" | "error"; message: string };
+
+export type LocalClientKind = "worker" | "browser" | "connect";
+
+export type LocalClientState =
+  | "unavailable" /** this platform or setup can't run it (reason in lastError) */
+  | "not-installed"
+  | "installing"
+  | "stopped"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "failed"
+  | "external"; /** already running on this computer, started outside the app */
+
+/** A client the app runs on this computer for the connected server. */
+export interface LocalClientStatus {
+  kind: LocalClientKind;
+  state: LocalClientState;
+  /** The installed version, and the server's target release. */
+  version: string | null;
+  targetVersion: string | null;
+  pid: number | null;
+  /** The worker's label, or the browser's, as the server knows it. */
+  label: string | null;
+  startedAt: string | null;
+  /** Why it failed or can't run, in words. */
+  lastError: string | null;
+  /** Start it whenever the app starts (per server). */
+  autoStart: boolean;
+}
+
+export interface ClientStartOptions {
+  /** The worker's label (default: this computer's name). */
+  label?: string;
+}
+
+/** A native context menu item. Separators have no id. */
+export type MenuItem =
+  | { type?: "normal"; id: string; label: string; enabled?: boolean; accelerator?: string }
+  | { type: "checkbox"; id: string; label: string; checked: boolean; enabled?: boolean }
+  | { type: "separator" }
+  | { type: "submenu"; label: string; items: MenuItem[] };
+
+export interface NotificationRequest {
+  title: string;
+  body: string;
+  /** Opens this chat when clicked. */
+  sessionId?: string;
+  /** Replaces an earlier notification with the same tag. */
+  tag?: string;
+}
+
+/** Where a build from source takes its UI (Settings shows and changes it). Official builds always
+ * show the connected server's web app. */
+export interface UiSource {
+  /** "server": the connected server's own web app; "local": a fork's UI. */
+  source: "server" | "local";
+  /** For "local": a folder with index.html, an http://localhost development server, or another
+   * server's https:// web app (its pages; the API stays the connected server's). */
+  local: string | null;
+}
+
+/** Events from the main process. */
+export type DesktopEvent =
+  | { type: "account"; account: ServerAccount }
+  | { type: "sign-in"; signIn: SignInState }
+  | { type: "clients"; clients: LocalClientStatus[] }
+  | { type: "update"; update: UpdateStatus }
+  | { type: "app-settings"; settings: AppSettings }
+  /** The tray, a notification, the app menu or a deep link asks the UI to show something. */
+  | { type: "navigate"; to: { view: "session"; sessionId: string } | { view: "new-chat" } | { view: "settings"; section?: "about" } | { view: "home" } }
+  /** An item of the app menu or tray menu that the UI handles. */
+  | { type: "command"; command: "new-chat" | "find" | "settings" | "reload-data" };
+
+export interface OttiDesktopBridge {
+  info(): Promise<DesktopInfo>;
+
+  // The server and the sign-in
+  account(): Promise<ServerAccount>;
+  /** Switches to another server (an origin); the window then shows that server's UI. */
+  setServer(baseUrl: string): Promise<ServerAccount>;
+  /** Shows the app's server picker in the window instead of the page (it lists the servers this computer used, which
+   * a server's own web app doesn't learn); keeping the server shows the page's server again. A new install uses the
+   * default server, so the picker is for people who mean to use another one. */
+  chooseServer(): Promise<void>;
+  /** Starts the device sign-in: opens the approval page in the system browser and reports
+   * progress as "sign-in" events. Never signs in inside the app. */
+  signIn(): Promise<SignInState>;
+  cancelSignIn(): Promise<void>;
+  /** Asks in a native dialog, then revokes the sign-in (POST /api/r5dctl/auth/logout) and forgets
+   * it; resolves with the account as it is after (still signed in when the person cancelled). */
+  signOut(): Promise<ServerAccount>;
+
+  // Local clients
+  clients(): Promise<LocalClientStatus[]>;
+  startClient(kind: LocalClientKind, options?: ClientStartOptions): Promise<LocalClientStatus>;
+  stopClient(kind: LocalClientKind): Promise<LocalClientStatus>;
+  setClientAutoStart(kind: LocalClientKind, autoStart: boolean): Promise<LocalClientStatus>;
+  /** The client's recent output (the last lines of its log). */
+  clientLog(kind: LocalClientKind): Promise<string>;
+
+  // Native
+  /** Opens an http(s) URL in the system browser. */
+  openExternal(url: string): Promise<void>;
+  /** Opens a path of the server's web app (such as /settings/sessions) in the system browser, where
+   * the person's browser session is: for what only a browser session may do. */
+  openWeb(path: string): Promise<void>;
+  /** Shows a native context menu at the pointer; resolves with the chosen item's id, or null. */
+  contextMenu(items: MenuItem[]): Promise<string | null>;
+  notify(notification: NotificationRequest): Promise<void>;
+  copyText(text: string): Promise<void>;
+  /** Reveals a local file in its folder (for files this computer's worker has). Files are never
+   * opened: `reveal` is accepted for compatibility and changes nothing. */
+  openPath(path: string, options?: { reveal?: boolean }): Promise<{ ok: boolean; error: string | null }>;
+
+  // Where the UI comes from (builds from source)
+  uiSource(): Promise<UiSource>;
+  setUiSource(source: UiSource): Promise<UiSource>;
+
+  // The app
+  appSettings(): Promise<AppSettings>;
+  setAppSettings(settings: Partial<Pick<AppSettings, "openAtLogin" | "notifyQuestions" | "badge">>): Promise<AppSettings>;
+  /** Withdraws a server's permission to install and run clients here; its running clients stop. */
+  revokeClientConsent(server: string): Promise<AppSettings>;
+  updateStatus(): Promise<UpdateStatus>;
+  /** Checks the update feed now (official builds), at most every 30 seconds; resolves with the status. */
+  checkForUpdates(): Promise<UpdateStatus>;
+  /** Restarts the app into the downloaded version (state "ready"); the clients the app runs stop first. */
+  installUpdate(): Promise<void>;
+
+  /** Subscribes to events; returns the unsubscribe function. */
+  on(listener: (event: DesktopEvent) => void): () => void;
+}
+
+declare global {
+  interface Window {
+    otti?: OttiDesktopBridge;
+  }
+}

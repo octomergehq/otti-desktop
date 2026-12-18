@@ -1,0 +1,81 @@
+# Packaging for Otti Desktop (https://www.electron.build). scripts/dist.ts packages with it and adds
+# what official builds need (fuses, the update channel, Linux arm64) and signing when the environment
+# provides it; without signing credentials packages are unsigned.
+appId: dev.octomerge.desktop
+productName: Otti Desktop
+copyright: Copyright 2026 The Otti Desktop Authors
+directories:
+  output: release
+  buildResources: assets
+files:
+  - dist/**/*
+  - "!dist/**/*.map"
+  - assets/icons/**/*
+  - assets/tray/**/*
+  - package.json
+  - LICENSE
+asarUnpack:
+  # The client launcher runs in the app's executable acting as Node, which reads it as a plain file.
+  - dist/main/client-host.cjs
+extraMetadata:
+  main: dist/main/main.cjs
+protocols:
+  - name: Otti Desktop
+    schemes:
+      - otti-desktop
+artifactName: otti-desktop-${version}-${os}-${arch}.${ext}
+# No update feed here: official builds (and builds with a test feed) get theirs from scripts/dist.ts,
+# and electron-builder never uploads anything.
+publish: null
+npmRebuild: false
+nodeGypRebuild: false
+
+mac:
+  category: public.app-category.developer-tools
+  icon: assets/icons/icon.icns
+  identity: null
+  hardenedRuntime: false
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+    - target: zip
+      arch: [arm64, x64]
+  extendInfo:
+    LSUIElement: false
+    NSUserNotificationAlertStyle: alert
+dmg:
+  title: ${productName} ${version}
+
+win:
+  icon: assets/icons/icon.ico
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: zip
+      arch: [x64]
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  shortcutName: Otti Desktop
+  artifactName: otti-desktop-${version}-setup-${arch}.${ext}
+
+linux:
+  icon: assets/icons/png
+  category: Development
+  executableName: otti-desktop
+  synopsis: Chats, a tray, notifications and this computer's worker and browser in one app
+  description: Otti Desktop shows your chats, keeps a tray icon with what needs you, notifies you, and runs this computer's worker and browser.
+  maintainer: The Otti Desktop Authors <authors@otti-desktop.invalid>
+  vendor: The Otti Desktop Authors
+  target:
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]
+    - target: tar.gz
+      arch: [x64]
+  desktop:
+    entry:
+      StartupWMClass: Otti Desktop
+      MimeType: x-scheme-handler/otti-desktop;

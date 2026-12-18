@@ -1,0 +1,286 @@
+import { createHash } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { app } from "electron";
+import { findBun } from "@ricsam/r5d-api/client-launch";
+import { clientHeaders, describeError } from "./http";
+import { log } from "./log";
+import { extractZip } from "./zip";
+
+/** The clients run on Bun; a worker needs 1.4 or newer, which covers the browser's 1.3. */
+const MINIMUM_BUN = [1, 4, 0] as const;
+
+/** The Bun release the app downloads when this computer has none that is new enough, with the
+ * SHA-256 of each archive as Bun's SHASUMS256.txt for that release lists it. */
+export const PINNED_BUN_VERSION = "1.4.5";
+const PINNED_BUN_ARCHIVES: Record<string, string> = {
+  "bun-darwin-aarch64": "b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10",
+  "bun-darwin-x64-baseline": "fb0121739a7e80e7511b6bfe4d2116422b48ba18a013acadef0c425348e95891",
+  "bun-linux-aarch64": "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84",
+  "bun-linux-x64-baseline": "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
+  "bun-windows-aarch64": "41f57d49c3c6811888d9633c569e40b4eb1f7e92b5e5336e3abd3af03187d77a",
+  "bun-windows-x64-baseline": "3c081c73865e7a3453a9d514cc2ba3d699880621bcf67bb17241ff5194cb1d4b",
+};
+
+export type BunRuntime = { path: string; version: string; source: "system" | "downloaded" };
+
+/** OTTI_DESKTOP_OWN_RUNTIMES=1: ignore this computer's Bun and Node.js and use the app's own
+ * downloads (when the installed ones misbehave). */
+const ownRuntimesOnly = () => process.env.OTTI_DESKTOP_OWN_RUNTIMES === "1";
+
+function parseVersion(text: string): [number, number, number] | null {
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(text);
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
+function newEnough(version: [number, number, number]): boolean {
+  for (let index = 0; index < 3; index += 1) {
+    if (version[index]! > MINIMUM_BUN[index]!) return true;
+    if (version[index]! < MINIMUM_BUN[index]!) return false;
+  }
+  return true;
+}
+
+/** The version `executable --version` prints, without blocking the app while it runs. */
+function versionOf(executable: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(executable, ["--version"], { encoding: "utf8", timeout: 15_000, windowsHide: true, env }, (error, stdout) => {
+        const parsed = error ? null : parseVersion(stdout);
+        resolve(parsed ? parsed.join(".") : null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+const bunVersion = (executable: string) => versionOf(executable);
+
+/** The archive of Bun for this computer, as Bun's releases name it. Baseline builds for x64 run on
+ * every x64 processor. */
+function bunArchiveName(): string | null {
+  const arch = process.arch === "arm64" ? "aarch64" : process.arch === "x64" ? "x64" : null;
+  if (!arch) return null;
+  const platform = process.platform === "darwin" ? "darwin" : process.platform === "linux" ? "linux" : process.platform === "win32" ? "windows" : null;
+  if (!platform) return null;
+  return `bun-${platform}-${arch}${arch === "x64" ? "-baseline" : ""}`;
+}
+
+function runtimeDirectory(): string {
+  return path.join(app.getPath("userData"), "runtime");
+}
+
+function downloadedBunPath(version = PINNED_BUN_VERSION): string {
+  return path.join(runtimeDirectory(), `bun-${version}`, process.platform === "win32" ? "bun.exe" : "bun");
+}
+
+/** A Bun on this computer that is new enough: on PATH or in ~/.bun/bin, else the one the app downloaded. */
+export async function findRuntime(): Promise<BunRuntime | null> {
+  const system = ownRuntimesOnly() ? undefined : findBun(process.env);
+  if (system) {
+    const version = await bunVersion(system);
+    const parsed = version ? parseVersion(version) : null;
+    if (version && parsed && newEnough(parsed)) return { path: system, version, source: "system" };
+  }
+  const downloaded = downloadedBunPath();
+  if (fs.existsSync(downloaded)) {
+    const version = await bunVersion(downloaded);
+    if (version) return { path: downloaded, version, source: "downloaded" };
+  }
+  return null;
+}
+
+async function download(url: string): Promise<Buffer> {
+  const response = await fetch(url, { headers: clientHeaders(), redirect: "follow", signal: AbortSignal.timeout(10 * 60_000) });
+  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+let pending: Promise<BunRuntime> | null = null;
+
+/**
+ * A Bun to run the clients: this computer's when it is new enough, else Bun's official release
+ * archive, downloaded from Bun's GitHub releases and checked against both the checksum pinned in
+ * this app and the SHASUMS256.txt published with that release, then unpacked into
+ * `<userData>/runtime/bun-<version>/`.
+ */
+export async function ensureRuntime(onProgress?: (message: string) => void): Promise<BunRuntime> {
+  const found = await findRuntime();
+  if (found) return found;
+  pending ??= (async () => {
+    const archive = bunArchiveName();
+    const pinned = archive ? PINNED_BUN_ARCHIVES[archive] : undefined;
+    if (!archive || !pinned) throw new Error(`Bun has no release for ${process.platform} ${process.arch}.`);
+    const base = `https://github.com/oven-sh/bun/releases/download/bun-v${PINNED_BUN_VERSION}`;
+    onProgress?.(`Downloading Bun ${PINNED_BUN_VERSION}…`);
+    log.info(`Downloading ${base}/${archive}.zip`);
+    const [zip, sums] = await Promise.all([download(`${base}/${archive}.zip`), download(`${base}/SHASUMS256.txt`).then((buffer) => buffer.toString("utf8"))]);
+    const actual = createHash("sha256").update(zip).digest("hex");
+    const published = sums
+      .split(/\r?\n/)
+      .map((line) => line.trim().split(/\s+/))
+      .find((parts) => parts[1]?.replace(/^\*/, "") === `${archive}.zip`)?.[0];
+    if (!published) throw new Error(`Bun's SHASUMS256.txt lists no ${archive}.zip.`);
+    if (published !== pinned) throw new Error(`Bun's published checksum for ${archive}.zip differs from the one this app expects; nothing was installed.`);
+    if (actual !== pinned) throw new Error(`The downloaded ${archive}.zip doesn't match its checksum; nothing was installed.`);
+    const target = path.dirname(downloadedBunPath());
+    const staging = `${target}.partial-${process.pid}`;
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.mkdirSync(staging, { recursive: true });
+    const files = extractZip(zip, staging);
+    const executable = files.find((file) => path.basename(file) === (process.platform === "win32" ? "bun.exe" : "bun"));
+    if (!executable) throw new Error(`${archive}.zip holds no bun executable.`);
+    fs.chmodSync(executable, 0o755);
+    fs.rmSync(target, { recursive: true, force: true });
+    fs.mkdirSync(target, { recursive: true });
+    fs.renameSync(executable, downloadedBunPath());
+    fs.rmSync(staging, { recursive: true, force: true });
+    const version = await bunVersion(downloadedBunPath());
+    if (!version) throw new Error("The downloaded Bun doesn't run on this computer.");
+    log.info(`Bun ${version} installed in ${target}`);
+    return { path: downloadedBunPath(), version, source: "downloaded" as const };
+  })().finally(() => {
+    pending = null;
+  });
+  return pending.catch((error) => {
+    throw new Error(`Can't get Bun: ${describeError(error)}`);
+  });
+}
+
+/** Node.js, which the worker's keeper (its terminals), its automatic updates (npm) and Otti Connect's
+ * agents need. A Node.js on this computer from this major version on is used as it is. */
+const MINIMUM_NODE_MAJOR = 20;
+
+/** The Node.js release the app downloads when this computer has none, an LTS release, with the
+ * SHA-256 of each archive as its SHASUMS256.txt lists it. */
+export const PINNED_NODE_VERSION = "24.24.0";
+const PINNED_NODE_ARCHIVES: Record<string, string> = {
+  "darwin-arm64.tar.gz": "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+  "darwin-x64.tar.gz": "584e8ea7a28ae61bd74d550c23883026b6febf7c0def35588a0ff62128875272",
+  "linux-arm64.tar.gz": "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8",
+  "linux-x64.tar.gz": "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+  "win-arm64.zip": "e182bd1026a6811c5ef22d8380dcc0bbb78006f752ee911f830f9b418e0da22f",
+  "win-x64.zip": "97cde0e6f2bfc44422cdb37ea507ca06f257b8bd70852ee532d44684e46561fc",
+};
+
+export type NodeRuntime = { binDirectory: string; node: string; version: string; source: "system" | "downloaded" };
+
+const nodeVersion = (executable: string) => versionOf(executable, { ...process.env, ELECTRON_RUN_AS_NODE: undefined });
+
+/** A `node` on PATH, or where Homebrew and the official installers put it. */
+function systemNode(): string | null {
+  const names = process.platform === "win32" ? ["node.exe"] : ["node"];
+  const candidates: string[] = [];
+  for (const directory of (process.env.PATH ?? process.env.Path ?? "").split(path.delimiter)) {
+    if (directory) for (const name of names) candidates.push(path.join(directory.replace(/^"(.*)"$/, "$1"), name));
+  }
+  if (process.platform === "darwin") candidates.push("/opt/homebrew/bin/node", "/usr/local/bin/node");
+  if (process.platform === "linux") candidates.push("/usr/local/bin/node", "/usr/bin/node");
+  if (process.platform === "win32" && process.env.ProgramFiles) candidates.push(path.join(process.env.ProgramFiles, "nodejs", "node.exe"));
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // Not here.
+    }
+  }
+  return null;
+}
+
+function downloadedNodeDirectory(version = PINNED_NODE_VERSION): string {
+  return path.join(runtimeDirectory(), `node-${version}`);
+}
+
+function nodeOf(directory: string): { binDirectory: string; node: string } {
+  const binDirectory = process.platform === "win32" ? directory : path.join(directory, "bin");
+  return { binDirectory, node: path.join(binDirectory, process.platform === "win32" ? "node.exe" : "node") };
+}
+
+/** Node.js on this computer when it is new enough, else the one the app downloaded. */
+export async function findNodeRuntime(own = false): Promise<NodeRuntime | null> {
+  const system = own || ownRuntimesOnly() ? null : systemNode();
+  if (system) {
+    const version = await nodeVersion(system);
+    if (version && Number(version.split(".")[0]) >= MINIMUM_NODE_MAJOR) return { binDirectory: path.dirname(system), node: system, version, source: "system" };
+  }
+  const downloaded = nodeOf(downloadedNodeDirectory());
+  if (fs.existsSync(downloaded.node)) {
+    const version = await nodeVersion(downloaded.node);
+    if (version) return { ...downloaded, version, source: "downloaded" };
+  }
+  return null;
+}
+
+let pendingNode: Promise<NodeRuntime> | null = null;
+
+/**
+ * Node.js for the clients: this computer's when it is new enough, else the official release
+ * archive from nodejs.org, checked against both the checksum pinned in this app and the
+ * release's SHASUMS256.txt, then unpacked into `<userData>/runtime/node-<version>/`.
+ */
+export async function ensureNodeRuntime(onProgress?: (message: string) => void, own = false): Promise<NodeRuntime> {
+  const found = await findNodeRuntime(own);
+  if (found) return found;
+  pendingNode ??= (async () => {
+    const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : null;
+    const platform = process.platform === "darwin" ? "darwin" : process.platform === "linux" ? "linux" : process.platform === "win32" ? "win" : null;
+    const suffix = arch && platform ? `${platform}-${arch}.${platform === "win" ? "zip" : "tar.gz"}` : null;
+    const pinned = suffix ? PINNED_NODE_ARCHIVES[suffix] : undefined;
+    if (!suffix || !pinned) throw new Error(`Node.js has no release for ${process.platform} ${process.arch}.`);
+    const name = `node-v${PINNED_NODE_VERSION}-${suffix}`;
+    const base = `https://nodejs.org/dist/v${PINNED_NODE_VERSION}`;
+    onProgress?.(`Downloading Node.js ${PINNED_NODE_VERSION}…`);
+    log.info(`Downloading ${base}/${name}`);
+    const [archive, sums] = await Promise.all([download(`${base}/${name}`), download(`${base}/SHASUMS256.txt`).then((buffer) => buffer.toString("utf8"))]);
+    const published = sums
+      .split(/\r?\n/)
+      .map((line) => line.trim().split(/\s+/))
+      .find((parts) => parts[1] === name)?.[0];
+    if (!published) throw new Error(`Node.js's SHASUMS256.txt lists no ${name}.`);
+    if (published !== pinned) throw new Error(`Node.js's published checksum for ${name} differs from the one this app expects; nothing was installed.`);
+    if (createHash("sha256").update(archive).digest("hex") !== pinned) throw new Error(`The downloaded ${name} doesn't match its checksum; nothing was installed.`);
+    const target = downloadedNodeDirectory();
+    const staging = `${target}.partial-${process.pid}`;
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.mkdirSync(staging, { recursive: true });
+    if (name.endsWith(".zip")) extractZip(archive, staging);
+    else {
+      // tar keeps the archive's symlinks (bin/npm, bin/npx), which npm needs.
+      const file = path.join(staging, name);
+      fs.writeFileSync(file, archive);
+      const failure = await new Promise<string | null>((resolve) => {
+        const child = spawn("tar", ["-xzf", file, "-C", staging], { stdio: ["ignore", "ignore", "pipe"] });
+        let stderr = "";
+        child.stderr?.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
+        const timer = setTimeout(() => child.kill(), 5 * 60_000);
+        child.once("error", (error) => {
+          clearTimeout(timer);
+          resolve(error.message);
+        });
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code === 0 ? null : stderr.trim() || `tar failed (${code})`);
+        });
+      });
+      fs.rmSync(file, { force: true });
+      if (failure) throw new Error(`Can't unpack ${name}: ${failure}`);
+    }
+    const unpacked = path.join(staging, name.replace(/\.(tar\.gz|zip)$/, ""));
+    if (!fs.existsSync(nodeOf(unpacked).node)) throw new Error(`${name} holds no node executable.`);
+    fs.rmSync(target, { recursive: true, force: true });
+    fs.renameSync(unpacked, target);
+    fs.rmSync(staging, { recursive: true, force: true });
+    const installed = nodeOf(target);
+    const version = await nodeVersion(installed.node);
+    if (!version) throw new Error("The downloaded Node.js doesn't run on this computer.");
+    log.info(`Node.js ${version} installed in ${target}`);
+    return { ...installed, version, source: "downloaded" as const };
+  })().finally(() => {
+    pendingNode = null;
+  });
+  return pendingNode.catch((error) => {
+    throw new Error(`Can't get Node.js: ${describeError(error)}`);
+  });
+}

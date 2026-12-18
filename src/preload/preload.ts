@@ -1,0 +1,55 @@
+/**
+ * The preload script: exposes the bridge (`window.otti`) to the page with contextBridge. It runs
+ * sandboxed, in the main frame only (never in iframes), so it only forwards calls to the main
+ * process over one IPC channel and passes the main process's events on. The main process checks
+ * every call's sender.
+ */
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
+import type { DesktopEvent, OttiDesktopBridge } from "../shared/bridge";
+
+const METHODS = [
+  "info",
+  "account",
+  "setServer",
+  "signIn",
+  "cancelSignIn",
+  "signOut",
+  "chooseServer",
+  "clients",
+  "startClient",
+  "stopClient",
+  "setClientAutoStart",
+  "clientLog",
+  "openExternal",
+  "openWeb",
+  "contextMenu",
+  "notify",
+  "copyText",
+  "openPath",
+  "uiSource",
+  "setUiSource",
+  "appSettings",
+  "setAppSettings",
+  "revokeClientConsent",
+  "updateStatus",
+  "checkForUpdates",
+  "installUpdate",
+] as const satisfies ReadonlyArray<Exclude<keyof OttiDesktopBridge, "on">>;
+
+/** Every call of the bridge is forwarded: this fails to compile when one is missing above. */
+type Missing = Exclude<Exclude<keyof OttiDesktopBridge, "on">, (typeof METHODS)[number]>;
+const complete: [Missing] extends [never] ? true : Missing = true;
+void complete;
+
+const bridge: Record<string, unknown> = {};
+for (const method of METHODS) bridge[method] = (...args: unknown[]) => ipcRenderer.invoke("otti:invoke", method, args);
+bridge.on = (listener: (event: DesktopEvent) => void) => {
+  if (typeof listener !== "function") throw new TypeError("on() takes a function");
+  const wrapped = (_event: IpcRendererEvent, event: DesktopEvent) => listener(event);
+  ipcRenderer.on("otti:event", wrapped);
+  return () => {
+    ipcRenderer.removeListener("otti:event", wrapped);
+  };
+};
+
+contextBridge.exposeInMainWorld("otti", bridge as unknown as OttiDesktopBridge);

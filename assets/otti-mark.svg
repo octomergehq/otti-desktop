@@ -1,0 +1,6 @@
+<svg width="264" height="256" viewBox="-1 2 66 64" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Otti">
+  <path d="M27.5 31A55.11 55.11 0 0 1 22 55M21.5 30A14.54 14.54 0 0 1 8 44.5M36.5 31A55.11 55.11 0 0 0 42 55M42.5 30A14.54 14.54 0 0 0 56 44.5" fill="none" stroke="#8b5cf6" stroke-width="5.6" stroke-linecap="round"/>
+  <circle cx="32" cy="20" r="16" fill="#06b6d4"/>
+  <path d="M23.8 17.9a2.2 2.2 0 0 1 4.4 0v4.2a2.2 2.2 0 0 1 -4.4 0ZM35.8 17.9a2.2 2.2 0 0 1 4.4 0v4.2a2.2 2.2 0 0 1 -4.4 0Z" fill="#fff"/>
+  <circle cx="8" cy="44.5" r="6.6" fill="#fff" stroke="#06b6d4" stroke-width="2.6"/><circle cx="8" cy="44.5" r="2.3" fill="#8b5cf6"/><circle cx="22" cy="55" r="6.6" fill="#fff" stroke="#06b6d4" stroke-width="2.6"/><circle cx="22" cy="55" r="2.3" fill="#8b5cf6"/><circle cx="42" cy="55" r="6.6" fill="#fff" stroke="#06b6d4" stroke-width="2.6"/><circle cx="42" cy="55" r="2.3" fill="#8b5cf6"/><circle cx="56" cy="44.5" r="6.6" fill="#fff" stroke="#06b6d4" stroke-width="2.6"/><circle cx="56" cy="44.5" r="2.3" fill="#8b5cf6"/>
+</svg>

@@ -1,0 +1,226 @@
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #0b1220;
+  --muted: #5b6474;
+  --line: #e3e6ec;
+  --field: #ffffff;
+  --accent: #0e7490;
+  --accent-fg: #ffffff;
+  --danger: #b42318;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #030712;
+    --fg: #e8ebf1;
+    --muted: #98a2b3;
+    --line: #253041;
+    --field: #0b1220;
+    --accent: #22d3ee;
+    --accent-fg: #03222a;
+    --danger: #f97066;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+/* The window's top edge moves the window (the macOS title bar is part of the page). */
+.drag {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 48px;
+  -webkit-app-region: drag;
+}
+
+main {
+  max-width: 440px;
+  margin: 0 auto;
+  padding: 96px 24px 48px;
+}
+
+/* The logo: holding it shows the server picker. It looks like the logo, not like a button. */
+.mark {
+  display: block;
+  width: auto;
+  height: auto;
+  min-height: 0;
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  cursor: default;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: none;
+  -webkit-app-region: no-drag;
+}
+
+.mark:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.mark img {
+  display: block;
+  width: 48px;
+  height: auto;
+  transition: transform 0.2s ease-out;
+  pointer-events: none;
+}
+
+/* While held: the logo shrinks a little, slowly, until the picker shows. */
+.mark.holding img {
+  transform: scale(0.9);
+  transition: transform 1.5s linear;
+}
+
+h1 {
+  margin: 0 0 6px;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+p {
+  margin: 0 0 12px;
+  color: var(--muted);
+}
+
+.detail {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--fg);
+  word-break: break-word;
+  user-select: text;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0 24px;
+}
+
+.actions:empty {
+  display: none;
+}
+
+form {
+  margin-top: 8px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+
+label {
+  display: block;
+  margin-bottom: 6px;
+  font-weight: 500;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+}
+
+input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field);
+  color: var(--fg);
+  font: inherit;
+  outline: none;
+}
+
+input:focus {
+  border-color: var(--accent);
+}
+
+button {
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.error {
+  margin-top: 8px;
+  color: var(--danger);
+}
+
+.picker-intro {
+  margin: 0 0 8px;
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.servers {
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 0;
+}
+
+.servers button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  height: auto;
+  padding: 6px 10px;
+  border: 0;
+  text-align: left;
+  color: var(--fg);
+}
+
+.servers button:hover {
+  background: color-mix(in srgb, var(--line) 60%, transparent);
+}
+
+.servers .host {
+  font-weight: 500;
+}
+
+.servers .origin {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+  word-break: break-all;
+}

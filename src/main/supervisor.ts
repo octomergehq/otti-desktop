@@ -1,0 +1,944 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { app } from "electron";
+import type { ClientStartOptions, LocalClientKind, LocalClientState, LocalClientStatus } from "../shared/bridge";
+import type { AccountService } from "./auth";
+import { appPath } from "./build-info";
+import { describeError, requestJson } from "./http";
+import { log, RotatingLog } from "./log";
+import { downloadVerified, installArchives, npmCliOf } from "./install";
+import { ensureNodeRuntime, ensureRuntime, type BunRuntime, type NodeRuntime } from "./runtime";
+import type { ClientRelease } from "./server-info";
+import { settings, updateSettings } from "./settings";
+import {
+  browserResourceId,
+  defaultWorkerRoot,
+  findThisComputersWorker,
+  readListedBrowsers,
+  readListedWorkers,
+  thisComputersBrowserLabel,
+  workerRunningIn,
+  workerStateDirectory,
+  type ListedWorker,
+  type ThisComputersWorker,
+} from "./this-computer";
+
+const KINDS: readonly LocalClientKind[] = ["worker", "browser", "connect"];
+/** How long a stop waits after SIGINT before SIGTERM, and after SIGTERM before SIGKILL. */
+const STOP_GRACE_MS = 10_000;
+/** How often a starting worker is looked up in the server's list of workers. */
+const SERVER_CHECK_MS = 10_000;
+/** How often the app looks for a worker that runs on this computer without it. */
+const THIS_COMPUTER_CHECK_MS = 30_000;
+/** How old the server's list of workers may be for a check the person asked for (a start, a menu). */
+const FRESH_LIST_MS = 5_000;
+/** How long after the app's own worker stopped its state folder's locks still count as the app's (its processes
+ * release them a moment after the one the app started exits). */
+const OWN_WORKER_GRACE_MS = 30_000;
+/** How often a running browser whose label the server hasn't told yet is looked up again (when a menu asks). */
+const BROWSER_LOOKUP_MS = 10_000;
+
+/** Why the app shows a worker it didn't start as this computer's, and doesn't start another. */
+function outsideReason(found: ThisComputersWorker, origin: string | null, listRead: boolean): string {
+  const rule = "Otti Desktop runs one worker per computer";
+  const host = origin ? new URL(origin).host : null;
+  if (found.server && found.server === origin) return `${rule}, so it uses this one.`;
+  if (found.server) return `It serves ${new URL(found.server).host}. ${rule}: to run one${host ? ` for ${host}` : ""} here, stop that one first.`;
+  if (listRead && host) return `It isn't one of your workers on ${host}. ${rule}: to run one here, stop that one first.`;
+  return `${rule}: to run one here, stop that one first.`;
+}
+
+/** Output that says the client connected to the server, and that its start failed (its life
+ * vest may restart it, so the process stays up while it fails). */
+const CONNECTED_PATTERNS: Record<LocalClientKind, RegExp[]> = {
+  worker: [/Worker connected:/],
+  browser: [/\bConnected to https?:\/\/\S+ \(/],
+  connect: [/\bConnected to https?:\/\/\S+ as /, /\bRegistered again with https?:\/\//],
+};
+const FAILURE_PATTERNS: Record<LocalClientKind, RegExp[]> = {
+  worker: [/Worker startup failed/],
+  browser: [/Browser startup failed/, /Browser keeper startup failed/],
+  connect: [/Another computer of yours is connected/],
+};
+
+/** Output that says another copy of the client already runs on this computer with the same state. */
+const EXTERNAL_PATTERNS = [/is already running \(PID/i, /still runs with the same --root/i, /workspace lock .* is held by/i];
+/** Output that says this computer can't run the browser. */
+const UNAVAILABLE_PATTERNS = [/Google Chrome could not be found/i, /Install stable Google Chrome/i];
+
+/** A client the app started, recorded so that a later run finds it after a crash or a force quit. */
+interface RunningRecord {
+  kind: LocalClientKind;
+  server: string;
+  pid: number;
+  startedAt: string;
+  label: string | null;
+}
+
+interface ClientProcess {
+  kind: LocalClientKind;
+  state: LocalClientState;
+  child: ChildProcess | null;
+  /** A client an earlier run of the app started and left running (its process group's PID). */
+  adoptedPid: number | null;
+  version: string | null;
+  label: string | null;
+  startedAt: string | null;
+  lastError: string | null;
+  stopRequested: boolean;
+  /** A start is under way (installing, or about to spawn). */
+  launching: boolean;
+  /** The last lines of output, for an error message when it exits. */
+  recent: string[];
+  log: RotatingLog;
+  /** The check of the server's list of workers while a worker starts. */
+  startedTimer: NodeJS.Timeout | null;
+  stopTimers: NodeJS.Timeout[];
+  exited: Promise<void> | null;
+}
+
+/** A label the server accepts for a worker: letters, digits, `_`, `.` and `-`, at most 63 characters. */
+export function defaultWorkerLabel(): string {
+  const host = os
+    .hostname()
+    .replace(/\.local$/i, "")
+    .replace(/[^A-Za-z0-9_.-]+/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .slice(0, 63);
+  return host || "desktop";
+}
+
+/** The folder name of a server's clients: its host (and port). */
+function serverKey(origin: string): string {
+  const url = new URL(origin);
+  return url.host.replace(/[^A-Za-z0-9.-]+/g, "_");
+}
+
+/**
+ * Runs this computer's clients for the connected server: installs the front doors
+ * (@octomerge/otti-worker with @octomerge/otti, @octomerge/otti-browser, and Otti Connect)
+ * at the server's target release into the app's own folder, and starts them with the app's
+ * executable acting as Node, as their bins expect. They use their default state, so a later
+ * start by hand finds the same identity, and they keep updating themselves.
+ */
+export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }> {
+  private readonly processes = new Map<LocalClientKind, ClientProcess>();
+  private installing: Promise<void> = Promise.resolve();
+  /** Servers and clients the person declined in this run: a page can't ask again, the tray can. */
+  private declined = new Set<string>();
+  private release: { origin: string; value: ClientRelease | null; at: number } | null = null;
+  /** A worker that runs on this computer without the app, as the last check found it, and why the
+   * app uses it (shown as the worker's state while the app's own worker doesn't run). */
+  private outside: { worker: ThisComputersWorker; reason: string } | null = null;
+  /** The server's list of the account's workers, as the last check read it (null: unreadable). */
+  private listed: { origin: string; at: number; workers: ListedWorker[] | null } | null = null;
+  private checking: Promise<ThisComputersWorker | null> | null = null;
+  private checkedAt = 0;
+  /** The state folder of the worker the app runs (or ran): while it runs, and after it stopped until its locks are
+   * released (at most OWN_WORKER_GRACE_MS), what runs there is the app's own worker, never one started without it. */
+  private ownWorker: { directory: string; stoppedAt: number | null } | null = null;
+  /** When the server was last asked for the running browser's label. */
+  private browserLookupAt = 0;
+
+  constructor(
+    private readonly account: AccountService,
+    private readonly loadRelease: (origin: string, token: string) => Promise<ClientRelease | null>,
+    /** Asks the person in a native dialog; resolves with their answer. */
+    private readonly confirm: (message: string, detail: string) => Promise<boolean>,
+  ) {
+    super();
+    for (const kind of KINDS)
+      this.processes.set(kind, {
+        kind,
+        state: "not-installed",
+        child: null,
+        adoptedPid: null,
+        version: null,
+        label: null,
+        startedAt: null,
+        lastError: null,
+        stopRequested: false,
+        launching: false,
+        recent: [],
+        log: this.logFor(kind),
+        startedTimer: null,
+        stopTimers: [],
+        exited: null,
+      });
+    this.refreshInstalled();
+    // Clients an earlier run left are the app's own: adopt them before looking for a worker started without it.
+    void this.adoptOrphans().then(() => this.checkThisComputer());
+    setInterval(() => void this.checkThisComputer(), THIS_COMPUTER_CHECK_MS).unref?.();
+  }
+
+  private recordsFile(): string {
+    return path.join(app.getPath("userData"), "clients-running.json");
+  }
+
+  private readRecords(): RunningRecord[] {
+    try {
+      const value = JSON.parse(fs.readFileSync(this.recordsFile(), "utf8")) as unknown;
+      return Array.isArray(value) ? value.filter((record): record is RunningRecord => !!record && typeof record.pid === "number" && typeof record.kind === "string" && typeof record.server === "string") : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeRecords(records: RunningRecord[]) {
+    try {
+      fs.writeFileSync(this.recordsFile(), `${JSON.stringify(records, null, 2)}\n`, { mode: 0o600 });
+    } catch {
+      // The record only helps a later run.
+    }
+  }
+
+  /** Whether `pid` is a client this app started: alive, and running the app's client launcher. On
+   * Windows a process list names only the executable, which the app's own helper processes share,
+   * so nothing is recognized there. */
+  private async isOurClient(pid: number): Promise<boolean> {
+    if (pid === process.pid || process.platform === "win32") return false;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+    const command = await new Promise<string>((resolve) => {
+      if (process.platform === "linux") {
+        fs.readFile(`/proc/${pid}/cmdline`, "utf8", (error, text) => resolve(error ? "" : text.replace(/\0/g, " ")));
+        return;
+      }
+      const child = spawn("ps", ["-o", "command=", "-p", String(pid)], { stdio: ["ignore", "pipe", "ignore"] });
+      let output = "";
+      child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString("utf8")));
+      child.once("error", () => resolve(""));
+      child.once("exit", () => resolve(output));
+    });
+    // The worker's and browser's launcher, or a client run from the app's own client folders (Otti Connect on Node.js).
+    return command.includes("client-host.cjs") || command.includes(path.join(app.getPath("userData"), "clients"));
+  }
+
+  /** Clients an earlier run started and that still run (after a crash or a force quit) are shown as
+   * running again, and Stop stops them. */
+  private async adoptOrphans(): Promise<void> {
+    const kept: RunningRecord[] = [];
+    for (const record of this.readRecords()) {
+      if (!(await this.isOurClient(record.pid))) continue;
+      kept.push(record);
+      const entry = this.processes.get(record.kind);
+      if (!entry || record.server !== this.account.server || entry.child || entry.adoptedPid) continue;
+      entry.adoptedPid = record.pid;
+      this.set(record.kind, { state: "running", label: record.label, startedAt: record.startedAt, lastError: `Started by an earlier run of the app (PID ${record.pid}).` });
+      if (record.kind === "worker" && record.label) this.ownWorker = { directory: workerStateDirectory(defaultWorkerRoot(), record.server, record.label), stoppedAt: null };
+      if (record.kind === "browser" && !record.label) void this.learnBrowserLabel();
+      const watch = setInterval(async () => {
+        if (entry.adoptedPid !== record.pid) return clearInterval(watch);
+        if (await this.isOurClient(record.pid)) return;
+        clearInterval(watch);
+        entry.adoptedPid = null;
+        this.writeRecords(this.readRecords().filter((item) => item.pid !== record.pid));
+        this.ownWorkerStopped(record.kind);
+        this.set(record.kind, { state: entry.version ? "stopped" : "not-installed", startedAt: null, lastError: null });
+      }, 3_000);
+    }
+    this.writeRecords(kept);
+  }
+
+  /** Each server's clients log on their own: logs/<server>/<client>.log. */
+  private logFor(kind: LocalClientKind, origin = this.account.server): RotatingLog {
+    return new RotatingLog(origin ? path.join(serverKey(origin), kind) : kind);
+  }
+
+  /** Each client of a server has its own folder, so installing one never touches another that runs. */
+  private prefix(kind: LocalClientKind, origin = this.account.server): string | null {
+    return origin ? path.join(app.getPath("userData"), "clients", serverKey(origin), kind) : null;
+  }
+
+  private packageOf(kind: LocalClientKind, release: ClientRelease | null): string | null {
+    return release?.packages[kind] ?? { worker: "@octomerge/otti-worker", browser: "@octomerge/otti-browser", connect: "@octomerge/otti-connect" }[kind];
+  }
+
+  private installedVersion(kind: LocalClientKind, name: string | null, origin = this.account.server): string | null {
+    const prefix = this.prefix(kind, origin);
+    if (!prefix || !name) return null;
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(prefix, "node_modules", ...name.split("/"), "package.json"), "utf8")) as { version?: unknown };
+      return typeof manifest.version === "string" ? manifest.version : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Updates what each idle client shows from what is installed for the current server. */
+  refreshInstalled(): void {
+    for (const entry of this.processes.values()) {
+      if (entry.child) continue;
+      entry.version = this.installedVersion(entry.kind, this.packageOf(entry.kind, this.release?.value ?? null));
+      if (entry.state === "not-installed" || entry.state === "stopped") entry.state = entry.version ? "stopped" : "not-installed";
+    }
+    this.emitStatuses();
+  }
+
+  private autoStartOf(kind: LocalClientKind): boolean {
+    const origin = this.account.server;
+    return !!origin && settings().autoStart[origin]?.[kind] === true;
+  }
+
+  /** Whether the app runs the client, or is about to: started, adopted from an earlier run, or starting. */
+  private active(entry: ClientProcess): boolean {
+    return !!entry.child || !!entry.adoptedPid || entry.launching;
+  }
+
+  status(kind: LocalClientKind): LocalClientStatus {
+    const entry = this.processes.get(kind)!;
+    // While the app's own worker doesn't run, a worker started without it is this computer's worker.
+    const outside = kind === "worker" && !this.active(entry) ? this.outside : null;
+    return {
+      kind,
+      state: outside ? "external" : entry.state,
+      version: entry.version,
+      targetVersion: kind === "connect" ? (this.release?.value?.connectVersion ?? null) : (this.release?.value?.targetVersion ?? null),
+      // The app neither stops nor watches a worker it didn't start: no PID of its own.
+      pid: outside ? null : (entry.child?.pid ?? entry.adoptedPid ?? null),
+      label: outside ? outside.worker.label : entry.label,
+      startedAt: outside ? null : entry.startedAt,
+      lastError: outside ? outside.reason : entry.lastError,
+      autoStart: this.autoStartOf(kind),
+    };
+  }
+
+  statuses(): LocalClientStatus[] {
+    return KINDS.map((kind) => this.status(kind));
+  }
+
+  private emitStatuses() {
+    this.emit("clients", this.statuses());
+  }
+
+  private set(kind: LocalClientKind, change: Partial<Pick<ClientProcess, "state" | "lastError" | "version" | "label" | "startedAt">>) {
+    Object.assign(this.processes.get(kind)!, change);
+    this.emitStatuses();
+  }
+
+  clientLog(kind: LocalClientKind): string {
+    return this.processes.get(kind)?.log.tail() ?? "";
+  }
+
+  setAutoStart(kind: LocalClientKind, autoStart: boolean): LocalClientStatus {
+    const origin = this.account.server;
+    if (origin)
+      updateSettings((current) => {
+        current.autoStart[origin] = { ...current.autoStart[origin], [kind]: autoStart };
+      });
+    this.emitStatuses();
+    return this.status(kind);
+  }
+
+  /** The server's release for the clients, read at most every five minutes. */
+  async currentRelease(force = false): Promise<ClientRelease | null> {
+    const origin = this.account.server;
+    const token = this.account.token(origin);
+    if (!origin || !token) return null;
+    if (!force && this.release?.origin === origin && Date.now() - this.release.at < 5 * 60_000) return this.release.value;
+    const value = await this.loadRelease(origin, token);
+    this.release = { origin, value, at: Date.now() };
+    this.refreshInstalled();
+    return value;
+  }
+
+  /**
+   * Whether the person allows `origin` to install and run `kind` here, from the release's registry:
+   * asked in a native dialog the first time, and again when the registry or the packages change.
+   * The server's UI can't answer it: only the main process shows it.
+   */
+  private async consent(kind: LocalClientKind, origin: string, release: ClientRelease): Promise<boolean> {
+    const packages = this.wantedPackages(kind, release).map(({ name }) => name);
+    const given = settings().clientConsent[origin];
+    if (given && given.registry === release.registry && packages.every((name) => given.packages.includes(name))) return true;
+    if (this.declined.has(`${origin}\u0000${kind}`)) return false;
+    const names = { worker: "otti-worker", browser: "otti-browser", connect: "Otti Connect" } as const;
+    const what = {
+      worker: "It will run commands and open terminals for your agents on this computer.",
+      browser: "It will run a Chrome that your agents control on this computer.",
+      connect: "It will run your coding agents on this computer for that server.",
+    } as const;
+    const allowed = await this.confirm(
+      // A short heading: Windows cuts a long one off, and a server's host name can be long. The details name the server.
+      `Install ${names[kind]} on this computer?`,
+      `${new URL(origin).host} asks to install and run ${names[kind]} here. ${what[kind]}\n\nServer: ${origin}\nPackages: ${packages.join(", ")}\nFrom: ${release.registry}\n\nYou can withdraw this in Settings.`,
+    );
+    if (!allowed) this.declined.add(`${origin}\u0000${kind}`);
+    if (allowed)
+      updateSettings((current) => {
+        const previous = current.clientConsent[origin];
+        const kept = previous && previous.registry === release.registry ? previous.packages : [];
+        current.clientConsent[origin] = { registry: release.registry, packages: [...new Set([...kept, ...packages])].sort() };
+      });
+    return allowed;
+  }
+
+  /** Withdraws what `origin` was allowed to install and run here; the clients started for it stop. */
+  async revokeConsent(origin: string): Promise<void> {
+    if (origin === this.account.server) await this.stopAll();
+    updateSettings((current) => {
+      delete current.clientConsent[origin];
+      if (current.autoStart[origin]) delete current.autoStart[origin];
+    });
+    this.emitStatuses();
+  }
+
+  /** What `kind` installs at the server's release: the front doors and their versions. */
+  private wantedPackages(kind: LocalClientKind, release: ClientRelease): Array<{ name: string; version: string }> {
+    const wanted: Array<{ name: string; version: string }> = [];
+    const add = (name: string | null, version: string | null) => {
+      if (name && version) wanted.push({ name, version });
+    };
+    if (kind === "worker") {
+      add(release.packages.worker, release.targetVersion);
+      add(release.packages.cli, release.targetVersion);
+    } else if (kind === "browser") add(release.packages.browser, release.targetVersion);
+    else add(release.packages.connect, release.connectVersion);
+    return wanted;
+  }
+
+  /**
+   * Installs what `kind` needs at the server's release into its own folder: every package of the
+   * client is downloaded from the registry and checked against its SHA-512 integrity first (the
+   * server's when it gives them, else the registry's metadata), then npm installs the verified
+   * archives without running any package scripts.
+   */
+  private async install(kind: LocalClientKind, release: ClientRelease, runtime: BunRuntime, systemOrOwnNode: NodeRuntime, origin: string): Promise<void> {
+    const prefix = this.prefix(kind, origin)!;
+    const wanted = this.wantedPackages(kind, release);
+    if (!wanted.length) throw new Error(kind === "connect" ? "This server offers no Otti Connect." : "This server names no client release.");
+    if (wanted.every(({ name, version }) => this.installedVersion(kind, name, origin) === version)) return;
+    const processLog = this.processes.get(kind)!.log;
+    const log = (text: string) => processLog.write(text.endsWith("\n") ? text : `${text}\n`);
+    // A Node.js reached through a version manager's shim has no npm beside it: the app's own Node.js installs then.
+    let node = systemOrOwnNode;
+    let npmCli = npmCliOf(node);
+    if (!npmCli && node.source === "system") {
+      log(`npm isn't next to ${node.node}: installing with the app's own Node.js.`);
+      node = await ensureNodeRuntime(log, true);
+      npmCli = npmCliOf(node);
+    }
+    if (!npmCli) throw new Error(`npm wasn't found next to ${node.node}.`);
+    log(`\n${new Date().toISOString()} [otti-desktop] Installing ${wanted.map(({ name, version }) => `${name}@${version}`).join(", ")} from ${release.registry}`);
+    fs.mkdirSync(path.dirname(prefix), { recursive: true });
+    const staging = `${prefix}.staging-${process.pid}`;
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.mkdirSync(staging, { recursive: true });
+    try {
+      const archives = await downloadVerified({ registry: release.registry, packages: wanted, expected: release.integrity, revision: release.revision, directory: staging, log });
+      await installArchives({
+        node,
+        npmCli,
+        registry: release.registry,
+        archives,
+        staging,
+        target: prefix,
+        env: { ...this.clientEnvironment(runtime, node), npm_config_update_notifier: "false", npm_config_fund: "false" },
+        log,
+        ...(kind === "worker" ? { ptyHelper: path.join("node_modules", "@ricsam", "r5d-worker", "dist", "mjs", "runtime", "pty-host.mjs") } : {}),
+      });
+    } catch (error) {
+      fs.rmSync(staging, { recursive: true, force: true });
+      throw error;
+    }
+    for (const { name, version } of wanted) if (this.installedVersion(kind, name, origin) !== version) throw new Error(`${name}@${version} didn't install.`);
+  }
+
+  /** The environment of the clients: the person's own, with the Bun the app chose first on PATH and
+   * nothing that would make a client use another sign-in than the machine's saved one. */
+  private clientEnvironment(runtime: BunRuntime, node?: NodeRuntime | null): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const name of Object.keys(env)) if (name.startsWith("OTTI_") || name.startsWith("R5D_") || name === "ELECTRON_RUN_AS_NODE" || name.startsWith("npm_")) delete env[name];
+    const pathName = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+    env[pathName] = [path.dirname(runtime.path), node?.binDirectory, env[pathName]].filter(Boolean).join(path.delimiter);
+    return env;
+  }
+
+  /** The bin file a front door's package names for its command. */
+  private binOf(kind: LocalClientKind, name: string, origin: string): string {
+    const directory = path.join(this.prefix(kind, origin)!, "node_modules", ...name.split("/"));
+    const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8")) as { bin?: string | Record<string, string> };
+    const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin ? Object.values(manifest.bin)[0] : undefined;
+    if (!bin) throw new Error(`${name} has no command.`);
+    const file = path.resolve(directory, bin);
+    if (!file.startsWith(directory + path.sep)) throw new Error(`${name} names a command outside its package.`);
+    return file;
+  }
+
+  /** Starts `kind` for the connected server. `checked`: the caller looked for this computer's worker
+   * just now (`refusal`), so the start goes ahead at once and answers "installing". */
+  async start(kind: LocalClientKind, options: ClientStartOptions = {}, fromPerson = false, checked = false): Promise<LocalClientStatus> {
+    if (fromPerson && this.account.server) this.declined.delete(`${this.account.server}\u0000${kind}`);
+    const process_ = this.processes.get(kind);
+    if (!process_) throw new Error("Unknown client.");
+    if (process_.launching || process_.adoptedPid) return this.status(kind);
+    if (process_.child) {
+      // A client that runs but fails to start (its life vest restarting it) is stopped and started afresh.
+      if (process_.state !== "failed") return this.status(kind);
+      await this.stop(kind);
+    }
+    process_.launching = true;
+    let refused = false;
+    try {
+      // One worker per computer: a worker that already runs here, whichever server it serves, answers the start.
+      refused = kind === "worker" && !checked && (await this.checkThisComputer(true)) !== null;
+      if (!refused) return await this.launch(kind, process_, options);
+    } finally {
+      process_.launching = false;
+    }
+    log.info(`Not starting a worker: ${this.outside?.worker.label ? `worker ${this.outside.worker.label}` : "a worker"} already runs on this computer.`);
+    this.emitStatuses();
+    return this.status(kind);
+  }
+
+  /**
+   * Whether a start of `kind` is refused before anything installs: a worker, while this computer
+   * already runs one that the app didn't start (Otti Desktop runs one worker per computer). Answers
+   * the refused start's status (`external`, with the worker's label and why), or null.
+   */
+  async refusal(kind: LocalClientKind): Promise<LocalClientStatus | null> {
+    const entry = this.processes.get(kind);
+    // A start of the app's own worker that runs, or is starting, answers with it (start).
+    if (kind !== "worker" || !entry || entry.launching || entry.adoptedPid || (entry.child && entry.state !== "failed")) return null;
+    return (await this.checkThisComputer(true)) ? this.status(kind) : null;
+  }
+
+  /** The statuses as they are, and a new look for this computer's worker when the last is a few
+   * seconds old (the UI asks when it shows them); what it finds follows as a "clients" event. A running browser
+   * whose label the server hasn't told yet is looked up again. */
+  statusesChecked(): LocalClientStatus[] {
+    if (!this.checking && Date.now() - this.checkedAt > 3_000) void this.checkThisComputer(true);
+    const browser = this.processes.get("browser")!;
+    if (this.active(browser) && browser.state === "running" && !browser.label && Date.now() - this.browserLookupAt > BROWSER_LOOKUP_MS) void this.learnBrowserLabel();
+    return this.statuses();
+  }
+
+  /**
+   * Learns the label the server lists this computer's browser by (the status's `label`, which marks its rows "this
+   * computer" in the web app): the browser that its state folder's binding names, as `GET /api/user/browsers` lists
+   * it. The browser says neither its label nor its ID in its output.
+   */
+  private async learnBrowserLabel(): Promise<void> {
+    const entry = this.processes.get("browser")!;
+    const origin = this.account.server;
+    const token = this.account.token(origin);
+    if (!origin || !token || !this.active(entry)) return;
+    this.browserLookupAt = Date.now();
+    let label: string | null;
+    try {
+      const result = await requestJson(`${origin}/api/user/browsers`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 10_000 });
+      if (!result.ok) return;
+      label = thisComputersBrowserLabel(readListedBrowsers(result.body), browserResourceId(origin));
+    } catch {
+      return;
+    }
+    if (!label || origin !== this.account.server || !this.active(entry) || entry.label === label) return;
+    this.set("browser", { label });
+    // A later run that adopts it keeps the label.
+    const pid = entry.child?.pid ?? entry.adoptedPid;
+    if (pid) this.writeRecords(this.readRecords().map((record) => (record.pid === pid ? { ...record, label } : record)));
+  }
+
+  /** The app's own worker stopped (or a client of another kind, which changes nothing): its state folder stays the
+   * app's until its locks are released. */
+  private ownWorkerStopped(kind: LocalClientKind, startedElsewhere = false): void {
+    if (kind !== "worker" || !this.ownWorker) return;
+    // A start that found another copy holding the same state never ran: those locks are that copy's.
+    if (startedElsewhere) this.ownWorker = null;
+    else this.ownWorker.stoppedAt ??= Date.now();
+    // Looks again soon, so that what runs here settles once the locks are released.
+    setTimeout(() => void this.checkThisComputer(), 2_000).unref?.();
+  }
+
+  /** The state folders of the app's own worker for the check: none once its locks are released after it stopped, or
+   * after the grace (a process that outlives it that long is no longer the app's). */
+  private async ownWorkerDirectories(): Promise<string[]> {
+    const own = this.ownWorker;
+    if (!own) return [];
+    if (own.stoppedAt !== null && (Date.now() - own.stoppedAt > OWN_WORKER_GRACE_MS || (await workerRunningIn(own.directory)) === null)) {
+      if (this.ownWorker === own) this.ownWorker = null;
+      return [];
+    }
+    return [own.directory];
+  }
+
+  /**
+   * Looks for a worker that runs on this computer without the app (this-computer.ts): on sign-in,
+   * a change of server, every 30 seconds, before a start and when the UI asks. `fresh` reads the
+   * server's list of workers anew unless it is a few seconds old.
+   */
+  checkThisComputer(fresh = false): Promise<ThisComputersWorker | null> {
+    if (this.checking) return this.checking;
+    const run = (async () => {
+      const origin = this.account.server;
+      const token = this.account.token(origin);
+      let listed: ListedWorker[] | null = null;
+      if (origin && token) {
+        if (this.listed?.origin === origin && Date.now() - this.listed.at < (fresh ? FRESH_LIST_MS : THIS_COMPUTER_CHECK_MS - 5_000)) listed = this.listed.workers;
+        else {
+          listed = await this.listWorkers(origin, token);
+          this.listed = { origin, at: Date.now(), workers: listed };
+        }
+      }
+      let found: ThisComputersWorker | null;
+      try {
+        found = await findThisComputersWorker({ origin, listed, names: this.knownWorkerNames(), own: await this.ownWorkerDirectories() });
+      } catch (error) {
+        log.warn("Can't look for this computer's worker:", describeError(error));
+        return this.outside?.worker ?? null;
+      }
+      // The server changed meanwhile: the check for the new one decides.
+      if (origin === this.account.server) this.applyOutside(found, origin, listed !== null);
+      return found;
+    })().finally(() => {
+      this.checking = null;
+      this.checkedAt = Date.now();
+    });
+    this.checking = run;
+    return run;
+  }
+
+  private applyOutside(found: ThisComputersWorker | null, origin: string | null, listRead: boolean) {
+    const next = found ? { worker: found, reason: outsideReason(found, origin, listRead) } : null;
+    const entry = this.processes.get("worker")!;
+    // A start that found another copy holding the same state (EXTERNAL_PATTERNS): that copy has stopped since.
+    const released = !next && !this.active(entry) && entry.state === "external";
+    if (released) Object.assign(entry, { state: entry.version ? "stopped" : "not-installed", lastError: null });
+    if (!released && JSON.stringify(next) === JSON.stringify(this.outside)) return;
+    if (JSON.stringify(next?.worker) !== JSON.stringify(this.outside?.worker))
+      log.info(next ? `This computer's worker runs without the app: ${next.worker.label ?? "label unknown"} (${next.worker.server ?? "server unknown"}, PID ${next.worker.pid ?? "unknown"}).` : "No worker runs on this computer without the app.");
+    this.outside = next;
+    this.emitStatuses();
+  }
+
+  /** Servers and labels that may name a worker's state folder: the labels this app used or would
+   * use for the servers it knows, and those of the clients it started. */
+  private knownWorkerNames(): Array<{ server: string; label: string }> {
+    const current = settings();
+    const records = this.readRecords();
+    const servers = [...new Set([this.account.server, ...current.recentServers, ...Object.keys(current.workerLabels), ...records.map((record) => record.server)])].filter(
+      (server): server is string => typeof server === "string" && /^https?:\/\//.test(server),
+    );
+    return servers.flatMap((server) =>
+      [...new Set([current.workerLabels[server], defaultWorkerLabel(), ...records.filter((record) => record.server === server && record.kind === "worker").map((record) => record.label)])]
+        .filter((label): label is string => typeof label === "string" && !!label)
+        .map((label) => ({ server, label })),
+    );
+  }
+
+  /** The account's workers on `origin` (GET /api/user/workers), or null when they can't be read. */
+  private async listWorkers(origin: string, token: string): Promise<ListedWorker[] | null> {
+    try {
+      const result = await requestJson(`${origin}/api/user/workers`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 10_000 });
+      return result.ok ? readListedWorkers(result.body) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async launch(kind: LocalClientKind, process_: ClientProcess, options: ClientStartOptions): Promise<LocalClientStatus> {
+    const origin = this.account.server;
+    const token = this.account.token(origin);
+    if (!origin || !token) {
+      this.set(kind, { state: process_.version ? "stopped" : "not-installed", lastError: "Sign in first." });
+      return this.status(kind);
+    }
+    const account = this.account.account();
+    if (kind === "worker" && !account.canRunWorker) {
+      this.set(kind, { lastError: "This sign-in doesn't allow running a worker. Allow this computer to run a worker (Full access) first." });
+      return this.status(kind);
+    }
+    if (kind === "browser" && !account.canRunWorker && !this.account.canRunBrowser()) {
+      this.set(kind, { lastError: "This sign-in doesn't allow connecting a browser. Sign in again with Full access." });
+      return this.status(kind);
+    }
+    process_.stopRequested = false;
+    process_.recent = [];
+    this.set(kind, { state: "installing", lastError: null });
+
+    let bin: string;
+    let runtime: BunRuntime;
+    let node: NodeRuntime | null = null;
+    try {
+      const release = await this.currentRelease(true);
+      // Out of reach of the server, a client installed before starts as it is (it updates itself later).
+      const installedBefore = this.installedVersion(kind, this.packageOf(kind, null), origin);
+      if (!release && !installedBefore) throw new Error(`${origin} didn't say which client release to install.`);
+      const progress = (message: string) => {
+        log.info(message);
+        process_.log.write(`${new Date().toISOString()} [otti-desktop] ${message}\n`);
+      };
+      // The person allows this server, with this registry and these packages, to run code here (asked once).
+      if (release && !(await this.consent(kind, origin, release))) {
+        this.set(kind, { state: installedBefore ? "stopped" : "not-installed", lastError: "Not allowed on this computer. Start it from the tray's menu to be asked again." });
+        return this.status(kind);
+      }
+      runtime = await ensureRuntime(progress);
+      // npm installs the verified packages; the worker's keeper opens terminals with Node.js, and Otti Connect's agents need it.
+      const nodeRuntime = await ensureNodeRuntime(progress);
+      node = kind === "browser" ? null : nodeRuntime;
+      if (release) {
+        // One install at a time: a fresh client folder each, swapped in once it installed.
+        const install = this.installing.then(() => this.install(kind, release, runtime, nodeRuntime, origin));
+        this.installing = install.catch(() => undefined);
+        await install;
+      } else progress(`${origin} is out of reach: starting the installed ${installedBefore}.`);
+      const name = this.packageOf(kind, release);
+      if (!name) throw new Error("This server offers no Otti Connect.");
+      bin = this.binOf(kind, name, origin);
+      this.set(kind, { version: this.installedVersion(kind, name, origin) });
+    } catch (error) {
+      if (process_.stopRequested) {
+        this.set(kind, { state: process_.version ? "stopped" : "not-installed" });
+        return this.status(kind);
+      }
+      log.warn(`Can't install the ${kind}:`, describeError(error));
+      this.set(kind, { state: "failed", lastError: describeError(error) });
+      return this.status(kind);
+    }
+    if (process_.stopRequested || origin !== this.account.server) {
+      this.set(kind, { state: "stopped" });
+      return this.status(kind);
+    }
+
+    const label = kind === "worker" ? (options.label?.trim() || settings().workerLabels[origin] || defaultWorkerLabel()) : null;
+    if (label && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(label)) {
+      this.set(kind, { state: "stopped", lastError: "A worker's label starts with a letter or digit, then letters, digits, _, . or -, at most 63 characters." });
+      return this.status(kind);
+    }
+    if (label && options.label)
+      updateSettings((current) => {
+        current.workerLabels[origin] = label;
+      });
+    const args = ["start", "--base-url", origin];
+    // On Windows a worker with a workspace runs in WSL2; this computer itself connects as a remote.
+    if (kind === "worker") args.push(...(process.platform === "win32" ? ["--remote"] : []), "--label", label!);
+    this.spawnClient(kind, bin, args, runtime, node, label, null);
+    return this.status(kind);
+  }
+
+  private clientHostPath(): string {
+    // client-host.cjs is unpacked from the app archive, so the executable acting as Node can read it as a plain file.
+    return appPath("dist", "main", "client-host.cjs").replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+  }
+
+  private spawnClient(kind: LocalClientKind, bin: string, args: string[], runtime: BunRuntime, node: NodeRuntime | null, label: string | null, warning: string | null) {
+    const process_ = this.processes.get(kind)!;
+    // Otti Connect is a Node program that starts copies of itself with its own executable: it runs on
+    // Node.js itself. The worker's and the browser's launchers start Bun, so the app's executable acting
+    // as Node runs them (client-host.cjs removes that setting before the launcher starts the client).
+    const onNode = kind === "connect" && node !== null;
+    const env = onNode ? this.clientEnvironment(runtime, node) : { ...this.clientEnvironment(runtime, node), ELECTRON_RUN_AS_NODE: "1" };
+    process_.log.write(
+      `\n${new Date().toISOString()} [otti-desktop] Starting ${path.basename(bin)} ${args.join(" ")} (Bun ${runtime.version}, ${runtime.source}${node ? `; Node.js ${node.version}, ${node.source}` : ""})\n`,
+    );
+    let child: ChildProcess;
+    try {
+      child = spawn(onNode ? node!.node : process.execPath, onNode ? [bin, ...args] : [this.clientHostPath(), bin, ...args], {
+        env,
+        cwd: os.homedir(),
+        stdio: ["ignore", "pipe", "pipe"],
+        // Its own process group, so a stop reaches the client and everything it started, as a terminal's Ctrl+C does.
+        detached: process.platform !== "win32",
+        windowsHide: true,
+      });
+    } catch (error) {
+      this.set(kind, { state: "failed", lastError: `Can't start the ${kind}: ${describeError(error)}` });
+      return;
+    }
+    process_.child = child;
+    if (child.pid !== undefined && this.account.server) {
+      const record: RunningRecord = { kind, server: this.account.server, pid: child.pid, startedAt: new Date().toISOString(), label };
+      this.writeRecords([...this.readRecords().filter((item) => item.kind !== kind || item.server !== record.server), record]);
+      // What runs in this worker's state folder from now on is the app's own worker.
+      if (kind === "worker" && label) this.ownWorker = { directory: workerStateDirectory(defaultWorkerRoot(), this.account.server, label), stoppedAt: null };
+    }
+    let external: string | null = null;
+    let unavailable: string | null = null;
+    let partial = "";
+    const onOutput = (chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      process_.log.write(text);
+      const lines = (partial + text).split(/\r?\n/);
+      partial = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        process_.recent.push(line);
+        if (process_.recent.length > 20) process_.recent.shift();
+        if (!external && EXTERNAL_PATTERNS.some((pattern) => pattern.test(line))) external = line.trim();
+        if (!unavailable && UNAVAILABLE_PATTERNS.some((pattern) => pattern.test(line))) unavailable = line.trim();
+        if (process_.child !== child || process_.stopRequested) continue;
+        // What the client says decides its state: connected is running, a failed start is failed
+        // (while its life vest tries again), and connecting again after that is running again.
+        if (CONNECTED_PATTERNS[kind].some((pattern) => pattern.test(line))) {
+          if (process_.state !== "running" || process_.lastError !== warning) this.set(kind, { state: "running", lastError: warning });
+          // The browser's label is the server's to tell: its rows are marked "this computer" by it.
+          if (kind === "browser" && !process_.label) void this.learnBrowserLabel();
+        } else if (FAILURE_PATTERNS[kind].some((pattern) => pattern.test(line))) {
+          this.set(kind, { state: "failed", lastError: line.replace(/^\S+Z\s+/, "").trim().slice(0, 500) });
+        }
+      }
+    };
+    child.stdout?.on("data", onOutput);
+    child.stderr?.on("data", onOutput);
+    this.set(kind, { state: "starting", startedAt: new Date().toISOString(), label, lastError: warning });
+    // A worker whose output doesn't say it connected is running once the server lists it as connected.
+    if (kind === "worker" && label) {
+      const check = async () => {
+        if (process_.child !== child) return;
+        if (process_.state === "starting" && (await this.serverSaysConnected(label))) {
+          if (process_.child === child && process_.state === "starting") this.set(kind, { state: "running", lastError: warning });
+        }
+        if (process_.child === child && process_.state === "starting") process_.startedTimer = setTimeout(() => void check(), SERVER_CHECK_MS);
+      };
+      process_.startedTimer = setTimeout(() => void check(), SERVER_CHECK_MS);
+    }
+    process_.exited = new Promise<void>((resolve) => {
+      const finish = (code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
+        if (process_.child !== child) return resolve();
+        process_.child = null;
+        if (child.pid !== undefined) this.writeRecords(this.readRecords().filter((item) => item.pid !== child.pid));
+        if (process_.startedTimer) clearTimeout(process_.startedTimer);
+        process_.startedTimer = null;
+        for (const timer of process_.stopTimers) clearTimeout(timer);
+        process_.stopTimers = [];
+        process_.log.write(`${new Date().toISOString()} [otti-desktop] The ${kind} exited (${error ? error.message : signal ? signal : `code ${code}`})\n`);
+        this.ownWorkerStopped(kind, !!external);
+        const last = process_.recent.slice(-3).join(" ").trim();
+        if (process_.stopRequested) this.set(kind, { state: "stopped", startedAt: null, lastError: null });
+        else if (external) this.set(kind, { state: "external", startedAt: null, lastError: external });
+        else if (unavailable) this.set(kind, { state: "unavailable", startedAt: null, lastError: unavailable });
+        // 78 (EX_CONFIG): a refused sign-in, or a setup the client can't start with; its own words say which.
+        else if (code === 78)
+          this.set(kind, {
+            state: "failed",
+            startedAt: null,
+            lastError: last || "The client stopped: its sign-in or its setup was refused (exit code 78). Its log says more.",
+          });
+        else if (code === 127) this.set(kind, { state: "failed", startedAt: null, lastError: last || "No Bun was found to run the client." });
+        else this.set(kind, { state: code === 0 ? "stopped" : "failed", startedAt: null, lastError: code === 0 ? null : last || `It exited (${signal ?? code}).` });
+        resolve();
+      };
+      child.once("error", (error) => finish(null, null, error));
+      child.once("exit", (code, signal) => finish(code, signal));
+    });
+  }
+
+  async stop(kind: LocalClientKind): Promise<LocalClientStatus> {
+    const process_ = this.processes.get(kind);
+    if (!process_) throw new Error("Unknown client.");
+    process_.stopRequested = true;
+    const child = process_.child;
+    if ((!child || child.pid === undefined) && process_.adoptedPid) return this.stopAdopted(kind, process_);
+    if (!child || child.pid === undefined) {
+      if (process_.state === "installing") this.set(kind, { state: "stopping" });
+      return this.status(kind);
+    }
+    this.set(kind, { state: "stopping" });
+    const pid = child.pid;
+    if (process.platform === "win32") {
+      // Windows has no signals: end the client and every process it started.
+      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).once("error", (error) => log.warn("taskkill failed:", error.message));
+    } else {
+      const signalGroup = (signal: NodeJS.Signals) => {
+        try {
+          process.kill(-pid, signal);
+        } catch {
+          try {
+            child.kill(signal);
+          } catch {
+            // Gone already.
+          }
+        }
+      };
+      signalGroup("SIGINT");
+      process_.stopTimers.push(
+        setTimeout(() => signalGroup("SIGTERM"), STOP_GRACE_MS),
+        setTimeout(() => signalGroup("SIGKILL"), STOP_GRACE_MS * 2),
+      );
+    }
+    await process_.exited;
+    return this.status(kind);
+  }
+
+  /** Stops a client an earlier run left running: its process group (or tree, on Windows), as Stop does. */
+  private async stopAdopted(kind: LocalClientKind, process_: ClientProcess): Promise<LocalClientStatus> {
+    const pid = process_.adoptedPid!;
+    if (!(await this.isOurClient(pid))) {
+      process_.adoptedPid = null;
+      this.set(kind, { state: process_.version ? "stopped" : "not-installed", startedAt: null, lastError: null });
+      return this.status(kind);
+    }
+    this.set(kind, { state: "stopping" });
+    {
+      const signal = (name: NodeJS.Signals) => {
+        try {
+          process.kill(-pid, name);
+        } catch {
+          // Gone already.
+        }
+      };
+      signal("SIGINT");
+      setTimeout(() => signal("SIGTERM"), STOP_GRACE_MS);
+      setTimeout(() => signal("SIGKILL"), STOP_GRACE_MS * 2);
+    }
+    for (let waited = 0; waited < STOP_GRACE_MS * 2 + 5_000 && (await this.isOurClient(pid)); waited += 500) await new Promise((resolve) => setTimeout(resolve, 500));
+    process_.adoptedPid = null;
+    this.writeRecords(this.readRecords().filter((item) => item.pid !== pid));
+    this.ownWorkerStopped(kind);
+    this.set(kind, { state: process_.version ? "stopped" : "not-installed", startedAt: null, lastError: null });
+    return this.status(kind);
+  }
+
+  /** Stops every client the app started (on quit, sign-out or a change of server). */
+  async stopAll(): Promise<void> {
+    await Promise.all(KINDS.filter((kind) => this.processes.get(kind)!.child || this.processes.get(kind)!.adoptedPid).map((kind) => this.stop(kind)));
+  }
+
+  /** The clients the app started that still run. */
+  running(): LocalClientKind[] {
+    return KINDS.filter((kind) => !!this.processes.get(kind)!.child || !!this.processes.get(kind)!.adoptedPid);
+  }
+
+  /** Starts the clients set to start with the app, for the connected server. */
+  async autoStart(): Promise<void> {
+    const origin = this.account.server;
+    if (!origin || !this.account.account().signedIn) return;
+    for (const kind of KINDS)
+      if (settings().autoStart[origin]?.[kind] && settings().clientConsent[origin] && !this.processes.get(kind)!.child) void this.start(kind);
+  }
+
+  /** A server change: the clients of the previous server stop, and what's installed is read again. `next` is the
+   * server the app switches to, whose clients log in a folder of their own (the account still names the previous
+   * one). This computer's worker is looked for again once the new server is connected (checkThisComputer). */
+  async serverChanged(next: string): Promise<void> {
+    await this.stopAll();
+    this.release = null;
+    this.listed = null;
+    for (const process_ of this.processes.values())
+      Object.assign(process_, { state: "not-installed", lastError: null, label: null, startedAt: null, recent: [], log: this.logFor(process_.kind, next) });
+    this.refreshInstalled();
+  }
+
+  /** Whether the server lists the worker `label` as connected (GET /api/user/workers). */
+  private async serverSaysConnected(label: string): Promise<boolean> {
+    const origin = this.account.server;
+    const token = this.account.token(origin);
+    if (!origin || !token) return false;
+    try {
+      const result = await requestJson(`${origin}/api/user/workers`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 10_000 });
+      const body = result.body as { workers?: Array<{ label?: string; status?: string }> } | Array<{ label?: string; status?: string }> | null;
+      const workers = Array.isArray(body) ? body : (body?.workers ?? []);
+      return workers.some((worker) => worker?.label === label && worker.status === "connected");
+    } catch {
+      return false;
+    }
+  }
+
+}

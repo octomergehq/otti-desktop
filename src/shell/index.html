@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Otti Desktop</title>
+    <link rel="stylesheet" href="./shell.css" />
+    <script type="module" src="./shell.ts"></script>
+  </head>
+  <body>
+    <div class="drag" aria-hidden="true"></div>
+    <main>
+      <!-- Holding the mark (pointer, touch, or Enter or Space) shows the server picker: another server is a deliberate choice. -->
+      <button id="mark" class="mark" type="button" aria-label="Otti Desktop. Hold to change the server.">
+        <img src="../../assets/otti-mark.svg" alt="" width="66" height="64" draggable="false" />
+      </button>
+      <h1 id="title">Otti Desktop</h1>
+      <p id="message"></p>
+      <p id="detail" class="detail" hidden></p>
+      <div id="actions" class="actions"></div>
+      <form id="server-form" hidden>
+        <p id="picker-intro" class="picker-intro"></p>
+        <ul id="servers" class="servers" aria-label="Servers"></ul>
+        <label for="server">Another server</label>
+        <div class="row">
+          <input id="server" name="server" type="text" placeholder="https://example.com" autocomplete="url" spellcheck="false" autocapitalize="off" />
+          <button type="submit" id="connect" class="primary">Connect</button>
+        </div>
+        <p id="error" class="error" role="alert" hidden></p>
+      </form>
+    </main>
+  </body>
+</html>

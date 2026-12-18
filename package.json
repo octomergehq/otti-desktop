@@ -1,0 +1,35 @@
+{
+  "name": "@ricsam/r5d-desktop",
+  "productName": "Otti Desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Otti Desktop: your server's web app, a tray, notifications, and this computer's worker and browser in one app.",
+  "homepage": "https://octomerge.dev",
+  "license": "MIT",
+  "author": {
+    "name": "The Otti Desktop Authors"
+  },
+  "main": "dist/main/main.cjs",
+  "scripts": {
+    "dev": "bun scripts/dev.ts",
+    "build": "bun build.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "icons": "bun scripts/icons.ts",
+    "dist:mac": "bun scripts/dist.ts mac",
+    "dist:win": "bun scripts/dist.ts win",
+    "dist:linux": "bun scripts/dist.ts linux"
+  },
+  "trustedDependencies": [
+    "electron"
+  ],
+  "devDependencies": {
+    "@napi-rs/canvas": "1.2.1",
+    "@ricsam/r5d-api": "0.0.196-prod.1797271198515.g41c1ea943463bf26bda0d6d1bc13b9c185603282",
+    "@types/bun": "1.4.5",
+    "@types/node": "24.12.2",
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "electron-updater": "6.8.11",
+    "typescript": "5.9.3"
+  }
+}
