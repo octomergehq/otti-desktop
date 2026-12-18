@@ -30,6 +30,9 @@ export interface StoredSettings {
   trayHintShown: boolean;
   /** The newest app version a notification announced (each version is announced once). */
   updateNotified: string | null;
+  /** What opens folders (Open in editor): VS Code, or the application the person chose in the app's dialog, which
+   * stays remembered while VS Code is used. */
+  editor: { use: "vscode" | "application"; application: { name: string; path: string } | null };
 }
 
 const defaults = (): StoredSettings => ({
@@ -46,6 +49,7 @@ const defaults = (): StoredSettings => ({
   badge: true,
   trayHintShown: false,
   updateNotified: null,
+  editor: { use: "vscode", application: null },
 });
 
 function settingsFile(): string {
@@ -63,6 +67,17 @@ function storedServer(value: unknown): string {
   } catch {
     return DEFAULT_SERVER;
   }
+}
+
+/** The stored editor: an application only with a name and an absolute path (it is checked again when it opens). */
+function storedEditor(value: unknown): StoredSettings["editor"] {
+  const raw = value && typeof value === "object" ? (value as { use?: unknown; application?: unknown }) : {};
+  const chosen = raw.application && typeof raw.application === "object" ? (raw.application as { name?: unknown; path?: unknown }) : null;
+  const application =
+    chosen && typeof chosen.name === "string" && chosen.name.trim() && chosen.name.length <= 60 && typeof chosen.path === "string" && chosen.path.length <= 4096 && path.isAbsolute(chosen.path)
+      ? { name: chosen.name.trim(), path: chosen.path }
+      : null;
+  return { use: raw.use === "application" && application ? "application" : "vscode", application };
 }
 
 function sanitize(value: unknown): StoredSettings {
@@ -96,6 +111,7 @@ function sanitize(value: unknown): StoredSettings {
     badge: raw.badge !== false,
     trayHintShown: raw.trayHintShown === true,
     updateNotified: typeof raw.updateNotified === "string" && raw.updateNotified.length <= 50 ? raw.updateNotified : null,
+    editor: storedEditor(raw.editor),
   };
 }
 

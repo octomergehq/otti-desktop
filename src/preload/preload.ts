@@ -26,6 +26,8 @@ const METHODS = [
   "notify",
   "copyText",
   "openPath",
+  "openInEditor",
+  "chooseEditor",
   "uiSource",
   "setUiSource",
   "appSettings",

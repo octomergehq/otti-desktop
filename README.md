@@ -8,7 +8,8 @@ you, so one download gets everything going.
 - **The web app** of the server you sign in to, in the app's own window: the same chats, New Chat,
   Settings and everything else, always at the server's own version. Inside the app it adds what
   only the app can do: **Start worker on this computer** and **Start browser on this computer** in
-  the worker and browser menus, and Settings → **This computer**.
+  the worker and browser menus, **Open in VS Code**, **Reveal in Finder** and **Copy path** in a
+  branch's menu, and Settings → **This computer**.
 - **A tray icon** with the count of chats that need you, a menu of them, and your worker's and
   browser's status with Start and Stop.
 - **Notifications** when a chat asks you something, even while the window is closed.
@@ -129,6 +130,31 @@ Earlier versions of the app ran the worker in `otti-worker`'s default state fold
 worker under the new label and folder; the earlier worker stays in your list of workers,
 disconnected, until you remove it in Settings → Workers, and its state stays in
 `~/.local/share/r5d` until you delete it.
+
+### Your branches in your editor
+
+A worker keeps a copy of every branch of your projects, current within seconds of a change
+wherever an agent works, so the worker on this computer has your agents' work. A branch's menu (a
+session's menu, a branch's heading and header, the Branches pages) opens it here:
+
+- **Open in VS Code** opens the branch's folder in Visual Studio Code, which asks once before it
+  opens a folder another app sends it. For another editor, such as PyCharm, choose it in Settings →
+  This computer → Branches on this computer: the menus then say **Open in PyCharm**. The app opens
+  only folders of a worker's copy on this computer, with the application you chose in its own
+  dialog.
+- **Reveal in Finder** (Reveal in File Explorer on Windows, Open containing folder on Linux) shows
+  the folder in your file manager.
+- **Copy path** copies its path.
+
+A project's menu has Reveal and Copy path for the project's folder, which holds a folder for each
+branch. The copy is the app's own worker's while it runs, else that of another worker the app
+finds on this computer; on Windows, where the app's worker is a remote, a worker in WSL keeps your
+projects.
+
+The folder is the branch itself, synchronized both ways: what you change there reaches the branch
+on every worker, also the one an agent works on, and so do files your editor writes into it (such
+as `.idea/`, unless the project ignores it). Don't switch branches there (`git switch`, or your
+editor's branch picker): the folder belongs to its branch.
 
 ## Build from source
 

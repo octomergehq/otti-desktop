@@ -20,6 +20,7 @@ import { AccountService } from "./auth";
 import { APP_SCHEME, appPath, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
 import { ChangeFeed, type NeedsYouSession } from "./feed";
 import { describeError, normalizeServerOrigin } from "./http";
+import { chooseEditorApplication, editorSettings, openFolderInEditor, revealPath } from "./local-folders";
 import { log } from "./log";
 import { installAppMenu } from "./menu";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
@@ -40,6 +41,7 @@ const CAPABILITIES: DesktopCapability[] = [
   "app-settings",
   "updates",
   "update-install",
+  "editor",
   ...(isOfficial ? [] : (["ui-source"] as const)),
 ];
 const CLIENT_KINDS = new Set<LocalClientKind>(["worker", "browser", "connect"]);
@@ -260,6 +262,7 @@ async function main() {
       notifyQuestions: current.notifyQuestions,
       badge: current.badge,
       clientConsent: Object.entries(current.clientConsent).map(([server, given]) => ({ server, registry: given.registry, packages: given.packages })),
+      editor: editorSettings(current.editor),
     };
   }
 
@@ -474,21 +477,25 @@ async function main() {
     contextMenu: (items: MenuItem[]) => popupMenu(items),
     notify: (request: NotificationRequest) => notify(request),
     copyText: (text: string) => clipboard.writeText(String(text)),
-    // Reveals a local file in its folder. Opening files is not offered: a page could make the app run one.
-    openPath: async (target: string) => {
-      const file = String(target);
-      // Network and device paths are refused before anything touches them (a lookup alone reaches the network).
-      if (/^(\\\\|\/\/)/.test(file) || /^[a-z][a-z0-9+.-]+:\/\//i.test(file)) return { ok: false, error: "Only files on this computer can be shown." };
-      if (!path.isAbsolute(file)) return { ok: false, error: "Only absolute paths can be shown." };
-      let real: string;
-      try {
-        real = fs.realpathSync(file);
-      } catch {
-        return { ok: false, error: "This file isn't on this computer." };
-      }
-      if (/^(\\\\|\/\/)/.test(real)) return { ok: false, error: "Only files on this computer can be shown." };
-      shell.showItemInFolder(real);
-      return { ok: true, error: null };
+    // Reveals a local file in its folder, or a folder of a WSL worker's workspace. Opening files is not offered: a page
+    // could make the app run one.
+    openPath: async (target: string) => revealPath(String(target), supervisor.workspaces()),
+    // Opens a folder of a workspace on this computer in the editor the person chose (VS Code unless they chose another).
+    openInEditor: (target: string) => openFolderInEditor(String(target), supervisor.workspaces(), settings().editor),
+    // The application that opens folders is chosen only in the app's own dialog: a page never names a program.
+    chooseEditor: async () => {
+      const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
+      const chosen = await chooseEditorApplication(window);
+      if (!chosen) return visibleAppSettings();
+      log.info(`Folders open with ${chosen.name} (${chosen.path}).`);
+      updateSettings((current) => {
+        // The same application again keeps the name the person gave it.
+        const name = current.editor.application?.path === chosen.path ? current.editor.application.name : chosen.name;
+        current.editor = { use: "application", application: { name, path: chosen.path } };
+      });
+      const next = visibleAppSettings();
+      send({ type: "app-settings", settings: next });
+      return next;
     },
     uiSource: (): UiSource => (isOfficial ? { source: "server", local: null } : settings().ui),
     setUiSource: async (value: UiSource) => {
@@ -505,13 +512,29 @@ async function main() {
       return settings().ui;
     },
     appSettings: () => visibleAppSettings(),
-    setAppSettings: (value: { openAtLogin?: boolean; notifyQuestions?: boolean; badge?: boolean }) => {
+    setAppSettings: (value: { openAtLogin?: boolean; notifyQuestions?: boolean; badge?: boolean; editor?: unknown; editorName?: unknown }) => {
       if (typeof value?.openAtLogin === "boolean") setOpenAtLogin(value.openAtLogin);
       if (typeof value?.notifyQuestions === "boolean" || typeof value?.badge === "boolean")
         updateSettings((current) => {
           if (typeof value.notifyQuestions === "boolean") current.notifyQuestions = value.notifyQuestions;
           if (typeof value.badge === "boolean") current.badge = value.badge;
         });
+      // VS Code, or the application chosen before in the app's dialog (never a program the page names).
+      if (value?.editor === "vscode" || value?.editor === "application") {
+        const use = value.editor;
+        if (use === "application" && !settings().editor.application) throw new Error("Choose the application first.");
+        updateSettings((current) => {
+          current.editor = { ...current.editor, use };
+        });
+      }
+      if (value?.editorName !== undefined) {
+        const name = typeof value.editorName === "string" ? value.editorName.trim() : "";
+        if (!name || name.length > 60 || /[\u0000-\u001f\u007f]/.test(name)) throw new Error("A name of 1 to 60 characters.");
+        if (!settings().editor.application) throw new Error("Choose the application first.");
+        updateSettings((current) => {
+          if (current.editor.application) current.editor = { ...current.editor, application: { ...current.editor.application, name } };
+        });
+      }
       if (typeof value?.badge === "boolean") {
         tray.update({ badge: value.badge });
         setBadge(feed.needsYou().count);

@@ -45,6 +45,9 @@ export interface ThisComputersWorker {
   pid: number | null;
   /** The WSL distribution it runs in; null for a worker that runs on this computer itself. */
   wsl: string | null;
+  /** Where it keeps the account's workspace, as this computer reaches it (`workspaceIn`); null for a remote, which
+   * holds none, and for a worker whose state the app didn't find. */
+  workspace: string | null;
 }
 
 const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
@@ -251,6 +254,34 @@ function isDirectory(directory: string): boolean {
   }
 }
 
+/** The prefix that earlier releases' installation directories keep. */
+const EARLIER_INSTALLATION_PREFIX = "r5d-";
+
+/**
+ * The account workspace of the worker whose state folder is `directory` (its `$OTTI_ROOT`, with each branch's
+ * checkout at `projects/<slug>/<branch>`), or null when it holds none: a remote, or a worker before its first start.
+ * It is the directory in `workspace/`, named after the server's installation, with or without an `r5d-` prefix by the
+ * release that made the state. A worker keeps it under one name, and a moved state leaves a link to it under the
+ * other (`r5d-<name>`), which a file system reached from Windows (a WSL distribution's) may not tell apart from a
+ * directory. Anything else there leaves it unknown.
+ */
+export function workspaceIn(directory: string): string | null {
+  const parent = path.join(directory, "workspace");
+  let names: string[];
+  try {
+    names = fs.readdirSync(parent);
+  } catch {
+    return null;
+  }
+  const found = names.filter((name) => !name.startsWith(".") && isDirectory(path.join(parent, name))).slice(0, 8);
+  if (found.length === 2) {
+    const [a, b] = found as [string, string];
+    if (a === `${EARLIER_INSTALLATION_PREFIX}${b}`) return path.join(parent, b);
+    if (b === `${EARLIER_INSTALLATION_PREFIX}${a}`) return path.join(parent, a);
+  }
+  return found.length === 1 ? path.join(parent, found[0]!) : null;
+}
+
 const sameHost = (client: { hostname: string | null; platform: string | null }) =>
   !!client.hostname && client.hostname.toLowerCase() === os.hostname().toLowerCase() && client.platform === process.platform;
 
@@ -273,7 +304,7 @@ async function workersInWsl(listed: ListedWorker[], distributions: () => Promise
       const directory = wslPath(distribution.root, worker.dataDirectory!);
       if (!directory || !isDirectory(directory)) continue;
       const pid = await workerRunningIn(directory, (lock) => wslLockRuns(distribution.root, bootId, lock));
-      if (pid !== null) found.push({ label: worker.label, pid, wsl: distribution.name });
+      if (pid !== null) found.push({ label: worker.label, pid, wsl: distribution.name, workspace: workspaceIn(directory) });
     }
   }
   return found.sort((a, b) => a.label.localeCompare(b.label));
@@ -301,14 +332,14 @@ export async function findWorkersOnThisComputer(input: {
       for (const directory of directories) {
         const pid = await workerRunningIn(directory);
         if (pid === null) continue;
-        found.push({ label: worker.label, pid, wsl: null });
+        found.push({ label: worker.label, pid, wsl: null, workspace: workspaceIn(directory) });
         break;
       }
       continue;
     }
     // No state folder of it here: a worker that names its folder is on another computer of the
     // same name; one that doesn't is taken at its word while its heartbeat is fresh.
-    if (!worker.dataDirectory && worker.liveness === "connected") found.push({ label: worker.label, pid: null, wsl: null });
+    if (!worker.dataDirectory && worker.liveness === "connected") found.push({ label: worker.label, pid: null, wsl: null, workspace: null });
   }
   const inWsl = await workersInWsl(input.listed, input.wslDistributions ?? wslDistributionsHere);
   found.push(...inWsl.filter((worker) => !found.some((item) => item.label === worker.label)));

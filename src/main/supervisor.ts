@@ -22,6 +22,7 @@ import {
   thisComputersBrowserLabel,
   workerRunningIn,
   workerStateDirectory,
+  workspaceIn,
   type ListedWorker,
   type ThisComputersWorker,
 } from "./this-computer";
@@ -38,6 +39,8 @@ const FRESH_LIST_MS = 5_000;
 /** How long after the app's own worker stopped its state folder's locks still count as the app's (its processes
  * release them a moment after the one the app started exits). */
 const OWN_WORKER_GRACE_MS = 30_000;
+/** How long the app keeps what it found of its worker's workspace (the folder only appears at its first start). */
+const OWN_WORKSPACE_READ_MS = 5_000;
 /** How often a running browser whose label the server hasn't told yet is looked up again (when a menu asks). */
 const BROWSER_LOOKUP_MS = 10_000;
 
@@ -151,6 +154,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   private ownWorker: { directory: string; stoppedAt: number | null } | null = null;
   /** When the server was last asked for the running browser's label. */
   private browserLookupAt = 0;
+
+  /** When the app last looked for its worker's workspace (`ownWorkspace`), and what it found. */
+  private ownWorkspaceRead: { directory: string; at: number; workspace: string | null } | null = null;
 
   constructor(
     private readonly account: AccountService,
@@ -317,8 +323,32 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       startedAt: held ? null : entry.startedAt,
       lastError: held ? heldReason(held) : entry.lastError,
       autoStart: this.autoStartOf(kind),
-      ...(others ? { otherWorkersHere: others.map(({ label, wsl }) => ({ label, wsl })) } : {}),
+      ...(kind === "worker" ? { workspace: this.ownWorkspace(entry, held) } : {}),
+      ...(others ? { otherWorkersHere: others.map(({ label, wsl, workspace }) => ({ label, wsl, workspace })) } : {}),
     };
+  }
+
+  /** The workspace of the app's worker while it runs, or of the process that runs it with its state (`held`): the
+   * folder that holds the account's projects on this computer. Read at most every few seconds. */
+  private ownWorkspace(entry: ClientProcess, held: HeldWorker | null): string | null {
+    const origin = this.account.server;
+    const label = held ? held.label : entry.state === "running" && this.active(entry) ? entry.label : null;
+    if (!origin || !label) return null;
+    const directory = workerStateDirectory(appWorkerRoot(), origin, label);
+    const cached = this.ownWorkspaceRead;
+    // A folder found is kept a moment; none is looked for again at once (it appears at the worker's first start).
+    if (cached && cached.workspace && cached.directory === directory && Date.now() - cached.at < OWN_WORKSPACE_READ_MS) return cached.workspace;
+    const workspace = workspaceIn(directory);
+    this.ownWorkspaceRead = { directory, at: Date.now(), workspace };
+    return workspace;
+  }
+
+  /** The workspaces of the workers that run on this computer, the app's own first, as this computer reaches them:
+   * the folders the web app may show and open in an editor. */
+  workspaces(): Array<{ root: string; wsl: string | null }> {
+    const own = this.status("worker").workspace;
+    const found = [...(own ? [{ root: own, wsl: null }] : []), ...this.here.flatMap((worker) => (worker.workspace ? [{ root: worker.workspace, wsl: worker.wsl }] : []))];
+    return found.filter((item, index) => found.findIndex((other) => other.root === item.root) === index);
   }
 
   statuses(): LocalClientStatus[] {
