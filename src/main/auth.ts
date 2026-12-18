@@ -49,9 +49,8 @@ class SignInFailure extends Error {
 
 /**
  * The connected server and the sign-in there. The sign-in is the machine's shared otti
- * configuration (`~/.config/r5d/r5dctl/config.json`, one sign-in per server), so otti,
- * otti-worker and otti-browser on this computer use the same one. The token never leaves
- * the main process.
+ * configuration (`defaultClientConfigPath`, one sign-in per server), so otti, otti-worker and
+ * otti-browser on this computer use the same one. The token never leaves the main process.
  */
 export class AccountService extends EventEmitter<{ account: [ServerAccount]; "sign-in": [SignInState]; unauthorized: [] }> {
   readonly configPath = defaultClientConfigPath();

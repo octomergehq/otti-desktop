@@ -49,9 +49,10 @@ export interface ThisComputersWorker {
 
 const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
 
-/** Where a worker started without `--root` or `OTTI_WORKER_ROOT` keeps its state. */
-export function defaultWorkerRoot(): string {
-  return path.join(os.homedir(), ".local", "share", "r5d");
+/** Where a worker started without `--root` or `OTTI_WORKER_ROOT` keeps its state: `~/.local/share/otti`, or
+ * `~/.local/share/r5d` for a worker an earlier release set up there, which keeps its state there. */
+export function defaultWorkerRoots(): string[] {
+  return [path.join(os.homedir(), ".local", "share", "otti"), path.join(os.homedir(), ".local", "share", "r5d")];
 }
 
 /** Where the app's own worker keeps its state: a root of its own beside otti-worker's default one, so that no worker
@@ -60,10 +61,10 @@ export function appWorkerRoot(): string {
   return path.join(os.homedir(), ".local", "share", "otti-desktop", "worker");
 }
 
-/** The roots a worker started outside the app may keep its state in, when the server doesn't say: the default one,
+/** The roots a worker started outside the app may keep its state in, when the server doesn't say: the default ones,
  * and the one OTTI_WORKER_ROOT names for this app's environment. */
 function workerRoots(): string[] {
-  const roots = [defaultWorkerRoot()];
+  const roots = defaultWorkerRoots();
   const configured = process.env.OTTI_WORKER_ROOT;
   if (configured && path.isAbsolute(configured) && !roots.includes(path.resolve(configured))) roots.push(path.resolve(configured));
   return roots;
@@ -132,10 +133,20 @@ export function readListedBrowsers(body: unknown): ListedBrowser[] {
   return browsers;
 }
 
-/** Where otti-browser keeps a server's browser when it is started without `--root`, as the app starts it:
- * `~/.r5d/personal-browser/` and the first 24 hex digits of the SHA-256 of the server's origin. */
+/** Where otti-browser keeps a server's browser when it is started without `--root`, as the app starts it: the first
+ * 24 hex digits of the SHA-256 of the server's origin, in `~/.local/share/otti-browser/`, or in
+ * `~/.r5d/personal-browser/` where an earlier release keeps that browser's state, as otti-browser chooses it. */
 export function browserStateDirectory(origin: string): string {
-  return path.join(os.homedir(), ".r5d", "personal-browser", createHash("sha256").update(origin).digest("hex").slice(0, 24));
+  const key = createHash("sha256").update(origin).digest("hex").slice(0, 24);
+  const earlier = path.join(os.homedir(), ".r5d", "personal-browser", key);
+  let kept = false;
+  try {
+    fs.lstatSync(earlier);
+    kept = true;
+  } catch {
+    // Nothing there: the current folder.
+  }
+  return kept ? earlier : path.join(os.homedir(), ".local", "share", "otti-browser", key);
 }
 
 /** The resource ID of the browser registered for `origin` from this computer's default browser folder, as its
