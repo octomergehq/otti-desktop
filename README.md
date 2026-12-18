@@ -177,6 +177,17 @@ and `release.json`, which names the version, the source revision it was built fr
 its size and SHA-256, and each platform's signing. A published release never changes.
 `https://downloads.octomerge.dev/otti-desktop/stable/release.json` names the newest one.
 
+`https://octomerge.dev/download/otti-desktop/<name>` always leads to the newest release's file, so
+a link to it never goes stale: `<name>` is a package's file name without `otti-desktop-<version>-`
+(`mac-arm64.dmg`, `mac-x64.dmg`, `setup-x64.exe`, `win-x64.zip`, `linux-x86_64.AppImage`,
+`linux-amd64.deb`, `linux-arm64.tar.gz`, …), or `SHA256SUMS` or `release.json` for the release's own.
+The download keeps its versioned file name.
+
+In the public repository, [octomergehq/otti-desktop](https://github.com/octomergehq/otti-desktop),
+a tag `v<version>` marks the commit with the source a published release was built from. The
+repository follows octomerge.dev's releases, so a release's tag arrives with the first of them that
+includes its source, sometimes a little after the release itself.
+
 Official builds check that stable channel when they start and every four hours (Settings → This
 computer → **Check now** checks at once):
 
