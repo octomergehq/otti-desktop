@@ -47,7 +47,7 @@ Open the app and choose **Sign in with your browser**: it signs in to Octomerge
 (`https://octomerge.dev`). Your browser opens the approval page, where you approve the sign-in; the
 app never asks for your password itself, and its window never holds a web session. The sign-in is
 saved in the computer's shared otti configuration
-(`~/.config/r5d/r5dctl/config.json`), which `otti`, `otti-worker` and `otti-browser` on the same
+(`~/.config/otti/config.json`), which `otti`, `otti-worker` and `otti-browser` on the same
 computer use too: if one of them is signed in already, the app uses that sign-in.
 
 If that sign-in can't show your chats, such as the sign-in of a computer that `otti-worker`
