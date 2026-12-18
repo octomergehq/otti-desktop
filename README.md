@@ -49,6 +49,12 @@ saved in the computer's shared otti configuration
 (`~/.config/r5d/r5dctl/config.json`), which `otti`, `otti-worker` and `otti-browser` on the same
 computer use too: if one of them is signed in already, the app uses that sign-in.
 
+If that sign-in can't show your chats, such as the sign-in of a computer that `otti-worker`
+connected as a remote or that only `otti-browser` uses, the app says so and asks you to sign in,
+which adds access to that same sign-in. The approval page asks for Full access, which also lets the
+app run this computer's worker and gives a remote on this computer what a worker gets, your secrets
+included: to keep the remote as it is, choose otti there instead.
+
 ### Another server
 
 The app connects to `https://octomerge.dev` until you choose another server, such as your own
