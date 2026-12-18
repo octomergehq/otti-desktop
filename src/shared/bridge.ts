@@ -31,12 +31,14 @@
  *   `setRendererSettings` and the change feed's events are gone (the page calls the API itself);
  *   `uiSource` and `setUiSource` (capability "ui-source"), `chooseServer`, `DesktopInfo.ui` and
  *   `ServerAccount.problem` are new.
+ * - 4: the worker's `LocalClientStatus.otherWorkersHere`: the account's other workers that run on
+ *   this computer. A UI reads its absence (an older app) as none.
  *
  * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
  * app, the shell page). Change it only together.
  */
 
-export const BRIDGE_VERSION = 3;
+export const BRIDGE_VERSION = 4;
 
 /** The capabilities this app offers; UIs feature-check against them. */
 export type DesktopCapability =
@@ -161,7 +163,7 @@ export type LocalClientState =
   | "running"
   | "stopping"
   | "failed"
-  | "external"; /** already running on this computer, started outside the app */
+  | "external"; /** another process, started outside the app, holds the app's own worker's state */
 
 /** A client the app runs on this computer for the connected server. */
 export interface LocalClientStatus {
@@ -178,10 +180,15 @@ export interface LocalClientStatus {
   lastError: string | null;
   /** Start it whenever the app starts (per server). */
   autoStart: boolean;
+  /** The worker's status only: the account's other workers on the connected server that run on this computer,
+   * started outside the app, on the computer itself or in one of its WSL distributions (`wsl`, the distribution's
+   * name). Lists mark them "this computer", for information: they never keep the app from starting its own worker.
+   * Absent from apps that predate it. */
+  otherWorkersHere?: Array<{ label: string; wsl: string | null }>;
 }
 
 export interface ClientStartOptions {
-  /** The worker's label (default: this computer's name). */
+  /** The worker's label (default: this computer's name followed by `-desktop`). */
   label?: string;
 }
 

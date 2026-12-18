@@ -91,7 +91,8 @@ export class AppTray {
   private clientItems(kind: "worker" | "browser", title: string): MenuItemConstructorOptions[] {
     const status = this.state.clients.find((client) => client.kind === kind);
     const state = status?.state ?? "not-installed";
-    // One that runs on this computer without the app: the app neither starts another nor stops it.
+    // Another process, started outside the app, holds the app's worker's state: the app neither starts a second copy
+    // nor stops it.
     if (state === "external")
       return [{ label: `${status?.label ? `${title} ${status.label}` : `A ${title.toLowerCase()}`} runs on this computer (started outside the app)`, enabled: false }];
     // A client whose process is up can be stopped, also while its start fails and its life vest retries.

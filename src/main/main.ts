@@ -316,7 +316,7 @@ async function main() {
   async function signedInChanged() {
     const current = account.account();
     tray.update({ server: account.server, signedIn: current.signedIn });
-    // This computer's worker, as the server lists it for this sign-in (or by its locks alone, signed out).
+    // This computer's workers, as the server lists them for this sign-in, and what holds the app's worker's state.
     void supervisor.checkThisComputer(true);
     if (current.signedIn) {
       feed.restart();
@@ -433,15 +433,16 @@ async function main() {
       await supervisor.stopAll();
       return visibleAccount(await account.signOut(origin));
     },
-    // The statuses, and a new look for a worker this computer runs without the app (an event follows).
+    // The statuses, and a new look at this computer's workers (an event follows).
     clients: () => supervisor.statusesChecked(),
     startClient: async (kind: LocalClientKind, options?: { label?: string }) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
-      // One worker per computer: while this computer runs one, a start answers with it (external) and why.
-      const refused = await supervisor.refusal(kind);
+      const start = options && typeof options === "object" && typeof options.label === "string" ? { label: options.label } : {};
+      // While another process holds the app's worker's state, a start answers with it (external) and why.
+      const refused = await supervisor.refusal(kind, start);
       if (refused) return refused;
       // Answers at once ("installing", or why it can't start); "clients" events follow the rest.
-      supervisor.start(kind, options && typeof options === "object" && typeof options.label === "string" ? { label: options.label } : {}, false, kind === "worker").catch((error) => log.error(`Starting the ${kind} failed:`, error));
+      supervisor.start(kind, start, false, kind === "worker").catch((error) => log.error(`Starting the ${kind} failed:`, error));
       return supervisor.status(kind);
     },
     stopClient: (kind: LocalClientKind) => {

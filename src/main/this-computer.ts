@@ -4,20 +4,25 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { lockProcessRunning, type LockProcess } from "@ricsam/r5d-api/client-update";
+import { runningWslDistributions, wslBootId, wslLockRuns, wslPath, type WslDistribution } from "./wsl";
 
 /**
- * This computer's worker. Otti Desktop runs one worker per computer, and a worker started outside
- * the app (by hand, by a service, or by an earlier install) counts as this computer's worker,
- * whichever server it serves. It is found two ways:
+ * This computer's workers. Otti Desktop runs one worker of its own, with a state folder of its own (`appWorkerRoot`)
+ * and, unless the person chooses another, the label `<computer name>-desktop`: no worker started outside the app
+ * is the app's. A worker started with otti-worker, on this computer, in its WSL or anywhere else, is a separate
+ * worker, and never keeps the app from starting its own.
  *
- * - **Its locks.** While a worker runs, its state folder holds lock files naming its processes
- *   (its life vest's, its updating launcher's, its workspace's or, for a remote, its process
- *   lock). The folders of workers started without `--root` are in the default root, one per
- *   server and label, so a worker that can't reach its server is found too.
- * - **The server's list of the account's workers.** A connected worker or remote whose host name
- *   and platform are this computer's, which also finds a worker with another root. When its state
- *   folder is on this computer, its locks decide; a folder this computer doesn't have means another
- *   computer of the same name.
+ * The app still marks the account's workers that run on this computer "this computer" in the web app's lists, for
+ * information. It finds them in the server's list of the account's workers:
+ *
+ * - **On this computer.** A connected worker or remote whose host name and platform are this computer's, whose
+ *   state folder is on this computer, and whose locks there name a process that runs. A state folder this computer
+ *   doesn't have means another computer of the same name.
+ * - **In WSL, on Windows.** A connected Linux worker or remote whose state folder is in a WSL distribution of this
+ *   computer that runs, and whose locks there name a process that runs in that distribution (wsl.ts).
+ *
+ * While a worker runs, its state folder holds lock files naming its processes: its life vest's, its updating
+ * launcher's, its workspace's or, for a remote, its process lock.
  */
 
 /** A worker of the account as `GET /api/user/workers` lists it: what this computer needs of it. */
@@ -32,17 +37,16 @@ export interface ListedWorker {
   dataDirectory: string | null;
 }
 
-/** A worker that runs on this computer. */
+/** A worker of the account that runs on this computer. */
 export interface ThisComputersWorker {
-  /** Its label, when the server lists it or its state folder tells; null otherwise. */
-  label: string | null;
-  /** The server it serves, when known. */
-  server: string | null;
-  /** A process of it (its life vest's, or the one its lock names), when a lock named one. */
+  label: string;
+  /** A process of it that one of its locks names (in its distribution's own numbering for a worker in WSL); null for
+   * a worker the server lists without saying where its state is. */
   pid: number | null;
+  /** The WSL distribution it runs in; null for a worker that runs on this computer itself. */
+  wsl: string | null;
 }
 
-const KEY = /^[0-9a-f]{32}$/;
 const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
 
 /** Where a worker started without `--root` or `OTTI_WORKER_ROOT` keeps its state. */
@@ -50,7 +54,14 @@ export function defaultWorkerRoot(): string {
   return path.join(os.homedir(), ".local", "share", "r5d");
 }
 
-/** The roots to look in: the default one, and the one OTTI_WORKER_ROOT names for this app's environment. */
+/** Where the app's own worker keeps its state: a root of its own beside otti-worker's default one, so that no worker
+ * started outside the app shares its state folder. A path without spaces, since agents build projects under it. */
+export function appWorkerRoot(): string {
+  return path.join(os.homedir(), ".local", "share", "otti-desktop", "worker");
+}
+
+/** The roots a worker started outside the app may keep its state in, when the server doesn't say: the default one,
+ * and the one OTTI_WORKER_ROOT names for this app's environment. */
 function workerRoots(): string[] {
   const roots = [defaultWorkerRoot()];
   const configured = process.env.OTTI_WORKER_ROOT;
@@ -211,11 +222,12 @@ async function lockRuns(lock: LockProcess): Promise<boolean> {
   return /^bun(\.exe)?$/i.test((await windowsImage(lock.pid)) ?? "");
 }
 
-/** A process of the worker whose state is in `directory`, while one runs; null otherwise. */
-export async function workerRunningIn(directory: string): Promise<number | null> {
+/** A process of the worker whose state is in `directory`, while one runs; null otherwise. `runs` decides whether a
+ * lock's process runs: on this computer, unless the folder is in a WSL distribution. */
+export async function workerRunningIn(directory: string, runs: (lock: LockProcess) => boolean | Promise<boolean> = lockRuns): Promise<number | null> {
   for (const file of lockFiles(directory)) {
     const lock = readLock(file);
-    if (lock && (await lockRuns(lock))) return lock.pid;
+    if (lock && (await runs(lock))) return lock.pid;
   }
   return null;
 }
@@ -228,92 +240,66 @@ function isDirectory(directory: string): boolean {
   }
 }
 
-/** A folder's path as given and its real path, for telling whether two names are the same folder. */
-function placesOf(directory: string): string[] {
-  const resolved = path.resolve(directory);
-  try {
-    return [resolved, fs.realpathSync(resolved)];
-  } catch {
-    return [resolved];
-  }
-}
-
-/** The state folders under the roots whose worker runs, with a process of each; `own` folders (the app's own
- * worker's) are left out. */
-async function runningStateDirectories(own: Set<string>): Promise<Map<string, number>> {
-  const running = new Map<string, number>();
-  for (const root of workerRoots()) {
-    let entries: string[] = [];
-    try {
-      entries = fs.readdirSync(path.join(root, "personal"));
-    } catch {
-      continue;
-    }
-    for (const entry of entries.filter((name) => KEY.test(name)).slice(0, 200)) {
-      const directory = path.join(root, "personal", entry);
-      if (placesOf(directory).some((place) => own.has(place))) continue;
-      const pid = await workerRunningIn(directory);
-      if (pid !== null) running.set(directory, pid);
-    }
-  }
-  return running;
-}
-
 const sameHost = (client: { hostname: string | null; platform: string | null }) =>
   !!client.hostname && client.hostname.toLowerCase() === os.hostname().toLowerCase() && client.platform === process.platform;
 
+/** Windows: the WSL distributions that run now. Elsewhere none. */
+const wslDistributionsHere = (): Promise<WslDistribution[]> => (process.platform === "win32" ? runningWslDistributions() : Promise.resolve([]));
+
 /**
- * Finds the worker that runs on this computer, if one does.
- * - `origin` is the connected server, and `listed` the account's workers there (null when they
- *   couldn't be read).
- * - `names` are other servers and labels that may name a state folder, such as the labels this
- *   app used for the servers it knows.
+ * The workers in `listed` that run in a WSL distribution of this computer: connected Linux workers and remotes whose
+ * state folder (`dataDirectory`) is in a distribution that runs, and whose locks there name a process that runs in it.
+ * The distributions are asked for only when the server lists such a worker. In order of their labels.
  */
-export async function findThisComputersWorker(input: {
-  origin: string | null;
-  listed: ListedWorker[] | null;
-  names: Array<{ server: string; label: string }>;
-  /** The state folders of the app's own worker, while it runs and until its locks are released after it stopped:
-   * its processes are the app's, never a worker started without it. */
-  own?: string[];
-}): Promise<ThisComputersWorker | null> {
+async function workersInWsl(listed: ListedWorker[], distributions: () => Promise<WslDistribution[]>): Promise<ThisComputersWorker[]> {
+  const linux = listed.filter((worker) => worker.connected && worker.platform === "linux" && worker.dataDirectory?.startsWith("/"));
+  if (!linux.length) return [];
+  const found: ThisComputersWorker[] = [];
+  for (const distribution of await distributions()) {
+    const bootId = wslBootId(distribution.root);
+    for (const worker of linux) {
+      if (found.some((item) => item.label === worker.label)) continue;
+      const directory = wslPath(distribution.root, worker.dataDirectory!);
+      if (!directory || !isDirectory(directory)) continue;
+      const pid = await workerRunningIn(directory, (lock) => wslLockRuns(distribution.root, bootId, lock));
+      if (pid !== null) found.push({ label: worker.label, pid, wsl: distribution.name });
+    }
+  }
+  return found.sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/**
+ * The workers of `listed`, the account's workers on the server `origin`, that run on this computer: those on this
+ * computer itself, in the server's order, then those in its WSL. The app's own worker is among them while it runs.
+ */
+export async function findWorkersOnThisComputer(input: {
+  origin: string;
+  listed: ListedWorker[];
+  /** The WSL distributions that run on this computer (on Windows, wsl.ts asks wsl.exe). */
+  wslDistributions?: () => Promise<WslDistribution[]>;
+}): Promise<ThisComputersWorker[]> {
   const roots = workerRoots();
-  const own = new Set((input.own ?? []).flatMap(placesOf));
-  const isOwn = (directory: string) => placesOf(directory).some((place) => own.has(place));
-  const running = await runningStateDirectories(own);
-  // A running state folder's server and label, where one of the known pairs names it.
-  const named = new Map<string, { server: string; label: string }>();
-  const pairs = [...(input.origin ? (input.listed ?? []).map((worker) => ({ server: input.origin!, label: worker.label })) : []), ...input.names];
-  for (const pair of pairs)
-    for (const root of roots) {
-      const directory = workerStateDirectory(root, pair.server, pair.label);
-      if (running.has(directory) && !named.has(directory)) named.set(directory, pair);
-    }
-
-  // A connected worker of the account with this computer's name and platform.
-  if (input.origin)
-    for (const worker of input.listed ?? []) {
-      if (!worker.connected || !sameHost(worker)) continue;
-      const directories = [worker.dataDirectory, ...roots.map((root) => workerStateDirectory(root, input.origin!, worker.label))].filter(
-        (directory): directory is string => !!directory && path.isAbsolute(directory) && isDirectory(directory),
-      );
-      if (directories.length) {
-        // Its state is here: its locks say whether it runs (a stopped worker's registration lingers a moment). The
-        // app's own worker's folder counts as here but never as running without the app.
-        for (const directory of directories) {
-          if (isOwn(directory)) continue;
-          const pid = running.get(directory) ?? (await workerRunningIn(directory));
-          if (pid !== null) return { label: worker.label, server: input.origin, pid };
-        }
-        continue;
+  const found: ThisComputersWorker[] = [];
+  for (const worker of input.listed) {
+    if (!worker.connected || !sameHost(worker)) continue;
+    const directories = [worker.dataDirectory, ...roots.map((root) => workerStateDirectory(root, input.origin, worker.label))].filter(
+      (directory): directory is string => !!directory && path.isAbsolute(directory) && isDirectory(directory),
+    );
+    if (directories.length) {
+      // Its state is here: its locks say whether it runs (a stopped worker's registration lingers a moment).
+      for (const directory of directories) {
+        const pid = await workerRunningIn(directory);
+        if (pid === null) continue;
+        found.push({ label: worker.label, pid, wsl: null });
+        break;
       }
-      // No state folder of it here: a worker that names its folder is on another computer of the
-      // same name; one that doesn't is taken at its word while its heartbeat is fresh.
-      if (!worker.dataDirectory && worker.liveness === "connected") return { label: worker.label, server: input.origin, pid: null };
+      continue;
     }
-
-  // A worker whose locks say it runs, though the server doesn't list it as connected here: one
-  // that can't reach its server, or that serves another server or account.
-  const found = [...running].map(([directory, pid]) => ({ label: named.get(directory)?.label ?? null, server: named.get(directory)?.server ?? null, pid }));
-  return found.find((worker) => worker.server === input.origin) ?? found.find((worker) => worker.server) ?? found[0] ?? null;
+    // No state folder of it here: a worker that names its folder is on another computer of the
+    // same name; one that doesn't is taken at its word while its heartbeat is fresh.
+    if (!worker.dataDirectory && worker.liveness === "connected") found.push({ label: worker.label, pid: null, wsl: null });
+  }
+  const inWsl = await workersInWsl(input.listed, input.wslDistributions ?? wslDistributionsHere);
+  found.push(...inWsl.filter((worker) => !found.some((item) => item.label === worker.label)));
+  return found;
 }

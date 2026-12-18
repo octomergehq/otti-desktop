@@ -78,9 +78,9 @@ it downloads Bun's official release for your platform from Bun's GitHub releases
 (npm) and Otti Connect's agents use, it downloads the official Node.js LTS release from
 nodejs.org. It checks each download against the checksum the app pins and the one the project
 publishes, and keeps it in the app's own data folder. It installs the clients at the version your
-server expects, from the server's package registry, into the app's data folder too, and starts
-them with your computer's default state folders, so starting them by hand later finds the same
-worker and browser.
+server expects, from the server's package registry, into the app's data folder too. The browser
+uses your computer's default state folder, so starting `otti-browser` by hand later finds the same
+browser; the worker keeps its state in a folder of its own (below).
 
 - The worker uses Git 2.42 or newer: install Git if your computer doesn't have it.
 - The browser needs Google Chrome.
@@ -89,27 +89,40 @@ worker and browser.
 Each client's output is in the app's logs folder and in Settings → This computer. To make the app use
 its own Bun and Node.js even when the computer has them, start it with `OTTI_DESKTOP_OWN_RUNTIMES=1`.
 
-### One worker per computer
+### The app's worker and your other workers
 
-Otti Desktop runs one worker per computer. A worker that already runs on the computer is that
-computer's worker, whether the app started it or something else did (you, by hand; a service; an
-earlier install), and whichever server it serves. The app finds it two ways: by the locks a running
-worker keeps in its state folder under the default root (`~/.local/share/r5d`, or
-`OTTI_WORKER_ROOT` when the app's environment sets it), and in the server's list of your workers,
-where a connected worker or remote with this computer's name and platform counts. It looks when you
-sign in, when you change servers, every 30 seconds, and when a worker menu or Settings opens.
+Otti Desktop runs one worker of its own: the one **Start worker** starts. It keeps its state in a
+folder of its own, `~/.local/share/otti-desktop/worker`, and its label is this computer's name
+followed by `-desktop` (such as `studio-mac-desktop`), so it is never the same worker as one you
+start with `otti-worker`.
 
-While such a worker runs:
+Workers you start yourself with `otti-worker`, on this computer, in WSL on Windows or anywhere
+else, are separate workers. They never stop the app from starting its own, and quitting the app
+leaves them running: the app stops only what it started. The worker menus mark the ones that run
+on this computer "this computer", as they mark the app's own, among the workers of the server
+you're signed in to:
 
-- the app shows it as this computer's worker: "Worker <label> runs on this computer (started
-  outside the app)", in the worker menus, Settings → This computer and the tray, and marks it
-  "this computer" in the lists of workers;
-- Start worker isn't offered, and a start (from the tray, at launch, or through the app's bridge)
-  is refused with that worker's status and why;
-- quitting the app leaves it running: the app stops only what it started.
+- a connected worker or remote with this computer's name and platform, whose state folder is on
+  this computer and whose locks there say it runs;
+- on Windows, a connected Linux worker or remote whose state folder is in a WSL distribution that
+  runs, and whose locks there say it runs in that distribution. The app reads the distribution's
+  files at `\\wsl.localhost\<distribution>\` and asks `wsl.exe` only which distributions run: it
+  never starts one.
 
-To have the app run the worker instead, stop that one (Ctrl+C where it runs, or its service). Start
-worker comes back once the app sees it gone.
+It looks when you sign in, when you change servers, every 30 seconds, and when a worker menu or
+Settings opens.
+
+Only a process that holds the app's worker's own state folder keeps the app from starting its
+worker, since two copies of one worker can't run: an earlier run's worker the app couldn't take
+back, or a worker started by hand with that folder as its `--root`. While it runs, the app shows
+it as running ("started outside the app") in the worker menus, Settings → This computer and the
+tray, and Start worker comes back once it stops.
+
+Earlier versions of the app ran the worker in `otti-worker`'s default state folder
+(`~/.local/share/r5d`), labelled with this computer's name. After the update the app starts its
+worker under the new label and folder; the earlier worker stays in your list of workers,
+disconnected, until you remove it in Settings → Workers, and its state stays in
+`~/.local/share/r5d` until you delete it.
 
 ## Build from source
 
