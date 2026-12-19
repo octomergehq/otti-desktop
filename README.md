@@ -15,11 +15,12 @@ you, so one download gets everything going.
 - **Several servers:** sign in to more than one, such as octomerge.dev and your own installation,
   and switch between them in the **Server** menu; each stays active while the window shows another
   ([Several servers at once](#several-servers-at-once)).
-- **Notifications** when a chat asks you something, even while the window is closed.
+- **Notifications** when a chat asks you something, even while the window is closed. Clicking one
+  shows its chat, on the server it came from ([Notifications and links](#notifications-and-links)).
 - **This computer's clients:** the app installs and runs `otti-worker` and `otti-browser` for the
   servers you are signed in to, and keeps them updating themselves. Otti Connect can run the same
   way.
-- **Keyboard shortcuts** and a deep link (`otti-desktop://session/<id>`).
+- **Keyboard shortcuts** and links that open the app (`otti-desktop://session/<id>`).
 
 ## Install
 
@@ -87,11 +88,11 @@ stay active while the window shows another one:
   Start and Stop, and the chats that need you there.
 
 With several servers, notifications and the window's title name the server; a notification opens its
-chat on its server. **Server → Remove Server** takes a server out of the app: the worker, browser and
-Otti Connect the app runs for it stop, its notifications end, and its permission to install and run
-them here is withdrawn. You stay signed in there for `otti`, `otti-worker` and `otti-browser` on the
-computer; choose the server with Other Server… to use it in the app again. Signing out in the app
-takes the server out too.
+chat on its server ([Notifications and links](#notifications-and-links)). **Server → Remove Server**
+takes a server out of the app: the worker, browser and Otti Connect the app runs for it stop, its
+notifications end, and its permission to install and run them here is withdrawn. You stay signed in
+there for `otti`, `otti-worker` and `otti-browser` on the computer; choose the server with Other
+Server… to use it in the app again. Signing out in the app takes the server out too.
 
 Each server's worker keeps a workspace of its own, and each server's browser a Chrome profile of its
 own: a worker and a browser for a second server take what a second worker and browser take. Otti
@@ -103,6 +104,33 @@ the worker and browser the app started, for every server. Signing out asks first
 and `otti-browser` on the computer too, since they share the sign-in. A sign-in made with a device
 code is revoked; an API key is only forgotten on this computer, since you may use it elsewhere too
 (revoke it in the web app's Settings → CLI & API).
+
+### Notifications and links
+
+The app notifies you when a chat asks you something (Settings → This computer → **Notify me when a
+chat asks me something**) and when a new version of the app is ready. Clicking a chat's notification
+shows its server in the window and opens the chat, from the banner and from the system's
+notification center:
+
+- **Windows:** the notification's card in the Notification Center opens its chat also after the
+  banner went and after you quit the app. The notification carries a link to its chat (below), which
+  Windows opens with the app, starting the app when it isn't running. The app makes itself the
+  handler of `otti-desktop://` links whenever it starts; a build from source run without packaging
+  doesn't, and its notifications open their chat from the banner only.
+- **macOS and Linux:** the click reaches the app while it runs, from the banner and from the
+  notification center. A notification left from before the app quit doesn't open its chat.
+
+Links of the app's own scheme open the app from your browser or another app:
+
+| Link | What it opens |
+| --- | --- |
+| `otti-desktop://session/<id>` | The chat on the server the window shows |
+| `otti-desktop://session/<id>?server=<origin>` | The chat on that server, if the app keeps it and you're signed in there (`<origin>` URL-encoded, such as `https%3A%2F%2Foctomerge.dev`) |
+| `otti-desktop://new-chat` | New Chat |
+| `otti-desktop://settings`, `otti-desktop://settings/about` | Settings |
+
+Any other link of the scheme, and a chat link naming a server the app doesn't keep or that you
+aren't signed in to, only shows the app's window.
 
 ## What the clients need
 
@@ -315,6 +343,9 @@ source update from a feed on your own computer, for testing.
   binary doesn't load on the computer. The front doors' digests are what the server reads from its registry,
   so they are as trustworthy as that registry, as with any npm install of them.
 - Servers must be https (plain http only for localhost).
+- Any program or web page can hand the app a link of its scheme (`otti-desktop://`), so a link never
+  makes it load an address: a chat link opens a chat only on a server the app keeps and you are
+  signed in to, in that server's own web app, and any other link only shows the window.
 - Official releases also lock Electron's fuses (no `NODE_OPTIONS` or `--inspect`, the app only from
   its integrity-checked archive). Cookie encryption stays off: the window keeps no cookies, and on
   macOS it would ask the keychain on the first request.

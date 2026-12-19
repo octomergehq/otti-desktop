@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, session, shell, type MenuItemConstructorOptions } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, powerMonitor, session, shell, type MenuItemConstructorOptions, type NativeImage } from "electron";
 import {
   BRIDGE_VERSION,
   type AppSettings,
@@ -20,9 +20,11 @@ import { AccountService } from "./auth";
 import { APP_SCHEME, appPath, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
 import { ChangeFeed, type NeedsYouSession } from "./feed";
 import { describeError, normalizeServerOrigin } from "./http";
+import { ABOUT_LINK, parseAppLink, sessionLink, SHOW_LINK } from "./links";
 import { chooseEditorApplication, editorSettings, openFolderInEditor, revealPath } from "./local-folders";
 import { log } from "./log";
 import { installAppMenu, type MenuActions } from "./menu";
+import { Notifications } from "./notifications";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
 import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./server-info";
 import { hostOf, type ServerChoice } from "./server-menu";
@@ -87,12 +89,22 @@ async function main() {
 
   const preload = appPath("dist", "preload", "preload.cjs");
   const iconFile = path.join(assetsDirectory(), "icons", "icon.png");
+  let notificationIcon: NativeImage | null | undefined;
+  // Every notification's click goes through `openLink`, however it arrives (see notifications.ts).
+  const notifications = new Notifications({
+    icon: () => (notificationIcon ??= process.platform === "linux" && fs.existsSync(iconFile) ? nativeImage.createFromPath(iconFile) : null),
+    openLink: (link) => void openLink(link, "notification"),
+  });
   const mainWindow = new MainWindow(preload, fs.existsSync(iconFile) ? iconFile : undefined, () => {
     if (settings().trayHintShown) return;
     updateSettings((current) => {
       current.trayHintShown = true;
     });
-    notify({ title: "Otti Desktop is still running", body: "It stays in the tray (menu bar on macOS) so your worker, browser and notifications keep going. Quit it from the tray's menu." });
+    notifications.show({
+      title: "Otti Desktop is still running",
+      body: "It stays in the tray (menu bar on macOS) so your worker, browser and notifications keep going. Quit it from the tray's menu.",
+      click: { link: SHOW_LINK },
+    });
   });
   const tray = new AppTray({
     startClient: (origin, kind) => void runtimes.get(origin)?.supervisor.start(kind, {}, true),
@@ -337,6 +349,7 @@ async function main() {
       delete current.clientConsent[origin];
     });
     log.info(`Removed ${origin}.`);
+    closeNotificationsOf(origin);
     await syncRuntimes();
     account.forget(origin);
     renderMenus();
@@ -416,13 +429,18 @@ async function main() {
   }
 
   /** A chat newly asks the person something: a notification, which names the server while the app keeps several. A
-   * click shows that server and the chat. */
+   * click shows that server and the chat (its link names both). */
   function notifyAsked(origin: string, asked: NeedsYouSession): void {
     if (!settings().notifyQuestions) return;
     // The window shows that server's chats and has the focus: the person sees it there.
     if (origin === account.server && mainWindow.isShown() && mainWindow.window?.isFocused()) return;
     const where = activeOrigins().length > 1 ? `${hostOf(origin)} · ` : "";
-    notify({ title: asked.name, body: `${where}${asked.asks ? `Asks: ${asked.asks.text}` : "Needs you"}`, tag: `asks:${origin}:${asked.id}` }, () => void openSession(origin, asked.id));
+    notifications.show({
+      title: asked.name,
+      body: `${where}${asked.asks ? `Asks: ${asked.asks.text}` : "Needs you"}`,
+      tag: `asks:${origin}:${asked.id}`,
+      click: { link: sessionLink(asked.id, origin) },
+    });
   }
 
   /** A server refused a sign-in the app sent: it is checked again in a moment. */
@@ -471,30 +489,72 @@ async function main() {
     });
   }
 
-  const notifications = new Map<string, Notification>();
-  function notify(request: NotificationRequest, onClick?: () => void) {
-    if (!Notification.isSupported()) {
-      log.info(`Notifications aren't supported here; skipped "${String(request.title).slice(0, 80)}"`);
+  /** The link opened last, and when: one click may hand the app a notification's link twice (on Windows the
+   * notification's own click, and the system opening its link). */
+  let lastLink: { url: string; at: number } | null = null;
+  /** Resolves once the app has started: its window exists and the servers' sign-ins were checked. Links that arrive
+   * sooner (the one the app was started with, one macOS hands over before the app is ready) wait for it. */
+  let started: () => void = () => undefined;
+  const startup = new Promise<void>((resolve) => (started = resolve));
+
+  /**
+   * Opens a link of the app's scheme (links.ts): a notification's, or one the system hands the app (another app, a
+   * browser, a notification clicked in the Windows Notification Center). Links can come from anywhere, so a chat on a
+   * named server opens only on a server the app keeps and is signed in to, and nothing a link names is ever loaded: the
+   * window shows that server's own web app, which opens the chat. Any other link only shows the window.
+   */
+  async function openLink(url: string, from: "notification" | "system"): Promise<void> {
+    await startup;
+    const source = from === "notification" ? "a notification's click" : "the system";
+    const now = Date.now();
+    if (lastLink?.url === url && now - lastLink.at < 5_000) {
+      log.info(`The same link again, from ${source}: it is open already.`);
       return;
     }
-    log.info(`Notification: ${String(request.title).slice(0, 80)}`);
-    const notification = new Notification({
-      title: String(request.title).slice(0, 200),
-      body: String(request.body).slice(0, 500),
-      ...(process.platform === "linux" && fs.existsSync(iconFile) ? { icon: nativeImage.createFromPath(iconFile) } : {}),
-    });
-    if (onClick) notification.on("click", onClick);
-    else if (request.sessionId) {
-      const sessionId = request.sessionId;
-      notification.on("click", () => navigate({ view: "session", sessionId }));
-    } else notification.on("click", () => mainWindow.show());
-    if (request.tag) {
-      const tag = String(request.tag).slice(0, 200);
-      notifications.get(tag)?.close();
-      notifications.set(tag, notification);
-      notification.on("close", () => notifications.get(tag) === notification && notifications.delete(tag));
+    lastLink = { url, at: now };
+    const link = parseAppLink(url);
+    if (!link) {
+      mainWindow.show();
+      return;
     }
-    notification.show();
+    switch (link.kind) {
+      case "session": {
+        if (link.server === null) return navigate({ view: "session", sessionId: link.sessionId });
+        const origin = link.server;
+        if (!(await keepsSignedIn(origin))) {
+          log.warn(`A link from ${source} asked for a chat on ${hostOf(origin)}, which the app doesn't keep or isn't signed in to: it only shows the window.`);
+          mainWindow.show();
+          return;
+        }
+        log.info(`Opening a chat on ${hostOf(origin)} (a link from ${source}).`);
+        await openSession(origin, link.sessionId);
+        return;
+      }
+      case "new-chat":
+        return navigate({ view: "new-chat" });
+      case "settings":
+        return navigate(link.section === "about" ? { view: "settings", section: "about" } : { view: "settings" });
+      case "show":
+        if (link.refused) log.warn(`A link from ${source} was refused (${link.refused}): it only shows the window.`);
+        mainWindow.show();
+    }
+  }
+
+  /** Whether the app keeps `origin` (or shows it) and is signed in there. A sign-in not known yet, as just after the
+   * app started, is checked first. */
+  async function keepsSignedIn(origin: string): Promise<boolean> {
+    if (!activeOrigins().includes(origin)) return false;
+    if (account.account(origin).signedIn) return true;
+    await account.refresh(origin);
+    return activeOrigins().includes(origin) && account.account(origin).signedIn;
+  }
+
+  /** The notifications that open a chat of `origin` close (the app no longer keeps it). */
+  function closeNotificationsOf(origin: string): void {
+    notifications.closeWhere((link) => {
+      const parsed = parseAppLink(link);
+      return parsed?.kind === "session" && parsed.server === origin;
+    });
   }
 
   function setBadge(count: number) {
@@ -576,12 +636,12 @@ async function main() {
     updateSettings((current) => {
       current.updateNotified = version;
     });
-    notify(
-      ready
+    notifications.show({
+      ...(ready
         ? { title: `Otti Desktop ${version} is ready`, body: "Restart to update: from the tray's menu, or in Settings → This computer." }
-        : { title: `Otti Desktop ${version} is available`, body: "Download it from Settings → This computer, or from the tray's menu." },
-      () => navigate({ view: "settings", section: "about" }),
-    );
+        : { title: `Otti Desktop ${version} is available`, body: "Download it from Settings → This computer, or from the tray's menu." }),
+      click: { link: ABOUT_LINK },
+    });
   };
   updates.on("ready", (version) => announceUpdate(version, true));
   updates.on("available", (version) => announceUpdate(version, false));
@@ -689,6 +749,7 @@ async function main() {
         updateSettings((current) => {
           current.servers = current.servers.filter((item) => item !== origin);
         });
+      if (origin) closeNotificationsOf(origin);
       renderMenus();
       return visibleAccount(value);
     },
@@ -736,7 +797,12 @@ async function main() {
     notify: (request: NotificationRequest) => {
       const origin = account.server;
       const sessionId = typeof request?.sessionId === "string" ? request.sessionId : null;
-      notify(request, origin && sessionId ? () => void openSession(origin, sessionId) : undefined);
+      notifications.show({
+        title: String(request?.title),
+        body: String(request?.body),
+        ...(typeof request?.tag === "string" ? { tag: request.tag } : {}),
+        click: { link: origin && sessionId ? sessionLink(sessionId, origin) : SHOW_LINK },
+      });
     },
     copyText: (text: string) => clipboard.writeText(String(text)),
     // Reveals a local file in its folder, or a folder of a WSL worker's workspace. Opening files is not offered: a page
@@ -898,30 +964,14 @@ async function main() {
     app.setLoginItemSettings({ openAtLogin: enabled, args: ["--hidden"] });
   }
 
-  function handleDeepLink(url: string) {
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      return;
-    }
-    if (parsed.protocol !== `${APP_SCHEME}:`) return;
-    const parts = parsed.pathname.split("/").filter(Boolean);
-    if (parsed.host === "session" && parts[0] && /^[A-Za-z0-9_-]{1,200}$/.test(parts[0])) navigate({ view: "session", sessionId: parts[0] });
-    else if (parsed.host === "new-chat") navigate({ view: "new-chat" });
-    else if (parsed.host === "settings") navigate(parts[0] === "about" ? { view: "settings", section: "about" } : { view: "settings" });
-    else mainWindow.show();
-  }
-
   app.on("second-instance", (_event, argv) => {
     const link = argv.find((value) => value.startsWith(`${APP_SCHEME}://`));
-    if (link) handleDeepLink(link);
+    if (link) void openLink(link, "system");
     else mainWindow.show();
   });
   app.on("open-url", (event, url) => {
     event.preventDefault();
-    if (app.isReady()) handleDeepLink(url);
-    else app.once("ready", () => handleDeepLink(url));
+    void openLink(url, "system");
   });
   if (app.isPackaged) app.setAsDefaultProtocolClient(APP_SCHEME);
   if (process.platform === "win32") app.setAppUserModelId("dev.octomerge.desktop");
@@ -985,7 +1035,7 @@ async function main() {
       const origin = account.server;
       if (origin) checkSignInSoon(origin);
     },
-    notify: (title, body, onClick) => notify({ title, body }, onClick),
+    notify: (title, body, onClick) => notifications.show({ title, body, click: onClick ? { run: onClick } : { link: SHOW_LINK } }),
   });
   serveShellPage(ui);
 
@@ -1014,16 +1064,21 @@ async function main() {
     log.warn("The tray icon can't be shown here:", describeError(error));
   }
   if (settings().openAtLogin) setOpenAtLogin(true);
-  const link = process.argv.find((value) => value.startsWith(`${APP_SCHEME}://`));
-  if (link) handleDeepLink(link);
 
   tray.update({ badge: settings().badge });
   // A runtime for each server the app keeps: their clients and feeds go on whichever server the window shows.
   await syncRuntimes();
   renderMenus();
   // The shown server first, the others meanwhile.
-  for (const origin of activeOrigins()) if (origin !== account.server) void account.refresh(origin);
+  const othersChecked = activeOrigins()
+    .filter((origin) => origin !== account.server)
+    .map((origin) => account.refresh(origin));
   await account.refresh();
+  // Links wait until the other servers' first checks are done too: a link's server is then known to be signed in.
+  void Promise.allSettled(othersChecked).then(() => started());
+  // A link the app was started with, such as a notification's clicked once the app was quit.
+  const startLink = process.argv.find((value) => value.startsWith(`${APP_SCHEME}://`));
+  if (startLink) void openLink(startLink, "system");
   updates.start();
   if (isDevelopment) watchShellForReload(mainWindow);
 }
