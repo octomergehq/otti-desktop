@@ -1,5 +1,4 @@
 import { EventEmitter } from "node:events";
-import type { AccountService } from "./auth";
 import { clientHeaders, describeError, requestJson, sleep } from "./http";
 import { log } from "./log";
 
@@ -25,11 +24,20 @@ type FeedEvents = {
   asked: [session: NeedsYouSession];
 };
 
+/** The server a feed follows, and its sign-in. */
+export interface FeedServer {
+  origin: string;
+  /** The sign-in's token for the server, read anew for each connection; null while signed out. */
+  token(): string | null;
+  /** The server refused the token: the app checks the sign-in again. */
+  unauthorized(): void;
+}
+
 /**
- * The server's change feed (`GET /api/events/user?legacy=0`, server-sent events), one connection
- * held by the main process with the sign-in's token, for what works while the window is closed:
- * when the chat list may have changed, the counts are read again for the badge, the tray and
- * notifications. (The web app in the window follows its own feed.)
+ * A server's change feed (`GET /api/events/user?legacy=0`, server-sent events), one connection
+ * held by the main process with the sign-in's token, for what works while the window is closed or
+ * shows another server: when the chat list may have changed, the counts are read again for the
+ * badge, the tray and notifications. (The web app in the window follows its own feed.)
  */
 export class ChangeFeed extends EventEmitter<FeedEvents> {
   private abort: AbortController | null = null;
@@ -42,7 +50,7 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
   /** Whether the current stream sent its first state. */
   private helloSeen = false;
 
-  constructor(private readonly account: AccountService) {
+  constructor(private readonly server: FeedServer) {
     super();
   }
 
@@ -54,7 +62,7 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
     return this.connected;
   }
 
-  /** (Re)connects for the current server and sign-in. */
+  /** (Re)connects with the server's sign-in. */
   restart(): void {
     this.stop();
     this.knownAsks.clear();
@@ -65,12 +73,18 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
     void this.run(abort.signal);
   }
 
-  stop(): void {
+  /** Disconnects; `clear` also forgets what needed the person there (signed out, or the server removed). */
+  stop(clear = false): void {
     this.abort?.abort();
     this.abort = null;
     if (this.listTimer) clearTimeout(this.listTimer);
     this.listTimer = null;
     this.setConnected(false);
+    if (clear) {
+      this.knownAsks.clear();
+      this.seeded = false;
+      this.publish({ count: 0, sessions: [] });
+    }
   }
 
   private setConnected(connected: boolean) {
@@ -82,9 +96,9 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
   private async run(signal: AbortSignal) {
     let backoffMs = 1_000;
     while (!signal.aborted) {
-      const origin = this.account.server;
-      const token = this.account.token(origin);
-      if (!origin || !token) {
+      const origin = this.server.origin;
+      const token = this.server.token();
+      if (!token) {
         this.setConnected(false);
         this.publish({ count: 0, sessions: [] });
         return; // Restarted when a sign-in arrives.
@@ -105,7 +119,7 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
         if (response.status === 401 || response.status === 403) {
           this.setConnected(false);
           log.warn(`The change feed of ${origin} refused the sign-in (${response.status}).`);
-          this.account.emit("unauthorized");
+          this.server.unauthorized();
           await sleep(60_000, signal);
           continue;
         }
@@ -215,11 +229,14 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
   /** Reads the list's counts and its first conversations (`GET /api/chats/list`, grouped by status:
    * the first bucket is what needs the person). */
   async refreshList(): Promise<void> {
-    const origin = this.account.server;
-    const token = this.account.token(origin);
-    if (!origin || !token) return;
+    const origin = this.server.origin;
+    const token = this.server.token();
+    const live = this.abort;
+    if (!token || !live) return;
     try {
       const result = await requestJson(`${origin}/api/chats/list?open=*:0&limit=10&statusFirst=true`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 20_000 });
+      // Stopped meanwhile (signed out, or the server removed): its answer changes nothing.
+      if (this.abort !== live) return;
       if (!result.ok || !result.body || typeof result.body !== "object") return;
       const body = result.body as {
         counts?: { needsYou?: number };
@@ -250,7 +267,7 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
       this.seeded = true;
       this.publish({ count, sessions });
     } catch (error) {
-      log.warn("Can't read the session list:", describeError(error));
+      log.warn(`Can't read the session list of ${origin}:`, describeError(error));
     }
   }
 

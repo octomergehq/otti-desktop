@@ -8,8 +8,13 @@ import { normalizeServerOrigin } from "./http";
 /** What the app remembers between runs: <userData>/settings.json. Nothing secret lives here;
  * the sign-in stays in the machine's shared otti configuration. */
 export interface StoredSettings {
-  /** The connected server's origin: DEFAULT_SERVER until the person chooses another. */
+  /** The server the window shows: DEFAULT_SERVER until the person chooses another. */
   server: string;
+  /** The servers the app keeps, in the order they joined: each one signed in keeps its notifications, its count of
+   * what needs the person and the clients started for it, whichever server the window shows. The shown server joins
+   * once it is signed in; Remove Server and the app's Sign out take one out. */
+  servers: string[];
+  /** The servers the picker offers, most recent first. */
   recentServers: string[];
   /** Where a build from source takes its UI; official builds always show the server's web app. */
   ui: UiSource;
@@ -37,6 +42,7 @@ export interface StoredSettings {
 
 const defaults = (): StoredSettings => ({
   server: DEFAULT_SERVER,
+  servers: [],
   recentServers: [],
   ui: { source: "server", local: null },
   window: null,
@@ -69,6 +75,17 @@ function storedServer(value: unknown): string {
   }
 }
 
+/** The servers the app keeps: origins as the picker saves them, each once. Settings from before the app kept several
+ * servers keep the one they showed. */
+function storedServers(value: unknown, server: string): string[] {
+  if (!Array.isArray(value)) return [server];
+  const origins = value.filter((item): item is string => typeof item === "string" && storedServer(item) === item);
+  return [...new Set(origins)].slice(0, MAX_SERVERS);
+}
+
+/** How many servers the app keeps at most. */
+export const MAX_SERVERS = 10;
+
 /** The stored editor: an application only with a name and an absolute path (it is checked again when it opens). */
 function storedEditor(value: unknown): StoredSettings["editor"] {
   const raw = value && typeof value === "object" ? (value as { use?: unknown; application?: unknown }) : {};
@@ -85,8 +102,10 @@ function sanitize(value: unknown): StoredSettings {
   if (!value || typeof value !== "object") return base;
   const raw = value as Partial<StoredSettings>;
   const ui = raw.ui && typeof raw.ui === "object" ? raw.ui : base.ui;
+  const server = storedServer(raw.server);
   return {
-    server: storedServer(raw.server),
+    server,
+    servers: storedServers(raw.servers, server),
     recentServers: Array.isArray(raw.recentServers) ? raw.recentServers.filter((item): item is string => typeof item === "string").slice(0, 10) : [],
     ui: {
       source: ui.source === "local" ? "local" : "server",

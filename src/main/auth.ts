@@ -47,42 +47,75 @@ class SignInFailure extends Error {
   }
 }
 
+/** What the app knows of one server's sign-in. */
+interface ServerState {
+  /** The server's answer the last time it was asked (GET /api/r5dctl/auth/status), or who was signed in the last
+   * time it answered while it is out of reach; null when not signed in. */
+  status: AuthStatus | null;
+  /** Why the sign-in couldn't be checked just now (the server out of reach), or null. */
+  error: string | null;
+  retryTimer: NodeJS.Timeout | null;
+  /** The newest check started: an older one that answers later changes nothing. */
+  checks: number;
+}
+
 /**
- * The connected server and the sign-in there. The sign-in is the machine's shared otti
- * configuration (`defaultClientConfigPath`, one sign-in per server), so otti, otti-worker and
- * otti-browser on this computer use the same one. The token never leaves the main process.
+ * The servers' sign-ins, and the one the window shows (`server`). The sign-ins are the machine's shared otti
+ * configuration (`defaultClientConfigPath`, one sign-in per server), so otti, otti-worker and otti-browser on this
+ * computer use the same ones. The app checks each server's sign-in on its own: every server it keeps stays signed
+ * in whichever one the window shows. The tokens never leave the main process.
  */
-export class AccountService extends EventEmitter<{ account: [ServerAccount]; "sign-in": [SignInState]; unauthorized: [] }> {
+export class AccountService extends EventEmitter<{ account: [ServerAccount]; "sign-in": [SignInState]; unauthorized: [origin: string]; config: [] }> {
   readonly configPath = defaultClientConfigPath();
-  private status: AuthStatus | null = null;
-  private statusError: string | null = null;
+  private readonly states = new Map<string, ServerState>();
   private signInState: SignInState = { state: "idle" };
   private signInAbort: AbortController | null = null;
-  private retryTimer: NodeJS.Timeout | null = null;
   /** The configuration as last read, kept while the file is unchanged: the token is read for every API request the
    * window makes. */
   private configCache: { mtimeMs: number; size: number; values: ReturnType<typeof readClientConfigFile> } | null = null;
+  /** What the configuration held when it was last read (undefined before the first read). */
+  private configSeen: string | undefined;
 
+  /** The server the window shows. */
   get server(): string | null {
     return settings().server;
   }
 
+  private state(origin: string): ServerState {
+    let state = this.states.get(origin);
+    if (!state) {
+      state = { status: null, error: null, retryTimer: null, checks: 0 };
+      this.states.set(origin, state);
+    }
+    return state;
+  }
+
   /** The machine's otti configuration, read again only when the file changed (otti on this computer may sign in or
-   * out at any time). */
+   * out at any time). A change after the first read is announced (`config`), so the servers' sign-ins are checked
+   * again. */
   private config(): ReturnType<typeof readClientConfigFile> {
     const stat = fs.statSync(this.configPath, { throwIfNoEntry: false });
     if (!stat) {
       this.configCache = null;
+      this.configRead({});
       return {};
     }
     if (this.configCache && this.configCache.mtimeMs === stat.mtimeMs && this.configCache.size === stat.size) return this.configCache.values;
     const values = readClientConfigFile(this.configPath);
     this.configCache = { mtimeMs: stat.mtimeMs, size: stat.size, values };
+    this.configRead(values);
     return values;
   }
 
-  /** The bearer for the connected server: the configuration's sign-in for it, read anew whenever the file changed,
-   * so a sign-in or sign-out by otti on this computer takes effect here too. */
+  private configRead(values: ReturnType<typeof readClientConfigFile>) {
+    const seen = JSON.stringify(values);
+    const changed = this.configSeen !== undefined && this.configSeen !== seen;
+    this.configSeen = seen;
+    if (changed) this.emit("config");
+  }
+
+  /** The bearer for `origin` (the shown server by default): the configuration's sign-in for it, read anew whenever the
+   * file changed, so a sign-in or sign-out by otti on this computer takes effect here too. */
   token(origin = this.server): string | null {
     if (!origin) return null;
     try {
@@ -94,12 +127,14 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     }
   }
 
-  account(): ServerAccount {
-    const scopes = this.status ? normalizeCredentialScopes(this.status.scopes ?? []) : [];
-    const user = this.status?.user;
+  /** The sign-in at `origin` (the shown server by default), as the app last checked it. */
+  account(origin = this.server): ServerAccount {
+    const state = origin ? this.states.get(origin) : undefined;
+    const scopes = state?.status ? normalizeCredentialScopes(state.status.scopes ?? []) : [];
+    const user = state?.status?.user;
     return {
-      baseUrl: this.server ?? "",
-      signedIn: !!this.status?.authenticated,
+      baseUrl: origin ?? "",
+      signedIn: !!state?.status?.authenticated,
       user: user
         ? {
             id: user.id,
@@ -111,23 +146,19 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
         : null,
       scopes,
       canRunWorker: credentialAllows(scopes, "full"),
-      credentialFile: this.token() ? this.configPath : null,
+      credentialFile: this.token(origin) ? this.configPath : null,
       recentServers: settings().recentServers,
-      problem: this.statusError,
+      problem: state?.error ?? null,
     };
   }
 
-  /** Why the sign-in couldn't be checked (the server out of reach), or null. */
-  lastError(): string | null {
-    return this.statusError;
+  canRunBrowser(origin = this.server): boolean {
+    const status = origin ? this.states.get(origin)?.status : null;
+    return !!status?.authenticated && credentialAllows(normalizeCredentialScopes(status.scopes ?? []), "browser");
   }
 
-  canRunBrowser(): boolean {
-    return !!this.status?.authenticated && credentialAllows(normalizeCredentialScopes(this.status.scopes ?? []), "browser");
-  }
-
-  private emitAccount() {
-    this.emit("account", this.account());
+  private emitAccount(origin: string) {
+    this.emit("account", this.account(origin));
   }
 
   private setSignIn(state: SignInState) {
@@ -139,67 +170,77 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     return this.signInState;
   }
 
-  /** Checks the saved sign-in with the server (GET /api/r5dctl/auth/status). */
-  async refresh(): Promise<ServerAccount> {
-    const origin = this.server;
+  /** Checks the saved sign-in for `origin` (the shown server by default) with the server (GET /api/r5dctl/auth/status). */
+  async refresh(origin = this.server): Promise<ServerAccount> {
+    if (!origin) return this.account(origin);
+    const state = this.state(origin);
+    const check = ++state.checks;
     const token = this.token(origin);
-    if (!origin || !token) {
-      this.status = null;
-      this.statusError = null;
-      this.emitAccount();
-      return this.account();
+    if (!token) {
+      state.status = null;
+      state.error = null;
+      this.emitAccount(origin);
+      return this.account(origin);
     }
+    let status: AuthStatus | null = state.status;
+    let error: string | null = null;
     try {
       const result = await requestJson(`${origin}/api/r5dctl/auth/status`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 15_000 });
-      if (origin !== this.server) return this.account();
       if (result.status === 401 || result.status === 403) {
-        this.status = null;
-        this.statusError = null;
-        updateSettings((current) => {
-          delete current.knownAccounts[origin];
-        });
+        status = null;
+        if (check === state.checks)
+          updateSettings((current) => {
+            delete current.knownAccounts[origin];
+          });
       } else if (result.ok && result.body && typeof result.body === "object") {
-        this.status = result.body as AuthStatus;
-        this.statusError = null;
-        const known = this.status;
-        updateSettings((current) => {
-          current.knownAccounts[origin] = { authenticated: true, source: known.source, credentialId: known.credentialId, credentialType: known.credentialType, scopes: known.scopes, workerLabel: known.workerLabel ?? null, user: known.user };
-        });
+        status = result.body as AuthStatus;
+        const known = status;
+        if (check === state.checks)
+          updateSettings((current) => {
+            current.knownAccounts[origin] = { authenticated: true, source: known.source, credentialId: known.credentialId, credentialType: known.credentialType, scopes: known.scopes, workerLabel: known.workerLabel ?? null, user: known.user };
+          });
       } else {
-        this.statusError = `${origin} couldn't check the sign-in: ${errorOf(result).message}`;
-        this.useKnownAccount(origin);
+        error = `${origin} couldn't check the sign-in: ${errorOf(result).message}`;
+        status ??= knownAccount(origin);
       }
-    } catch (error) {
+    } catch (failure) {
       // Out of reach: show who was signed in the last time, and try again soon.
-      this.statusError = `Can't reach ${origin}: ${describeError(error)}`;
-      this.useKnownAccount(origin);
+      error = `Can't reach ${origin}: ${describeError(failure)}`;
+      status ??= knownAccount(origin);
     }
-    if (this.statusError && !this.retryTimer)
-      this.retryTimer = setTimeout(() => {
-        this.retryTimer = null;
-        void this.refresh();
+    // A newer check (a sign-in, a change of the configuration) decides.
+    if (check !== state.checks || this.states.get(origin) !== state) return this.account(origin);
+    state.status = status;
+    state.error = error;
+    if (error && !state.retryTimer)
+      state.retryTimer = setTimeout(() => {
+        state.retryTimer = null;
+        if (this.states.get(origin) === state) void this.refresh(origin);
       }, 30_000);
-    this.emitAccount();
-    return this.account();
+    this.emitAccount(origin);
+    return this.account(origin);
   }
 
-  private useKnownAccount(origin: string) {
-    if (this.status) return;
-    const known = settings().knownAccounts[origin] as AuthStatus | undefined;
-    if (known && typeof known === "object" && known.user && Array.isArray(known.scopes)) this.status = known;
-  }
-
+  /** Shows `origin`: the window's server from now on. Sign-ins at other servers stay as they are. */
   async setServer(origin: string): Promise<ServerAccount> {
     if (origin !== this.server) {
       this.cancelSignIn();
-      this.status = null;
-      this.statusError = null;
       updateSettings((current) => {
         current.server = origin;
         current.recentServers = [origin, ...current.recentServers.filter((item) => item !== origin)].slice(0, 10);
       });
     }
-    return this.refresh();
+    return this.refresh(origin);
+  }
+
+  /** Forgets what the app knows of `origin`'s sign-in (the sign-in itself stays in the configuration). */
+  forget(origin: string): void {
+    const state = this.states.get(origin);
+    if (state?.retryTimer) clearTimeout(state.retryTimer);
+    this.states.delete(origin);
+    updateSettings((current) => {
+      delete current.knownAccounts[origin];
+    });
   }
 
   cancelSignIn(): void {
@@ -230,12 +271,12 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       const savedAccount = saved && clientCredentialKind(saved) === "account" ? saved : null;
       let before: AuthStatus | null = null;
       if (savedAccount) {
-        await this.refresh();
-        before = this.status;
+        await this.refresh(origin);
+        before = this.states.get(origin)?.status ?? null;
       }
       const beforeScopes = before ? normalizeCredentialScopes(before.scopes ?? []) : [];
       if (before?.authenticated && credentialAllows(beforeScopes, "full")) {
-        const approved: SignInState = { state: "approved", account: this.account() };
+        const approved: SignInState = { state: "approved", account: this.account(origin) };
         this.setSignIn(approved);
         return approved;
       }
@@ -342,18 +383,19 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
           } else if (!(state.upgraded && upgradeToken)) {
             throw new SignInFailure(`${origin} approved the sign-in but sent no credential. Try again.`, "error");
           }
-          await this.refresh();
+          await this.refresh(origin);
           if (signal.aborted) return;
-          this.setSignIn({ state: "approved", account: this.account() });
+          this.setSignIn({ state: "approved", account: this.account(origin) });
           return;
         }
         if (state.status === "expired") throw new SignInFailure("The sign-in expired before it was approved. Try again.", "expired");
         if (state.status === "denied") throw new SignInFailure("The sign-in was denied.", "denied");
         if (upgradeToken) {
-          await this.refresh();
-          const after = normalizeCredentialScopes(this.status?.scopes ?? []);
-          if (this.status && after.join(",") !== normalizeCredentialScopes(beforeScopes).join(",")) {
-            this.setSignIn({ state: "approved", account: this.account() });
+          await this.refresh(origin);
+          const status = this.states.get(origin)?.status ?? null;
+          const after = normalizeCredentialScopes(status?.scopes ?? []);
+          if (status && after.join(",") !== normalizeCredentialScopes(beforeScopes).join(",")) {
+            this.setSignIn({ state: "approved", account: this.account(origin) });
             return;
           }
         }
@@ -383,7 +425,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     } catch {
       // Unreadable: decide by what the server said last.
     }
-    const known: unknown = origin === this.server && this.status ? this.status : settings().knownAccounts[origin];
+    const known: unknown = this.states.get(origin)?.status ?? settings().knownAccounts[origin];
     return !!known && typeof known === "object" && (known as { credentialType?: unknown }).credentialType === "api_key";
   }
 
@@ -393,7 +435,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
   async signOut(origin = this.server): Promise<ServerAccount> {
     const token = this.token(origin);
     const apiKey = this.isApiKey(origin);
-    this.cancelSignIn();
+    if (origin === this.server) this.cancelSignIn();
     if (origin && token) {
       if (!apiKey) {
         try {
@@ -410,12 +452,22 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       }
       this.configCache = null;
     }
-    this.status = null;
-    this.statusError = null;
-    this.setSignIn({ state: "idle" });
-    this.emitAccount();
-    return this.account();
+    if (!origin) return this.account(origin);
+    const state = this.state(origin);
+    // A check that was under way answers for the sign-in that is gone.
+    state.checks += 1;
+    state.status = null;
+    state.error = null;
+    if (origin === this.server) this.setSignIn({ state: "idle" });
+    this.emitAccount(origin);
+    return this.account(origin);
   }
+}
+
+/** Who was signed in at `origin` the last time it answered (no secrets), while it is out of reach. */
+function knownAccount(origin: string): AuthStatus | null {
+  const known = settings().knownAccounts[origin] as AuthStatus | undefined;
+  return known && typeof known === "object" && known.user && Array.isArray(known.scopes) ? known : null;
 }
 
 async function revoke(origin: string, token: string) {

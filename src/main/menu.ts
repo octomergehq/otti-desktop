@@ -1,11 +1,10 @@
 import { app, Menu, type MenuItemConstructorOptions } from "electron";
 import { isOfficial } from "./build-info";
+import { serverMenuItems, type ServerChoice, type ServerMenuActions } from "./server-menu";
 
-export interface MenuActions {
+export interface MenuActions extends ServerMenuActions {
   newChat(): void;
   settings(): void;
-  /** The server picker, for another server than the default one. */
-  changeServer(): void;
   find(): void;
   reload(): void;
   back(): void;
@@ -14,11 +13,13 @@ export interface MenuActions {
   quit(): void;
 }
 
-/** The app menu: macOS's standard menus, and everywhere File → New Chat, Settings, Change Server… (in the app menu on
- * macOS), Back, Forward, Reload and (in development and fork builds) the developer tools. */
-export function installAppMenu(actions: MenuActions): void {
+/** The app menu: macOS's standard menus, and everywhere File → New Chat, Settings, Server (both in the app menu on
+ * macOS), Back, Forward, Reload and (in development and fork builds) the developer tools. Installed again when the
+ * servers change. */
+export function installAppMenu(actions: MenuActions, servers: ServerChoice[]): void {
   const mac = process.platform === "darwin";
   const developer = !isOfficial;
+  const server: MenuItemConstructorOptions = { label: "Server", submenu: serverMenuItems(servers, actions) };
   const template: MenuItemConstructorOptions[] = [
     ...(mac
       ? [
@@ -28,7 +29,7 @@ export function installAppMenu(actions: MenuActions): void {
               { role: "about" as const },
               { type: "separator" as const },
               { label: "Settings…", accelerator: "CmdOrCtrl+,", click: () => actions.settings() },
-              { label: "Change Server…", click: () => actions.changeServer() },
+              server,
               { type: "separator" as const },
               { role: "services" as const },
               { type: "separator" as const },
@@ -49,7 +50,7 @@ export function installAppMenu(actions: MenuActions): void {
           ? []
           : [
               { label: "Settings", accelerator: "CmdOrCtrl+,", click: () => actions.settings() },
-              { label: "Change Server…", click: () => actions.changeServer() },
+              server,
             ]),
         { type: "separator" },
         mac ? { role: "close" } : { label: "Quit", accelerator: "Ctrl+Q", click: () => actions.quit() },

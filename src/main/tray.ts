@@ -3,11 +3,13 @@ import { app, Menu, nativeImage, Tray, type MenuItemConstructorOptions, type Nat
 import type { LocalClientKind, LocalClientStatus } from "../shared/bridge";
 import { appPath } from "./build-info";
 import type { NeedsYou } from "./feed";
+import { hostOf, serverLabel, serverMenuItems, type ServerChoice, type ServerMenuActions } from "./server-menu";
 
-export interface TrayActions {
-  startClient(kind: LocalClientKind): void;
-  stopClient(kind: LocalClientKind): void;
-  openSession(sessionId: string): void;
+export interface TrayActions extends ServerMenuActions {
+  startClient(origin: string, kind: LocalClientKind): void;
+  stopClient(origin: string, kind: LocalClientKind): void;
+  /** Opens a chat of the server (showing that server first when the window shows another). */
+  openSession(origin: string, sessionId: string): void;
   newChat(): void;
   showWindow(): void;
   openServerInBrowser(): void;
@@ -18,11 +20,23 @@ export interface TrayActions {
   quit(): void;
 }
 
-export interface TrayState {
-  server: string | null;
+/** A server's part of the tray's menu. */
+export interface TrayServer {
+  origin: string;
+  /** Who is signed in there (their email). */
+  user: string | null;
   signedIn: boolean;
   clients: LocalClientStatus[];
   needsYou: NeedsYou;
+}
+
+export interface TrayState {
+  /** The server the window shows. */
+  shown: TrayServer | null;
+  /** The other servers the app keeps that are signed in: the clients it runs for them and what needs the person there. */
+  others: TrayServer[];
+  /** The Server menu's servers. */
+  servers: ServerChoice[];
   /** A newer version: downloaded and ready to install, or to download by hand; null for none. */
   update: { version: string; ready: boolean } | null;
   /** Whether the icon shows the count (the app's badge setting). */
@@ -55,10 +69,11 @@ function trayImage(badge: boolean): NativeImage {
   return nativeImage.createFromPath(path.join(directory, process.platform === "win32" ? (badge ? "tray-badge.ico" : "tray.ico") : badge ? "tray-badge.png" : "tray.png"));
 }
 
-/** The tray icon: the count of what needs the person, the local clients, and quick actions. */
+/** The tray icon: the count of what needs the person, the local clients, and quick actions: first for the server the
+ * window shows, then a submenu for each other server the app keeps, and the Server menu. */
 export class AppTray {
   private tray: Tray | null = null;
-  private state: TrayState = { server: null, signedIn: false, clients: [], needsYou: { count: 0, sessions: [] }, update: null, badge: true };
+  private state: TrayState = { shown: null, others: [], servers: [], update: null, badge: true };
   private badge = false;
 
   constructor(private readonly actions: TrayActions) {}
@@ -88,8 +103,8 @@ export class AppTray {
     this.render();
   }
 
-  private clientItems(kind: "worker" | "browser", title: string): MenuItemConstructorOptions[] {
-    const status = this.state.clients.find((client) => client.kind === kind);
+  private clientItems(server: TrayServer | null, kind: "worker" | "browser", title: string): MenuItemConstructorOptions[] {
+    const status = server?.clients.find((client) => client.kind === kind);
     const state = status?.state ?? "not-installed";
     // Another process, started outside the app, holds the app's worker's state: the app neither starts a second copy
     // nor stops it.
@@ -101,35 +116,66 @@ export class AppTray {
     return [
       { label, enabled: false },
       running
-        ? { label: `Stop ${title.toLowerCase()}`, click: () => this.actions.stopClient(kind) }
+        ? { label: `Stop ${title.toLowerCase()}`, click: () => server && this.actions.stopClient(server.origin, kind) }
         : {
             label: `Start ${title.toLowerCase()}`,
-            enabled: this.state.signedIn && state !== "stopping" && state !== "unavailable",
-            click: () => this.actions.startClient(kind),
+            enabled: !!server?.signedIn && state !== "stopping" && state !== "unavailable",
+            click: () => server && this.actions.startClient(server.origin, kind),
           },
     ];
+  }
+
+  /** What needs the person at the server: its chats open there, showing that server first. */
+  private needsYouItem(server: TrayServer | null): MenuItemConstructorOptions {
+    const needsYou = server?.needsYou ?? { count: 0, sessions: [] };
+    if (!server || needsYou.count === 0) return { label: "Needs you (0)", enabled: false };
+    const sessions: MenuItemConstructorOptions[] = needsYou.sessions.slice(0, 10).map((session) => ({
+      label: `${session.name.slice(0, 60)}${session.asks ? ` — ${session.asks.text.slice(0, 50)}` : ""}`,
+      click: () => this.actions.openSession(server.origin, session.id),
+    }));
+    return { label: `Needs you (${needsYou.count})`, submenu: sessions.length ? sessions : [{ label: "Open the app to see them", click: () => this.actions.switchServer(server.origin) }] };
+  }
+
+  /** Another server the app keeps: Show switches the window to it; its clients and what needs the person there. */
+  private otherServer(server: TrayServer): MenuItemConstructorOptions {
+    const host = hostOf(server.origin);
+    const count = server.needsYou.count;
+    return {
+      label: count > 0 ? `${host} — ${count} need${count === 1 ? "s" : ""} you` : host,
+      submenu: [
+        { label: `Show ${host}`, click: () => this.actions.switchServer(server.origin) },
+        { type: "separator" },
+        ...this.clientItems(server, "worker", "Worker"),
+        ...this.clientItems(server, "browser", "Browser"),
+        { type: "separator" },
+        this.needsYouItem(server),
+      ],
+    };
+  }
+
+  /** What needs the person on every server the app keeps. */
+  private count(): number {
+    return (this.state.shown?.needsYou.count ?? 0) + this.state.others.reduce((sum, server) => sum + server.needsYou.count, 0);
   }
 
   private render(): void {
     const tray = this.tray;
     if (!tray || tray.isDestroyed()) return;
-    const { needsYou, server, update } = this.state;
-    const host = server ? new URL(server).host : null;
-    const sessions: MenuItemConstructorOptions[] = needsYou.sessions.slice(0, 10).map((session) => ({
-      label: `${session.name.slice(0, 60)}${session.asks ? ` — ${session.asks.text.slice(0, 50)}` : ""}`,
-      click: () => this.actions.openSession(session.id),
-    }));
+    const { shown, others, update } = this.state;
+    const host = shown ? hostOf(shown.origin) : null;
     const template: MenuItemConstructorOptions[] = [
-      ...this.clientItems("worker", "Worker"),
-      ...this.clientItems("browser", "Browser"),
+      // With other servers below it, the first part names the server the window shows.
+      ...(shown && others.length ? [{ label: serverLabel(shown), enabled: false }] : []),
+      ...this.clientItems(shown, "worker", "Worker"),
+      ...this.clientItems(shown, "browser", "Browser"),
       { type: "separator" },
-      needsYou.count > 0
-        ? { label: `Needs you (${needsYou.count})`, submenu: sessions.length ? sessions : [{ label: "Open the app to see them", click: () => this.actions.showWindow() }] }
-        : { label: "Needs you (0)", enabled: false },
+      this.needsYouItem(shown),
+      ...(others.length ? [{ type: "separator" as const }, ...others.map((server) => this.otherServer(server))] : []),
       { type: "separator" },
-      { label: "New Chat", enabled: this.state.signedIn, click: () => this.actions.newChat() },
+      { label: "New Chat", enabled: !!shown?.signedIn, click: () => this.actions.newChat() },
       { label: "Open Otti Desktop", click: () => this.actions.showWindow() },
       ...(host ? [{ label: `Open ${host} in browser`, click: () => this.actions.openServerInBrowser() }] : []),
+      { label: "Server", submenu: serverMenuItems(this.state.servers, this.actions) },
       ...(update
         ? [
             { type: "separator" as const },
@@ -142,15 +188,15 @@ export class AppTray {
       { label: "Quit Otti Desktop", click: () => this.actions.quit() },
     ];
     tray.setContextMenu(Menu.buildFromTemplate(template));
-    const count = needsYou.count;
+    const count = this.count();
     tray.setToolTip(count > 0 ? `Otti Desktop — ${count} need${count === 1 ? "s" : ""} you` : "Otti Desktop");
-    const shown = this.state.badge ? count : 0;
-    if (process.platform === "darwin") tray.setTitle(shown > 0 ? String(shown) : "", { fontType: "monospacedDigit" });
-    const badge = shown > 0;
+    const counted = this.state.badge ? count : 0;
+    if (process.platform === "darwin") tray.setTitle(counted > 0 ? String(counted) : "", { fontType: "monospacedDigit" });
+    const badge = counted > 0;
     if (badge !== this.badge) {
       this.badge = badge;
       tray.setImage(trayImage(badge));
     }
-    if (process.platform === "darwin" || process.platform === "linux") app.setBadgeCount(shown);
+    if (process.platform === "darwin" || process.platform === "linux") app.setBadgeCount(counted);
   }
 }

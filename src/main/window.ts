@@ -85,6 +85,8 @@ export class MainWindow {
   private aliveDue = 0;
   private readyListeners: Array<() => void> = [];
   private loaded = false;
+  /** What the windows' titles end with: the shown server's host, while the app keeps more than one server. */
+  private titleSuffix: string | null = null;
 
   constructor(
     private readonly preload: string,
@@ -95,6 +97,26 @@ export class MainWindow {
   /** The app's windows that are open: the main one first. */
   windows(): BrowserWindow[] {
     return [this.window, ...this.extras].filter((window): window is BrowserWindow => !!window && !window.isDestroyed());
+  }
+
+  /** Ends every window's title with `suffix` (the shown server's host), or with nothing. */
+  setTitleSuffix(suffix: string | null): void {
+    if (suffix === this.titleSuffix) return;
+    this.titleSuffix = suffix;
+    for (const window of this.windows()) this.applyTitle(window, window.webContents.getTitle());
+  }
+
+  /** The page's title, and the server's host after it while the app keeps several servers. */
+  private applyTitle(window: BrowserWindow, title: string): void {
+    const page = title.trim() || "Otti Desktop";
+    window.setTitle(this.titleSuffix ? `${page} — ${this.titleSuffix}` : page);
+  }
+
+  private followTitle(window: BrowserWindow): void {
+    window.on("page-title-updated", (event, title) => {
+      event.preventDefault();
+      this.applyTitle(window, title);
+    });
   }
 
   isAppContents(contents: WebContents | null | undefined): boolean {
@@ -227,6 +249,7 @@ export class MainWindow {
     });
     this.window = window;
     this.loaded = false;
+    this.followTitle(window);
     if (saved?.maximized) window.maximize();
     this.secure(window.webContents, true);
     window.once("ready-to-show", () => {
@@ -288,6 +311,7 @@ export class MainWindow {
   openAppWindow(url: string): void {
     const window = new BrowserWindow({ width: 1100, height: 760, minWidth: 480, minHeight: 360, show: false, title: "Otti Desktop", ...this.titleBar(), webPreferences: this.webPreferences() });
     this.extras.add(window);
+    this.followTitle(window);
     this.secure(window.webContents, false);
     window.once("ready-to-show", () => window.show());
     window.on("closed", () => this.extras.delete(window));

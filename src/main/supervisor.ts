@@ -5,7 +5,6 @@ import os from "node:os";
 import path from "node:path";
 import { app } from "electron";
 import type { ClientStartOptions, LocalClientKind, LocalClientState, LocalClientStatus } from "../shared/bridge";
-import type { AccountService } from "./auth";
 import { appPath } from "./build-info";
 import { describeError, requestJson } from "./http";
 import { log, RotatingLog } from "./log";
@@ -81,6 +80,43 @@ interface RunningRecord {
   pid: number;
   startedAt: string;
   label: string | null;
+  /** Otti Connect's: the folder it keeps its sign-in in (null or absent: Otti Connect's own). */
+  folder?: string | null;
+}
+
+/** The server a supervisor runs clients for, and its sign-in as the app last checked it. */
+export interface ClientServer {
+  origin: string;
+  /** The sign-in's token for the server; null while signed out. */
+  token(): string | null;
+  signedIn(): boolean;
+  /** Whether the sign-in may run a worker here (Full access). */
+  canRunWorker(): boolean;
+  /** Whether the sign-in may connect a browser. */
+  canRunBrowser(): boolean;
+}
+
+/** The clients every server's supervisor started, in one file of the app's: a later run finds them there. */
+function recordsFile(): string {
+  return path.join(app.getPath("userData"), "clients-running.json");
+}
+
+function readRecords(): RunningRecord[] {
+  try {
+    const value = JSON.parse(fs.readFileSync(recordsFile(), "utf8")) as unknown;
+    return Array.isArray(value) ? value.filter((record): record is RunningRecord => !!record && typeof record.pid === "number" && typeof record.kind === "string" && typeof record.server === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Changes the records in one step (read, change, write): each server's supervisor changes only its own. */
+function updateRecords(change: (records: RunningRecord[]) => RunningRecord[]): void {
+  try {
+    fs.writeFileSync(recordsFile(), `${JSON.stringify(change(readRecords()), null, 2)}\n`, { mode: 0o600 });
+  } catch {
+    // The record only helps a later run.
+  }
 }
 
 interface ClientProcess {
@@ -103,6 +139,8 @@ interface ClientProcess {
   startedTimer: NodeJS.Timeout | null;
   stopTimers: NodeJS.Timeout[];
   exited: Promise<void> | null;
+  /** Otti Connect's: the folder it keeps its sign-in in while it runs (null: Otti Connect's own, `~/.otti-connect`). */
+  folder: string | null;
 }
 
 /** The app's worker's default label, which the server accepts (letters, digits, `_`, `.` and `-`, at most 63
@@ -126,12 +164,16 @@ function serverKey(origin: string): string {
 }
 
 /**
- * Runs this computer's clients for the connected server: installs the front doors
- * (@octomerge/otti-worker with @octomerge/otti, @octomerge/otti-browser, and Otti Connect)
- * at the server's target release into the app's own folder, and starts them with the app's
- * executable acting as Node, as their bins expect. The worker keeps its state in a root of its
- * own (`appWorkerRoot`), apart from any worker started with otti-worker; the browser uses its
- * default state, so a later start by hand finds the same browser. They keep updating themselves.
+ * Runs this computer's clients for one server: installs the front doors (@octomerge/otti-worker
+ * with @octomerge/otti, @octomerge/otti-browser, and Otti Connect) at the server's target release
+ * into the app's own folder, and starts them with the app's executable acting as Node, as their
+ * bins expect. The worker keeps its state in a root of its own (`appWorkerRoot`), apart from any
+ * worker started with otti-worker; the browser uses its default state, so a later start by hand
+ * finds the same browser. They keep updating themselves.
+ *
+ * The app keeps one supervisor for each server it keeps, so each server's clients run whichever
+ * server the window shows. Everything they keep is the server's own: the installs and logs, the
+ * worker's and the browser's state, and Otti Connect's sign-in (`connectFolder`).
  */
 export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }> {
   private readonly processes = new Map<LocalClientKind, ClientProcess>();
@@ -157,14 +199,21 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
 
   /** When the app last looked for its worker's workspace (`ownWorkspace`), and what it found. */
   private ownWorkspaceRead: { directory: string; at: number; workspace: string | null } | null = null;
+  private readonly checkTimer: NodeJS.Timeout;
+  /** The app no longer keeps the server: nothing more is started, checked or reported. */
+  private disposed = false;
+  readonly origin: string;
 
   constructor(
-    private readonly account: AccountService,
+    private readonly server: ClientServer,
     private readonly loadRelease: (origin: string, token: string) => Promise<ClientRelease | null>,
     /** Asks the person in a native dialog; resolves with their answer. */
     private readonly confirm: (message: string, detail: string) => Promise<boolean>,
+    /** Where another server's Otti Connect keeps its sign-in now, if one runs (`connectFolder`). */
+    private readonly connectFoldersInUse: () => Array<string | null>,
   ) {
     super();
+    this.origin = server.origin;
     for (const kind of KINDS)
       this.processes.set(kind, {
         kind,
@@ -182,32 +231,20 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         startedTimer: null,
         stopTimers: [],
         exited: null,
+        folder: null,
       });
     this.refreshInstalled();
     // Clients an earlier run left are the app's own: adopt them before looking at what holds the app's worker's state.
     void this.adoptOrphans().then(() => this.checkThisComputer());
-    setInterval(() => void this.checkThisComputer(), THIS_COMPUTER_CHECK_MS).unref?.();
+    this.checkTimer = setInterval(() => void this.checkThisComputer(), THIS_COMPUTER_CHECK_MS);
+    this.checkTimer.unref?.();
   }
 
-  private recordsFile(): string {
-    return path.join(app.getPath("userData"), "clients-running.json");
-  }
-
-  private readRecords(): RunningRecord[] {
-    try {
-      const value = JSON.parse(fs.readFileSync(this.recordsFile(), "utf8")) as unknown;
-      return Array.isArray(value) ? value.filter((record): record is RunningRecord => !!record && typeof record.pid === "number" && typeof record.kind === "string" && typeof record.server === "string") : [];
-    } catch {
-      return [];
-    }
-  }
-
-  private writeRecords(records: RunningRecord[]) {
-    try {
-      fs.writeFileSync(this.recordsFile(), `${JSON.stringify(records, null, 2)}\n`, { mode: 0o600 });
-    } catch {
-      // The record only helps a later run.
-    }
+  /** The app no longer keeps the server (its clients stopped first): the supervisor stops looking and reporting. */
+  dispose(): void {
+    this.disposed = true;
+    clearInterval(this.checkTimer);
+    this.removeAllListeners();
   }
 
   /** Whether `pid` is a client this app started: alive, and running the app's client launcher. On
@@ -238,13 +275,17 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   /** Clients an earlier run started and that still run (after a crash or a force quit) are shown as
    * running again, and Stop stops them. */
   private async adoptOrphans(): Promise<void> {
-    const kept: RunningRecord[] = [];
-    for (const record of this.readRecords()) {
-      if (!(await this.isOurClient(record.pid))) continue;
-      kept.push(record);
+    const gone = new Set<number>();
+    for (const record of readRecords()) {
+      if (record.server !== this.origin) continue;
+      if (!(await this.isOurClient(record.pid))) {
+        gone.add(record.pid);
+        continue;
+      }
       const entry = this.processes.get(record.kind);
-      if (!entry || record.server !== this.account.server || entry.child || entry.adoptedPid) continue;
+      if (this.disposed || !entry || entry.child || entry.adoptedPid) continue;
       entry.adoptedPid = record.pid;
+      entry.folder = typeof record.folder === "string" ? record.folder : null;
       this.set(record.kind, { state: "running", label: record.label, startedAt: record.startedAt, lastError: `Started by an earlier run of the app (PID ${record.pid}).` });
       if (record.kind === "worker" && record.label) this.ownWorker = { directory: workerStateDirectory(appWorkerRoot(), record.server, record.label), stoppedAt: null };
       if (record.kind === "browser" && !record.label) void this.learnBrowserLabel();
@@ -253,31 +294,32 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         if (await this.isOurClient(record.pid)) return;
         clearInterval(watch);
         entry.adoptedPid = null;
-        this.writeRecords(this.readRecords().filter((item) => item.pid !== record.pid));
+        updateRecords((records) => records.filter((item) => item.pid !== record.pid));
         this.ownWorkerStopped(record.kind);
         this.set(record.kind, { state: entry.version ? "stopped" : "not-installed", startedAt: null, lastError: null });
       }, 3_000);
     }
-    this.writeRecords(kept);
+    // Only this server's records: the other servers' supervisors look after theirs.
+    if (gone.size) updateRecords((records) => records.filter((record) => record.server !== this.origin || !gone.has(record.pid)));
   }
 
   /** Each server's clients log on their own: logs/<server>/<client>.log. */
-  private logFor(kind: LocalClientKind, origin = this.account.server): RotatingLog {
-    return new RotatingLog(origin ? path.join(serverKey(origin), kind) : kind);
+  private logFor(kind: LocalClientKind): RotatingLog {
+    return new RotatingLog(path.join(serverKey(this.server.origin), kind));
   }
 
   /** Each client of a server has its own folder, so installing one never touches another that runs. */
-  private prefix(kind: LocalClientKind, origin = this.account.server): string | null {
-    return origin ? path.join(app.getPath("userData"), "clients", serverKey(origin), kind) : null;
+  private prefix(kind: LocalClientKind): string {
+    return path.join(app.getPath("userData"), "clients", serverKey(this.origin), kind);
   }
 
   private packageOf(kind: LocalClientKind, release: ClientRelease | null): string | null {
     return release?.packages[kind] ?? { worker: "@octomerge/otti-worker", browser: "@octomerge/otti-browser", connect: "@octomerge/otti-connect" }[kind];
   }
 
-  private installedVersion(kind: LocalClientKind, name: string | null, origin = this.account.server): string | null {
-    const prefix = this.prefix(kind, origin);
-    if (!prefix || !name) return null;
+  private installedVersion(kind: LocalClientKind, name: string | null): string | null {
+    const prefix = this.prefix(kind);
+    if (!name) return null;
     try {
       const manifest = JSON.parse(fs.readFileSync(path.join(prefix, "node_modules", ...name.split("/"), "package.json"), "utf8")) as { version?: unknown };
       return typeof manifest.version === "string" ? manifest.version : null;
@@ -286,7 +328,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     }
   }
 
-  /** Updates what each idle client shows from what is installed for the current server. */
+  /** Updates what each idle client shows from what is installed for the server. */
   refreshInstalled(): void {
     for (const entry of this.processes.values()) {
       if (entry.child) continue;
@@ -297,8 +339,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   private autoStartOf(kind: LocalClientKind): boolean {
-    const origin = this.account.server;
-    return !!origin && settings().autoStart[origin]?.[kind] === true;
+    return settings().autoStart[this.origin]?.[kind] === true;
   }
 
   /** Whether the app runs the client, or is about to: started, adopted from an earlier run, or starting. */
@@ -331,10 +372,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   /** The workspace of the app's worker while it runs, or of the process that runs it with its state (`held`): the
    * folder that holds the account's projects on this computer. Read at most every few seconds. */
   private ownWorkspace(entry: ClientProcess, held: HeldWorker | null): string | null {
-    const origin = this.account.server;
     const label = held ? held.label : entry.state === "running" && this.active(entry) ? entry.label : null;
-    if (!origin || !label) return null;
-    const directory = workerStateDirectory(appWorkerRoot(), origin, label);
+    if (!label) return null;
+    const directory = workerStateDirectory(appWorkerRoot(), this.origin, label);
     const cached = this.ownWorkspaceRead;
     // A folder found is kept a moment; none is looked for again at once (it appears at the worker's first start).
     if (cached && cached.workspace && cached.directory === directory && Date.now() - cached.at < OWN_WORKSPACE_READ_MS) return cached.workspace;
@@ -356,7 +396,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   private emitStatuses() {
-    this.emit("clients", this.statuses());
+    if (!this.disposed) this.emit("clients", this.statuses());
   }
 
   private set(kind: LocalClientKind, change: Partial<Pick<ClientProcess, "state" | "lastError" | "version" | "label" | "startedAt">>) {
@@ -369,20 +409,19 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   setAutoStart(kind: LocalClientKind, autoStart: boolean): LocalClientStatus {
-    const origin = this.account.server;
-    if (origin)
-      updateSettings((current) => {
-        current.autoStart[origin] = { ...current.autoStart[origin], [kind]: autoStart };
-      });
+    const origin = this.origin;
+    updateSettings((current) => {
+      current.autoStart[origin] = { ...current.autoStart[origin], [kind]: autoStart };
+    });
     this.emitStatuses();
     return this.status(kind);
   }
 
   /** The server's release for the clients, read at most every five minutes. */
   async currentRelease(force = false): Promise<ClientRelease | null> {
-    const origin = this.account.server;
-    const token = this.account.token(origin);
-    if (!origin || !token) return null;
+    const origin = this.origin;
+    const token = this.server.token();
+    if (!token) return null;
     if (!force && this.release?.origin === origin && Date.now() - this.release.at < 5 * 60_000) return this.release.value;
     const value = await this.loadRelease(origin, token);
     this.release = { origin, value, at: Date.now() };
@@ -421,9 +460,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return allowed;
   }
 
-  /** Withdraws what `origin` was allowed to install and run here; the clients started for it stop. */
-  async revokeConsent(origin: string): Promise<void> {
-    if (origin === this.account.server) await this.stopAll();
+  /** Withdraws what the server was allowed to install and run here; the clients started for it stop. */
+  async revokeConsent(): Promise<void> {
+    const origin = this.origin;
+    await this.stopAll();
     updateSettings((current) => {
       delete current.clientConsent[origin];
       if (current.autoStart[origin]) delete current.autoStart[origin];
@@ -451,11 +491,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    * server's when it gives them, else the registry's metadata), then npm installs the verified
    * archives without running any package scripts.
    */
-  private async install(kind: LocalClientKind, release: ClientRelease, runtime: BunRuntime, systemOrOwnNode: NodeRuntime, origin: string): Promise<void> {
-    const prefix = this.prefix(kind, origin)!;
+  private async install(kind: LocalClientKind, release: ClientRelease, runtime: BunRuntime, systemOrOwnNode: NodeRuntime): Promise<void> {
+    const prefix = this.prefix(kind);
     const wanted = this.wantedPackages(kind, release);
     if (!wanted.length) throw new Error(kind === "connect" ? "This server offers no Otti Connect." : "This server names no client release.");
-    if (wanted.every(({ name, version }) => this.installedVersion(kind, name, origin) === version)) return;
+    if (wanted.every(({ name, version }) => this.installedVersion(kind, name) === version)) return;
     const processLog = this.processes.get(kind)!.log;
     const log = (text: string) => processLog.write(text.endsWith("\n") ? text : `${text}\n`);
     // A Node.js reached through a version manager's shim has no npm beside it: the app's own Node.js installs then.
@@ -489,7 +529,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       fs.rmSync(staging, { recursive: true, force: true });
       throw error;
     }
-    for (const { name, version } of wanted) if (this.installedVersion(kind, name, origin) !== version) throw new Error(`${name}@${version} didn't install.`);
+    for (const { name, version } of wanted) if (this.installedVersion(kind, name) !== version) throw new Error(`${name}@${version} didn't install.`);
   }
 
   /** The environment of the clients: the person's own, with the Bun the app chose first on PATH and
@@ -503,8 +543,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   /** The bin file a front door's package names for its command. */
-  private binOf(kind: LocalClientKind, name: string, origin: string): string {
-    const directory = path.join(this.prefix(kind, origin)!, "node_modules", ...name.split("/"));
+  private binOf(kind: LocalClientKind, name: string): string {
+    const directory = path.join(this.prefix(kind), "node_modules", ...name.split("/"));
     const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8")) as { bin?: string | Record<string, string> };
     const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin ? Object.values(manifest.bin)[0] : undefined;
     if (!bin) throw new Error(`${name} has no command.`);
@@ -513,12 +553,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return file;
   }
 
-  /** Starts `kind` for the connected server. `checked`: the caller looked just now at what holds the app's worker's
-   * state (`refusal`), so the start goes ahead at once and answers "installing". */
+  /** Starts `kind` for the server. `checked`: the caller looked just now at what holds the app's worker's state
+   * (`refusal`), so the start goes ahead at once and answers "installing". */
   async start(kind: LocalClientKind, options: ClientStartOptions = {}, fromPerson = false, checked = false): Promise<LocalClientStatus> {
-    if (fromPerson && this.account.server) this.declined.delete(`${this.account.server}\u0000${kind}`);
+    if (fromPerson) this.declined.delete(`${this.origin}\u0000${kind}`);
     const process_ = this.processes.get(kind);
     if (!process_) throw new Error("Unknown client.");
+    if (this.disposed) return this.status(kind);
     if (process_.launching || process_.adoptedPid) return this.status(kind);
     if (process_.child) {
       // A client that runs but fails to start (its life vest restarting it) is stopped and started afresh.
@@ -568,9 +609,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    */
   private async learnBrowserLabel(): Promise<void> {
     const entry = this.processes.get("browser")!;
-    const origin = this.account.server;
-    const token = this.account.token(origin);
-    if (!origin || !token || !this.active(entry)) return;
+    const origin = this.origin;
+    const token = this.server.token();
+    if (!token || !this.active(entry)) return;
     this.browserLookupAt = Date.now();
     let label: string | null;
     try {
@@ -580,11 +621,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     } catch {
       return;
     }
-    if (!label || origin !== this.account.server || !this.active(entry) || entry.label === label) return;
+    if (!label || this.disposed || !this.active(entry) || entry.label === label) return;
     this.set("browser", { label });
     // A later run that adopts it keeps the label.
     const pid = entry.child?.pid ?? entry.adoptedPid;
-    if (pid) this.writeRecords(this.readRecords().map((record) => (record.pid === pid ? { ...record, label } : record)));
+    if (pid) updateRecords((records) => records.map((record) => (record.pid === pid ? { ...record, label } : record)));
   }
 
   /** The app's own worker stopped (or a client of another kind, which changes nothing): its state folder stays the
@@ -618,11 +659,12 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    */
   checkThisComputer(fresh = false): Promise<void> {
     if (this.checking) return this.checking;
+    if (this.disposed) return Promise.resolve();
     const run = (async () => {
-      const origin = this.account.server;
-      const token = this.account.token(origin);
+      const origin = this.origin;
+      const token = this.server.token();
       let here: ThisComputersWorker[] = [];
-      if (origin && token) {
+      if (token) {
         let listed: ListedWorker[] | null;
         if (this.listed?.origin === origin && Date.now() - this.listed.at < (fresh ? FRESH_LIST_MS : THIS_COMPUTER_CHECK_MS - 5_000)) listed = this.listed.workers;
         else {
@@ -644,8 +686,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       } catch (error) {
         log.warn("Can't look at the worker's state folder:", describeError(error));
       }
-      // The server changed meanwhile: the check for the new one decides.
-      if (origin === this.account.server) this.applyFound(here, held);
+      if (!this.disposed) this.applyFound(here, held);
     })().finally(() => {
       this.checking = null;
       this.checkedAt = Date.now();
@@ -660,13 +701,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return label?.trim() || settings().workerLabels[origin] || defaultWorkerLabel();
   }
 
-  /** A process that holds the state folder of the app's worker for the connected server (with `label`, or the label
-   * it starts with) while the app runs no worker: its locks name a process that runs. The app's own processes hold
-   * it while its worker runs, and for a moment after it stopped. */
+  /** A process that holds the state folder of the app's worker for the server (with `label`, or the label it starts
+   * with) while the app runs no worker: its locks name a process that runs. The app's own processes hold it while its
+   * worker runs, and for a moment after it stopped. */
   private async findHeld(label?: string): Promise<HeldWorker | null> {
     const entry = this.processes.get("worker")!;
-    const origin = this.account.server;
-    if (!origin || entry.child || entry.adoptedPid) return null;
+    const origin = this.origin;
+    if (entry.child || entry.adoptedPid) return null;
     const name = this.workerLabel(origin, label);
     const directory = workerStateDirectory(appWorkerRoot(), origin, name);
     if ((await this.ownWorkerDirectories()).includes(directory)) return null;
@@ -676,7 +717,6 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
 
   /** Looks again at what holds the app's worker's state, before a start: answers it, or null. */
   private async checkHeld(label?: string): Promise<HeldWorker | null> {
-    const origin = this.account.server;
     let held: HeldWorker | null;
     try {
       held = await this.findHeld(label);
@@ -684,7 +724,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       log.warn("Can't look at the worker's state folder:", describeError(error));
       return null;
     }
-    if (origin === this.account.server) this.applyFound(this.here, held);
+    if (!this.disposed) this.applyFound(this.here, held);
     return held;
   }
 
@@ -717,18 +757,17 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   private async launch(kind: LocalClientKind, process_: ClientProcess, options: ClientStartOptions): Promise<LocalClientStatus> {
-    const origin = this.account.server;
-    const token = this.account.token(origin);
-    if (!origin || !token) {
+    const origin = this.origin;
+    const token = this.server.token();
+    if (!token) {
       this.set(kind, { state: process_.version ? "stopped" : "not-installed", lastError: "Sign in first." });
       return this.status(kind);
     }
-    const account = this.account.account();
-    if (kind === "worker" && !account.canRunWorker) {
+    if (kind === "worker" && !this.server.canRunWorker()) {
       this.set(kind, { lastError: "This sign-in doesn't allow running a worker. Allow this computer to run a worker (Full access) first." });
       return this.status(kind);
     }
-    if (kind === "browser" && !account.canRunWorker && !this.account.canRunBrowser()) {
+    if (kind === "browser" && !this.server.canRunWorker() && !this.server.canRunBrowser()) {
       this.set(kind, { lastError: "This sign-in doesn't allow connecting a browser. Sign in again with Full access." });
       return this.status(kind);
     }
@@ -742,7 +781,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     try {
       const release = await this.currentRelease(true);
       // Out of reach of the server, a client installed before starts as it is (it updates itself later).
-      const installedBefore = this.installedVersion(kind, this.packageOf(kind, null), origin);
+      const installedBefore = this.installedVersion(kind, this.packageOf(kind, null));
       if (!release && !installedBefore) throw new Error(`${origin} didn't say which client release to install.`);
       const progress = (message: string) => {
         log.info(message);
@@ -759,14 +798,14 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       node = kind === "browser" ? null : nodeRuntime;
       if (release) {
         // One install at a time: a fresh client folder each, swapped in once it installed.
-        const install = this.installing.then(() => this.install(kind, release, runtime, nodeRuntime, origin));
+        const install = this.installing.then(() => this.install(kind, release, runtime, nodeRuntime));
         this.installing = install.catch(() => undefined);
         await install;
       } else progress(`${origin} is out of reach: starting the installed ${installedBefore}.`);
       const name = this.packageOf(kind, release);
       if (!name) throw new Error("This server offers no Otti Connect.");
-      bin = this.binOf(kind, name, origin);
-      this.set(kind, { version: this.installedVersion(kind, name, origin) });
+      bin = this.binOf(kind, name);
+      this.set(kind, { version: this.installedVersion(kind, name) });
     } catch (error) {
       if (process_.stopRequested) {
         this.set(kind, { state: process_.version ? "stopped" : "not-installed" });
@@ -776,7 +815,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       this.set(kind, { state: "failed", lastError: describeError(error) });
       return this.status(kind);
     }
-    if (process_.stopRequested || origin !== this.account.server) {
+    if (process_.stopRequested || this.disposed) {
       this.set(kind, { state: "stopped" });
       return this.status(kind);
     }
@@ -794,8 +833,42 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     // The app's worker keeps its state in a root of its own. On Windows a worker with a workspace runs in WSL2; this
     // computer itself connects as a remote.
     if (kind === "worker") args.push(...(process.platform === "win32" ? ["--remote"] : []), "--root", appWorkerRoot(), "--label", label!);
+    if (kind === "connect") {
+      process_.folder = this.connectFolder();
+      if (process_.folder) args.push("--config-dir", process_.folder);
+    }
     this.spawnClient(kind, bin, args, runtime, node, label, null);
     return this.status(kind);
+  }
+
+  /**
+   * Where the server's Otti Connect keeps its sign-in: Otti Connect's own folder (`~/.otti-connect`, null here), as
+   * when it is started by hand, unless that folder holds another server's sign-in or another server's Otti Connect
+   * runs with it now. Then a folder of the app's own for this server (`~/.local/share/otti-desktop/connect/<host>`),
+   * with its agents in it: one Otti Connect runs per folder, and one that starts removes the agent versions its folder
+   * no longer needs. A server whose sign-in is in the app's folder already keeps it.
+   */
+  private connectFolder(): string | null {
+    // Beside the app's worker root, without spaces: the agents run from the folder.
+    const own = path.join(path.dirname(appWorkerRoot()), "connect", serverKey(this.origin));
+    const signedInHere = (folder: string) => {
+      try {
+        const saved = JSON.parse(fs.readFileSync(path.join(folder, "connect.json"), "utf8")) as { baseUrl?: unknown; token?: unknown };
+        return typeof saved.token === "string" && saved.token ? (saved.baseUrl === this.origin ? "this" : "another") : "none";
+      } catch {
+        return "none";
+      }
+    };
+    const shared = signedInHere(path.join(os.homedir(), ".otti-connect"));
+    if (shared === "this") return null;
+    if (shared === "another" || signedInHere(own) === "this") return own;
+    return this.connectFoldersInUse().includes(null) ? own : null;
+  }
+
+  /** The folder the server's Otti Connect runs with (null: Otti Connect's own), or undefined while it doesn't run. */
+  connectFolderInUse(): string | null | undefined {
+    const entry = this.processes.get("connect")!;
+    return entry.child || entry.adoptedPid ? entry.folder : undefined;
   }
 
   private clientHostPath(): string {
@@ -828,11 +901,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       return;
     }
     process_.child = child;
-    if (child.pid !== undefined && this.account.server) {
-      const record: RunningRecord = { kind, server: this.account.server, pid: child.pid, startedAt: new Date().toISOString(), label };
-      this.writeRecords([...this.readRecords().filter((item) => item.kind !== kind || item.server !== record.server), record]);
+    if (child.pid !== undefined) {
+      const record: RunningRecord = { kind, server: this.origin, pid: child.pid, startedAt: new Date().toISOString(), label, ...(kind === "connect" ? { folder: process_.folder } : {}) };
+      updateRecords((records) => [...records.filter((item) => item.kind !== kind || item.server !== record.server), record]);
       // What runs in this worker's state folder from now on is the app's own worker.
-      if (kind === "worker" && label) this.ownWorker = { directory: workerStateDirectory(appWorkerRoot(), this.account.server, label), stoppedAt: null };
+      if (kind === "worker" && label) this.ownWorker = { directory: workerStateDirectory(appWorkerRoot(), this.origin, label), stoppedAt: null };
     }
     let external: string | null = null;
     let unavailable: string | null = null;
@@ -878,7 +951,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       const finish = (code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
         if (process_.child !== child) return resolve();
         process_.child = null;
-        if (child.pid !== undefined) this.writeRecords(this.readRecords().filter((item) => item.pid !== child.pid));
+        if (child.pid !== undefined) updateRecords((records) => records.filter((item) => item.pid !== child.pid));
         if (process_.startedTimer) clearTimeout(process_.startedTimer);
         process_.startedTimer = null;
         for (const timer of process_.stopTimers) clearTimeout(timer);
@@ -965,13 +1038,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     }
     for (let waited = 0; waited < STOP_GRACE_MS * 2 + 5_000 && (await this.isOurClient(pid)); waited += 500) await new Promise((resolve) => setTimeout(resolve, 500));
     process_.adoptedPid = null;
-    this.writeRecords(this.readRecords().filter((item) => item.pid !== pid));
+    updateRecords((records) => records.filter((item) => item.pid !== pid));
     this.ownWorkerStopped(kind);
     this.set(kind, { state: process_.version ? "stopped" : "not-installed", startedAt: null, lastError: null });
     return this.status(kind);
   }
 
-  /** Stops every client the app started (on quit, sign-out or a change of server). */
+  /** Stops every client the app started for the server (on quit, sign-out, or when the app no longer keeps it). */
   async stopAll(): Promise<void> {
     await Promise.all(KINDS.filter((kind) => this.processes.get(kind)!.child || this.processes.get(kind)!.adoptedPid).map((kind) => this.stop(kind)));
   }
@@ -981,33 +1054,19 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return KINDS.filter((kind) => !!this.processes.get(kind)!.child || !!this.processes.get(kind)!.adoptedPid);
   }
 
-  /** Starts the clients set to start with the app, for the connected server. */
+  /** Starts the clients set to start with the app for the server. */
   async autoStart(): Promise<void> {
-    const origin = this.account.server;
-    if (!origin || !this.account.account().signedIn) return;
+    const origin = this.origin;
+    if (this.disposed || !this.server.signedIn()) return;
     for (const kind of KINDS)
       if (settings().autoStart[origin]?.[kind] && settings().clientConsent[origin] && !this.processes.get(kind)!.child) void this.start(kind);
   }
 
-  /** A server change: the clients of the previous server stop, and what's installed is read again. `next` is the
-   * server the app switches to, whose clients log in a folder of their own (the account still names the previous
-   * one). This computer's workers are looked at again once the new server is connected (checkThisComputer). */
-  async serverChanged(next: string): Promise<void> {
-    await this.stopAll();
-    this.release = null;
-    this.listed = null;
-    this.here = [];
-    this.held = null;
-    for (const process_ of this.processes.values())
-      Object.assign(process_, { state: "not-installed", lastError: null, label: null, startedAt: null, recent: [], log: this.logFor(process_.kind, next) });
-    this.refreshInstalled();
-  }
-
   /** Whether the server lists the worker `label` as connected (GET /api/user/workers). */
   private async serverSaysConnected(label: string): Promise<boolean> {
-    const origin = this.account.server;
-    const token = this.account.token(origin);
-    if (!origin || !token) return false;
+    const origin = this.origin;
+    const token = this.server.token();
+    if (!token) return false;
     try {
       const result = await requestJson(`${origin}/api/user/workers`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 10_000 });
       const body = result.body as { workers?: Array<{ label?: string; status?: string }> } | Array<{ label?: string; status?: string }> | null;

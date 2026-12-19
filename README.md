@@ -12,9 +12,12 @@ you, so one download gets everything going.
   branch's menu, and Settings → **This computer**.
 - **A tray icon** with the count of chats that need you, a menu of them, and your worker's and
   browser's status with Start and Stop.
+- **Several servers:** sign in to more than one, such as octomerge.dev and your own installation,
+  and switch between them in the **Server** menu; each stays active while the window shows another
+  ([Several servers at once](#several-servers-at-once)).
 - **Notifications** when a chat asks you something, even while the window is closed.
 - **This computer's clients:** the app installs and runs `otti-worker` and `otti-browser` for the
-  server you are signed in to, and keeps them updating themselves. Otti Connect can run the same
+  servers you are signed in to, and keeps them updating themselves. Otti Connect can run the same
   way.
 - **Keyboard shortcuts** and a deep link (`otti-desktop://session/<id>`).
 
@@ -56,23 +59,47 @@ which adds access to that same sign-in. The approval page asks for Full access, 
 app run this computer's worker and gives a remote on this computer what a worker gets, your secrets
 included: to keep the remote as it is, choose otti there instead.
 
-### Another server
+### Other servers
 
 The app connects to `https://octomerge.dev` until you choose another server, such as your own
 installation or a test deployment. To choose one:
 
-- on the sign-in screen, or on the app's own page when a server can't be shown, hold the Otti logo
-  for a moment (click and hold, touch and hold, or focus it with Tab and hold Enter or Space);
-- or choose **Change Server…** in the app menu on macOS, or in the File menu on Windows and Linux
-  (press Alt to show the menu bar);
+- choose **Server → Other Server…** in the app menu on macOS, in the File menu on Windows and Linux
+  (press Alt to show the menu bar), or in the tray's menu;
+- or, on the sign-in screen or on the app's own page when a server can't be shown, hold the Otti
+  logo for a moment (click and hold, touch and hold, or focus it with Tab and hold Enter or Space);
 - or, signed in, choose **Change server…** next to the server in Settings → This computer.
 
 Each opens the server picker: Octomerge and the servers this computer used, and a field for another
-server's `https://` address (plain `http://` only for `localhost`). The app then shows that server's
-web app, signed in or not: sign-ins are kept per server, and the app remembers the server you chose.
+server's `https://` address (plain `http://` only for `localhost`). The window then shows that
+server's web app, signed in or not.
+
+### Several servers at once
+
+Sign-ins are kept per server, and the app keeps every server you sign in to. The **Server** menu,
+in the app menu (File on Windows and Linux) and in the tray's menu, lists them with who you are on
+each, the one the window shows checked: choose another to show it. The servers you are signed in to
+stay active while the window shows another one:
+
+- their notifications go on, and the chats that need you there count in the badge;
+- the worker, browser and Otti Connect the app started for each keep running;
+- the tray's menu has a submenu for each other server: **Show** it, its worker and browser with
+  Start and Stop, and the chats that need you there.
+
+With several servers, notifications and the window's title name the server; a notification opens its
+chat on its server. **Server → Remove Server** takes a server out of the app: the worker, browser and
+Otti Connect the app runs for it stop, its notifications end, and its permission to install and run
+them here is withdrawn. You stay signed in there for `otti`, `otti-worker` and `otti-browser` on the
+computer; choose the server with Other Server… to use it in the app again. Signing out in the app
+takes the server out too.
+
+Each server's worker keeps a workspace of its own, and each server's browser a Chrome profile of its
+own: a worker and a browser for a second server take what a second worker and browser take. Otti
+Connect keeps its sign-in in `~/.otti-connect`, one server's at a time, so the app runs another
+server's Otti Connect with its sign-in and agents in a folder of its own.
 
 Closing the window keeps the app running in the tray. Quit it from the tray's menu; quitting stops
-the worker and browser the app started. Signing out asks first: it signs out `otti`, `otti-worker`
+the worker and browser the app started, for every server. Signing out asks first: it signs out `otti`, `otti-worker`
 and `otti-browser` on the computer too, since they share the sign-in. A sign-in made with a device
 code is revoked; an API key is only forgotten on this computer, since you may use it elsewhere too
 (revoke it in the web app's Settings → CLI & API).
@@ -196,8 +223,8 @@ The layout:
 
 ## Builds, forks and updates
 
-The window shows the web app of the server you are signed in to, loaded from the server itself, so
-the app always shows the server's own version. `OTTI_DESKTOP_BUILD` at build time decides what
+The window shows the web app of the server you chose, loaded from the server itself, so the app
+always shows the server's own version. `OTTI_DESKTOP_BUILD` at build time decides what
 else a build does:
 
 - **Official builds** (`OTTI_DESKTOP_BUILD=official`, made by the project's release process) always

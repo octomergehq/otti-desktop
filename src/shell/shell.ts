@@ -1,6 +1,6 @@
 /**
- * The shell page: the app's own small page, built into it. The window shows it for the server picker (the app menu's
- * Change Server…, or the web app asking), when the server can't be reached, when its address redirects elsewhere,
+ * The shell page: the app's own small page, built into it. The window shows it for the server picker (the Server menu's
+ * Other Server…, or the web app asking), when the server can't be reached, when its address redirects elsewhere,
  * when its web app doesn't start in the app, or when a fork's local UI can't be shown. The main process says which
  * in the page's address; everything else is the connected server's web app.
  *
@@ -205,7 +205,8 @@ function render() {
       break;
     default:
       title.textContent = "Change server";
-      message.textContent = "Otti Desktop shows a server's web app and runs this computer's worker and browser for it. Sign-ins are kept per server.";
+      message.textContent =
+        "Otti Desktop shows a server's web app and runs this computer's worker and browser for it. Sign-ins are kept per server, and a server you're signed in to keeps its notifications, worker and browser while the window shows another.";
       // Back to the server's web app (a long host name would make a long button: it is in the list below).
       if (server) button("Cancel", () => useServer(server)).title = `Keep ${host}`;
       void showPicker(null);

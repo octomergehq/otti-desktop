@@ -22,12 +22,13 @@ import { ChangeFeed, type NeedsYouSession } from "./feed";
 import { describeError, normalizeServerOrigin } from "./http";
 import { chooseEditorApplication, editorSettings, openFolderInEditor, revealPath } from "./local-folders";
 import { log } from "./log";
-import { installAppMenu } from "./menu";
+import { installAppMenu, type MenuActions } from "./menu";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
 import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./server-info";
-import { settings, updateSettings } from "./settings";
+import { hostOf, type ServerChoice } from "./server-menu";
+import { MAX_SERVERS, settings, updateSettings } from "./settings";
 import { Supervisor } from "./supervisor";
-import { AppTray, assetsDirectory } from "./tray";
+import { AppTray, assetsDirectory, type TrayServer } from "./tray";
 import { parseUiHostSource, UiHost } from "./ui-host";
 import { installUiSession } from "./ui-session";
 import { acceptedDownloadUrl, Updates } from "./updates";
@@ -60,26 +61,22 @@ if (!app.requestSingleInstanceLock()) {
   void main();
 }
 
+/** A server the app keeps (or the one the window shows): the clients it runs for it and its change feed, which go on
+ * whichever server the window shows. */
+interface ServerRuntime {
+  origin: string;
+  supervisor: Supervisor;
+  feed: ChangeFeed;
+  /** What the server said after sign-in (`GET /api/desktop/bootstrap`). */
+  bootstrap: DesktopBootstrap | null;
+  /** Whether it was signed in when its sign-in was last checked. */
+  signedIn: boolean;
+}
+
 async function main() {
   const account = new AccountService();
-  const feed = new ChangeFeed(account);
-  let bootstrap: DesktopBootstrap | null = null;
-  const supervisor = new Supervisor(
-    account,
-    async (origin, token) => {
-      // The release moves with the server's deploys: read it anew, and keep the last answer when it is out of reach.
-      const fresh = await fetchBootstrap(origin, token);
-      if (fresh && origin === account.server) bootstrap = fresh;
-      return resolveClientRelease(origin, token, fresh ?? (origin === account.server ? bootstrap : null));
-    },
-    async (message, detail) => {
-      const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: "Otti Desktop", message, detail };
-      const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
-      if (window) mainWindow.show();
-      const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
-      return answer.response === 0;
-    },
-  );
+  /** Each server the app keeps, and the one the window shows. */
+  const runtimes = new Map<string, ServerRuntime>();
   const updates = new Updates();
   let pendingNavigation: DesktopEvent | null = null;
   // A fork's UI (builds from source): served on this computer, its API requests passed to the connected server.
@@ -98,15 +95,18 @@ async function main() {
     notify({ title: "Otti Desktop is still running", body: "It stays in the tray (menu bar on macOS) so your worker, browser and notifications keep going. Quit it from the tray's menu." });
   });
   const tray = new AppTray({
-    startClient: (kind) => void supervisor.start(kind, {}, true),
-    stopClient: (kind) => void supervisor.stop(kind),
-    openSession: (sessionId) => navigate({ view: "session", sessionId }),
+    startClient: (origin, kind) => void runtimes.get(origin)?.supervisor.start(kind, {}, true),
+    stopClient: (origin, kind) => void runtimes.get(origin)?.supervisor.stop(kind),
+    openSession: (origin, sessionId) => void openSession(origin, sessionId),
     newChat: () => navigate({ view: "new-chat" }),
     showWindow: () => mainWindow.show(),
     openServerInBrowser: () => {
-      const url = externalUrl(bootstrap?.server.webOrigin ?? account.server ?? "");
+      const url = externalUrl(shownRuntime().bootstrap?.server.webOrigin ?? account.server ?? "");
       if (url) void shell.openExternal(url);
     },
+    switchServer: (origin) => void showServer(origin),
+    chooseServer: () => void showServerPicker(),
+    forgetServer: (origin) => void forgetServer(origin),
     openUpdate: () => {
       const download = updates.status().downloadUrl;
       const url = download ? externalUrl(download) : null;
@@ -149,9 +149,9 @@ async function main() {
   }
 
   /** The server picker: the shell page's, which lists the servers this computer used (a server's web app sees only its
-   * own). The app menu's Change Server… opens it, and so does the web app (`chooseServer`: a long press on the sign-in's
-   * logo, Settings → This computer). The UI showing loses the bridge and the sign-in first; keeping the server shows
-   * it again. */
+   * own). The Server menu's Other Server… opens it, and so does the web app (`chooseServer`: a long press on the
+   * sign-in's logo, Settings → This computer). The UI showing loses the bridge and the sign-in first; keeping the
+   * server shows it again. */
   async function showServerPicker(): Promise<void> {
     mainWindow.show();
     if (mainWindow.showsShell("choose")) return;
@@ -170,6 +170,272 @@ async function main() {
     } catch {
       return false;
     }
+  }
+
+  /** Asks the person in a native dialog (a server's request to install and run a client here). */
+  async function askPerson(message: string, detail: string): Promise<boolean> {
+    const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: "Otti Desktop", message, detail };
+    const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
+    if (window) mainWindow.show();
+    const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+    return answer.response === 0;
+  }
+
+  /** The server's runtime, made the first time it is needed. */
+  function runtimeOf(origin: string): ServerRuntime {
+    const existing = runtimes.get(origin);
+    if (existing) return existing;
+    const runtime: ServerRuntime = {
+      origin,
+      bootstrap: null,
+      signedIn: false,
+      supervisor: new Supervisor(
+        {
+          origin,
+          token: () => account.token(origin),
+          signedIn: () => account.account(origin).signedIn,
+          canRunWorker: () => account.account(origin).canRunWorker,
+          canRunBrowser: () => account.canRunBrowser(origin),
+        },
+        async (releaseOrigin, token) => {
+          // The release moves with the server's deploys: read it anew, and keep the last answer when it is out of reach.
+          const fresh = await fetchBootstrap(releaseOrigin, token);
+          if (fresh) runtime.bootstrap = fresh;
+          return resolveClientRelease(releaseOrigin, token, fresh ?? runtime.bootstrap);
+        },
+        askPerson,
+        // Where the other servers' Otti Connect runs: one Otti Connect per folder.
+        () =>
+          [...runtimes.values()]
+            .filter((other) => other.origin !== origin)
+            .map((other) => other.supervisor.connectFolderInUse())
+            .filter((folder): folder is string | null => folder !== undefined),
+      ),
+      feed: new ChangeFeed({ origin, token: () => account.token(origin), unauthorized: () => checkSignInSoon(origin) }),
+    };
+    runtime.supervisor.on("clients", (clients) => {
+      if (origin === account.server) send({ type: "clients", clients });
+      renderTray();
+    });
+    runtime.feed.on("needs-you", () => {
+      updateBadge();
+      renderTray();
+    });
+    runtime.feed.on("asked", (asked) => notifyAsked(origin, asked));
+    runtimes.set(origin, runtime);
+    return runtime;
+  }
+
+  /** The runtime of the server the window shows. */
+  function shownRuntime(): ServerRuntime {
+    return runtimeOf(settings().server);
+  }
+
+  /** The servers the app runs things for: the ones it keeps, and the one the window shows. */
+  function activeOrigins(): string[] {
+    const shown = settings().server;
+    const kept = settings().servers;
+    return kept.includes(shown) ? kept : [...kept, shown];
+  }
+
+  /** A runtime for each of those servers; the others' end, their clients stopped first. */
+  async function syncRuntimes(): Promise<void> {
+    const wanted = new Set(activeOrigins());
+    for (const origin of wanted) runtimeOf(origin);
+    const ending = [...runtimes.values()].filter((runtime) => !wanted.has(runtime.origin));
+    if (!ending.length) return;
+    for (const runtime of ending) runtimes.delete(runtime.origin);
+    updateBadge();
+    renderTray();
+    await Promise.all(
+      ending.map(async (runtime) => {
+        runtime.feed.stop(true);
+        runtime.feed.removeAllListeners();
+        await runtime.supervisor.stopAll();
+        runtime.supervisor.dispose();
+        log.info(`No longer running anything for ${runtime.origin}.`);
+      }),
+    );
+  }
+
+  /** The server the window shows is signed in: the app keeps it, so it stays active when the window shows another. */
+  function keepServer(origin: string): void {
+    const kept = settings().servers;
+    if (kept.includes(origin)) return;
+    if (kept.length >= MAX_SERVERS) {
+      log.warn(`Otti Desktop keeps ${MAX_SERVERS} servers at most: ${origin} stays only while the window shows it.`);
+      return;
+    }
+    updateSettings((current) => {
+      current.servers = [...current.servers, origin];
+    });
+    log.info(`Keeping ${origin}: its notifications and clients go on while the window shows another server.`);
+    renderMenus();
+  }
+
+  /**
+   * Shows `origin` in the window: its web app, signed in or not. Nothing stops: the servers the app keeps go on in
+   * the background, the one the window showed among them. The UI showing loses the bridge and the sign-in first.
+   */
+  async function switchServer(origin: string): Promise<void> {
+    if (origin === account.server) return;
+    pickerReturnUrl = null;
+    // The page never acts with another server's sign-in, and what waits for the page to load waits for the new one.
+    mainWindow.dropTrust();
+    const known = account.account(origin).signedIn;
+    const runtime = runtimeOf(origin);
+    const checked = account.setServer(origin);
+    // A server the app keeps is known: its web app loads at once, and the check goes on meanwhile.
+    if (!known) await checked;
+    if (runtime.bootstrap) serverSaysUpdate(runtime);
+    else if (account.account(origin).signedIn) void loadBootstrap(runtime);
+    log.info(`The window shows ${origin}.`);
+    setTimeout(() => void reloadUi(true), 50);
+    renderMenus();
+    await syncRuntimes();
+  }
+
+  /** The tray's and the menus' choice of a server: the window shows it. Choosing the server it shows already, while
+   * the app's own page is in the window (the server picker, or why the server can't be shown), shows its web app
+   * again, as the picker's Cancel does. */
+  async function showServer(origin: string): Promise<void> {
+    mainWindow.show();
+    if (origin !== account.server) return switchServer(origin);
+    if (mainWindow.target.kind !== "shell") return;
+    const returnTo = mainWindow.showsShell("choose") ? pickerReturnUrl : null;
+    pickerReturnUrl = null;
+    await reloadUi(true, returnTo);
+  }
+
+  /** Opens a chat of `origin`, showing that server first when the window shows another. */
+  async function openSession(origin: string, sessionId: string): Promise<void> {
+    if (origin !== account.server) await showServer(origin);
+    navigate({ view: "session", sessionId });
+  }
+
+  /** Remove Server: after the person agrees, the app stops keeping `origin`. Its clients and notifications stop, and
+   * its permission to run clients here goes; the sign-in stays, for otti and the other clients on this computer. */
+  async function forgetServer(origin: string): Promise<void> {
+    if (origin === account.server || !settings().servers.includes(origin)) return;
+    const host = hostOf(origin);
+    const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
+    const options = {
+      type: "question" as const,
+      buttons: ["Remove", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+      title: "Otti Desktop",
+      message: `Remove ${host} from Otti Desktop?`,
+      detail: `The app stops the worker, browser and Otti Connect it runs for ${host}, and its notifications. You stay signed in there: otti, otti-worker and otti-browser on this computer keep the sign-in. To use ${host} here again, choose Server → Other Server….`,
+    };
+    const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+    if (answer.response !== 0 || origin === account.server) return;
+    updateSettings((current) => {
+      current.servers = current.servers.filter((item) => item !== origin);
+      delete current.autoStart[origin];
+      delete current.clientConsent[origin];
+    });
+    log.info(`Removed ${origin}.`);
+    await syncRuntimes();
+    account.forget(origin);
+    renderMenus();
+  }
+
+  /** The Server menu's servers: the ones the app keeps, and the one the window shows. */
+  function serverChoices(): ServerChoice[] {
+    const shown = account.server;
+    return activeOrigins().map((origin) => {
+      const value = account.account(origin);
+      return { origin, user: value.user?.email ?? null, signedIn: value.signedIn, shown: origin === shown };
+    });
+  }
+
+  function trayServer(runtime: ServerRuntime): TrayServer {
+    const value = account.account(runtime.origin);
+    return { origin: runtime.origin, user: value.user?.email ?? null, signedIn: value.signedIn, clients: runtime.supervisor.statuses(), needsYou: runtime.feed.needsYou() };
+  }
+
+  function renderTray(): void {
+    const shown = account.server;
+    const current = shown ? runtimes.get(shown) : undefined;
+    tray.update({
+      shown: current ? trayServer(current) : null,
+      others: [...runtimes.values()].filter((runtime) => runtime.origin !== shown && runtime.signedIn).map(trayServer),
+      servers: serverChoices(),
+    });
+  }
+
+  /** What the app menu's items do. */
+  const focusedContents = () => (BrowserWindow.getFocusedWindow() ?? mainWindow.window)?.webContents;
+  const menuActions: MenuActions = {
+    newChat: () => navigate({ view: "new-chat" }),
+    settings: () => navigate({ view: "settings" }),
+    switchServer: (origin) => void showServer(origin),
+    chooseServer: () => void showServerPicker(),
+    forgetServer: (origin) => void forgetServer(origin),
+    find: () => send({ type: "command", command: "find" }),
+    reload: () => {
+      const contents = focusedContents();
+      if (!contents || contents.isDestroyed()) return;
+      // The shell page chooses again (a retry); the web app reloads the page it shows.
+      if (contents === mainWindow.window?.webContents && mainWindow.target.kind === "shell") void reloadUi(true);
+      else contents.reload();
+    },
+    back: () => {
+      const history = focusedContents()?.navigationHistory;
+      if (history?.canGoBack()) history.goBack();
+    },
+    forward: () => {
+      const history = focusedContents()?.navigationHistory;
+      if (history?.canGoForward()) history.goForward();
+    },
+    toggleDevTools: () => focusedContents()?.toggleDevTools(),
+    quit: () => app.quit(),
+  };
+
+  /** The app menu again when the servers changed, the windows' titles, and the tray. */
+  let menuServers = "";
+  function renderMenus(): void {
+    const choices = serverChoices();
+    const key = JSON.stringify(choices);
+    if (key !== menuServers) {
+      menuServers = key;
+      installAppMenu(menuActions, choices);
+      // With several servers, the titles say which one the window shows.
+      mainWindow.setTitleSuffix(choices.length > 1 ? hostOf(settings().server) : null);
+    }
+    renderTray();
+  }
+
+  /** What needs the person on every server the app keeps: the badge's count. */
+  function updateBadge(): void {
+    let count = 0;
+    for (const runtime of runtimes.values()) count += runtime.feed.needsYou().count;
+    setBadge(count);
+  }
+
+  /** A chat newly asks the person something: a notification, which names the server while the app keeps several. A
+   * click shows that server and the chat. */
+  function notifyAsked(origin: string, asked: NeedsYouSession): void {
+    if (!settings().notifyQuestions) return;
+    // The window shows that server's chats and has the focus: the person sees it there.
+    if (origin === account.server && mainWindow.isShown() && mainWindow.window?.isFocused()) return;
+    const where = activeOrigins().length > 1 ? `${hostOf(origin)} · ` : "";
+    notify({ title: asked.name, body: `${where}${asked.asks ? `Asks: ${asked.asks.text}` : "Needs you"}`, tag: `asks:${origin}:${asked.id}` }, () => void openSession(origin, asked.id));
+  }
+
+  /** A server refused a sign-in the app sent: it is checked again in a moment. */
+  const recheckTimers = new Map<string, NodeJS.Timeout>();
+  function checkSignInSoon(origin: string): void {
+    if (recheckTimers.has(origin)) return;
+    recheckTimers.set(
+      origin,
+      setTimeout(() => {
+        recheckTimers.delete(origin);
+        void account.refresh(origin);
+      }, 2_000),
+    );
   }
 
   // While the server can't be reached, the app tries again, waiting longer each time (at most five minutes).
@@ -277,17 +543,21 @@ async function main() {
     return mainWindow.target.kind === "server" ? { ...all, clientConsent: all.clientConsent.filter((entry) => entry.server === account.server) } : all;
   }
 
-  /** Reads what the server says once signed in: the client release and the newest app version. */
-  async function loadBootstrap() {
-    const origin = account.server;
-    const token = account.token(origin);
-    if (!origin || !token) return;
-    bootstrap = await fetchBootstrap(origin, token);
-    // Until the update feed answers, the server's word on the newest version. Its download opens only
-    // from the server's own origins or the official releases' folder, never from a host it merely names.
+  /** Reads what a server says once signed in: the client release and the newest app version. */
+  async function loadBootstrap(runtime: ServerRuntime) {
+    const token = account.token(runtime.origin);
+    if (!token) return;
+    runtime.bootstrap = (await fetchBootstrap(runtime.origin, token)) ?? runtime.bootstrap;
+    if (runtime.origin === account.server) serverSaysUpdate(runtime);
+    void runtime.supervisor.currentRelease(true);
+  }
+
+  /** Until the update feed answers, the shown server's word on the newest version. Its download opens only from the
+   * server's own origins or the official releases' folder, never from a host it merely names. */
+  function serverSaysUpdate(runtime: ServerRuntime) {
+    const bootstrap = runtime.bootstrap;
     if (UPDATE_FEED && bootstrap)
-      updates.serverSays(bootstrap.desktop.latestAppVersion, acceptedDownloadUrl(bootstrap.desktop.downloadUrl, [origin, bootstrap.server.webOrigin]));
-    void supervisor.currentRelease(true);
+      updates.serverSays(bootstrap.desktop.latestAppVersion, acceptedDownloadUrl(bootstrap.desktop.downloadUrl, [runtime.origin, bootstrap.server.webOrigin]));
   }
 
   /** The tray's update item: a downloaded version to restart into, or one to download by hand. */
@@ -316,61 +586,51 @@ async function main() {
   updates.on("ready", (version) => announceUpdate(version, true));
   updates.on("available", (version) => announceUpdate(version, false));
 
-  async function signedInChanged() {
-    const current = account.account();
-    tray.update({ server: account.server, signedIn: current.signedIn });
+  /** A server's sign-in began or ended: its change feed, what the server says, and the clients set to start. */
+  async function signedInChanged(runtime: ServerRuntime) {
     // This computer's workers, as the server lists them for this sign-in, and what holds the app's worker's state.
-    void supervisor.checkThisComputer(true);
-    if (current.signedIn) {
-      feed.restart();
-      await loadBootstrap();
-      void supervisor.autoStart();
+    void runtime.supervisor.checkThisComputer(true);
+    if (runtime.signedIn) {
+      runtime.feed.restart();
+      await loadBootstrap(runtime);
+      void runtime.supervisor.autoStart();
     } else {
-      feed.stop();
-      bootstrap = null;
-      setBadge(0);
-      tray.update({ needsYou: { count: 0, sessions: [] } });
+      runtime.feed.stop(true);
+      runtime.bootstrap = null;
     }
   }
 
   // Events from the services, to the UI, the tray and the badge.
-  let wasSignedIn = false;
-  let signedInFlips = 0;
   account.on("account", (value) => {
-    send({ type: "account", account: visibleAccount(value) });
-    tray.update({ server: value.baseUrl || null, signedIn: value.signedIn });
-    if (value.signedIn !== wasSignedIn) {
-      wasSignedIn = value.signedIn;
-      signedInFlips += 1;
-      void signedInChanged();
+    const origin = value.baseUrl;
+    if (!origin) return;
+    if (origin === account.server) {
+      send({ type: "account", account: visibleAccount(value) });
+      // Signed in, the server the window shows is one the app keeps.
+      if (value.signedIn) keepServer(origin);
+      // The server answers again: show its web app instead of the page that says it can't be reached.
+      if (!value.problem && value.signedIn && mainWindow.showsShell("unreachable")) void reloadUi(true);
     }
-    // The server answers again: show its web app instead of the page that says it can't be reached.
-    if (!value.problem && value.signedIn && mainWindow.showsShell("unreachable")) void reloadUi(true);
+    const runtime = runtimes.get(origin);
+    if (runtime && value.signedIn !== runtime.signedIn) {
+      runtime.signedIn = value.signedIn;
+      void signedInChanged(runtime);
+    }
+    renderMenus();
   });
   account.on("sign-in", (signIn) => {
     send({ type: "sign-in", signIn: signIn.state === "approved" ? { ...signIn, account: visibleAccount(signIn.account) } : signIn });
     if (signIn.state === "approved") mainWindow.show();
   });
-  let unauthorizedTimer: NodeJS.Timeout | null = null;
-  account.on("unauthorized", () => {
-    if (unauthorizedTimer) return;
-    unauthorizedTimer = setTimeout(() => {
-      unauthorizedTimer = null;
-      void account.refresh();
-    }, 2_000);
-  });
-  // The main process's own change feed: the tray, the badge and the notifications work while the window is closed.
-  feed.on("needs-you", (needsYou) => {
-    setBadge(needsYou.count);
-    tray.update({ needsYou });
-  });
-  feed.on("asked", (asked: NeedsYouSession) => {
-    if (!settings().notifyQuestions || (mainWindow.isShown() && mainWindow.window?.isFocused())) return;
-    notify({ title: asked.name, body: asked.asks ? `Asks: ${asked.asks.text}` : "Needs you", sessionId: asked.id, tag: `asks:${asked.id}` });
-  });
-  supervisor.on("clients", (clients) => {
-    send({ type: "clients", clients });
-    tray.update({ clients });
+  account.on("unauthorized", (origin) => checkSignInSoon(origin));
+  // otti on this computer signed in or out somewhere: the servers' sign-ins are checked again.
+  let configTimer: NodeJS.Timeout | null = null;
+  account.on("config", () => {
+    if (configTimer) return;
+    configTimer = setTimeout(() => {
+      configTimer = null;
+      for (const origin of activeOrigins()) void account.refresh(origin);
+    }, 1_000);
   });
 
   // The bridge: one IPC channel, accepted only from the main frame of an app window showing the trusted UI.
@@ -389,23 +649,12 @@ async function main() {
         }
         return visibleAccount(await account.refresh());
       }
-      pickerReturnUrl = null;
       // A UI loses the bridge and the sign-in before the switch: it never acts with another server's sign-in.
       const fromUi = mainWindow.target.kind !== "shell";
-      if (fromUi) mainWindow.dropTrust();
-      await supervisor.serverChanged(origin);
-      feed.stop();
-      bootstrap = null;
-      const flipsBefore = signedInFlips;
-      const value = await account.setServer(origin);
-      tray.update({ server: origin });
-      // Signed in on both servers: nothing flipped, so restart the feed and the clients' release here.
-      if (signedInFlips === flipsBefore) void signedInChanged();
-      // The window shows the new server's web app (the settings name it now).
-      setTimeout(() => void reloadUi(true), 50);
+      await switchServer(origin);
       // The page that asked is about to be replaced and no longer trusted: it learns nothing of the other server's sign-in.
       if (fromUi) return { baseUrl: origin, signedIn: false, user: null, scopes: [], canRunWorker: false, credentialFile: null, recentServers: [], problem: null } satisfies ServerAccount;
-      return visibleAccount(value);
+      return visibleAccount(account.account(origin));
     },
     signIn: async () => {
       const state = await account.signIn();
@@ -427,19 +676,27 @@ async function main() {
           // A short heading (Windows cuts a long one off); the details name the server.
           message: "Sign out on this computer?",
           detail: account.isApiKey(origin)
-            ? `This computer forgets its API key for ${new URL(origin).host}, and otti, otti-worker and otti-browser here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere. The worker and browser the app started stop.`
-            : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and otti, otti-worker and otti-browser on this computer, which share it, are signed out too. The worker and browser the app started stop.`,
+            ? `This computer forgets its API key for ${new URL(origin).host}, and otti, otti-worker and otti-browser here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere. The worker and browser the app started for it stop.`
+            : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and otti, otti-worker and otti-browser on this computer, which share it, are signed out too. The worker and browser the app started for it stop.`,
         };
         const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
         if (answer.response !== 0) return visibleAccount(account.account());
       }
-      await supervisor.stopAll();
-      return visibleAccount(await account.signOut(origin));
+      if (origin) await runtimeOf(origin).supervisor.stopAll();
+      const value = await account.signOut(origin);
+      // Signed out in the app, the app no longer keeps the server (signing in again keeps it again).
+      if (origin && settings().servers.includes(origin))
+        updateSettings((current) => {
+          current.servers = current.servers.filter((item) => item !== origin);
+        });
+      renderMenus();
+      return visibleAccount(value);
     },
-    // The statuses, and a new look at this computer's workers (an event follows).
-    clients: () => supervisor.statusesChecked(),
+    // The shown server's clients. The statuses, and a new look at this computer's workers (an event follows).
+    clients: () => shownRuntime().supervisor.statusesChecked(),
     startClient: async (kind: LocalClientKind, options?: { label?: string }) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
+      const supervisor = shownRuntime().supervisor;
       const start = options && typeof options === "object" && typeof options.label === "string" ? { label: options.label } : {};
       // While another process holds the app's worker's state, a start answers with it (external) and why.
       const refused = await supervisor.refusal(kind, start);
@@ -450,15 +707,15 @@ async function main() {
     },
     stopClient: (kind: LocalClientKind) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
-      return supervisor.stop(kind);
+      return shownRuntime().supervisor.stop(kind);
     },
     setClientAutoStart: (kind: LocalClientKind, autoStart: boolean) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
-      return supervisor.setAutoStart(kind, autoStart === true);
+      return shownRuntime().supervisor.setAutoStart(kind, autoStart === true);
     },
     clientLog: (kind: LocalClientKind) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
-      return supervisor.clientLog(kind);
+      return shownRuntime().supervisor.clientLog(kind);
     },
     openExternal: async (url: string) => {
       const external = externalUrl(String(url));
@@ -466,7 +723,7 @@ async function main() {
       await shell.openExternal(external);
     },
     openWeb: async (webPath: string) => {
-      const origin = externalUrl(bootstrap?.server.webOrigin ?? account.server ?? "");
+      const origin = externalUrl(shownRuntime().bootstrap?.server.webOrigin ?? account.server ?? "");
       if (!origin) throw new Error("No server is chosen.");
       const value = String(webPath);
       if (!value.startsWith("/") || value.startsWith("//") || value.includes("\\")) throw new Error("Invalid path.");
@@ -475,13 +732,18 @@ async function main() {
       await shell.openExternal(url.toString());
     },
     contextMenu: (items: MenuItem[]) => popupMenu(items),
-    notify: (request: NotificationRequest) => notify(request),
+    // A chat's notification opens the chat on the server whose page asked, also once the window shows another.
+    notify: (request: NotificationRequest) => {
+      const origin = account.server;
+      const sessionId = typeof request?.sessionId === "string" ? request.sessionId : null;
+      notify(request, origin && sessionId ? () => void openSession(origin, sessionId) : undefined);
+    },
     copyText: (text: string) => clipboard.writeText(String(text)),
     // Reveals a local file in its folder, or a folder of a WSL worker's workspace. Opening files is not offered: a page
     // could make the app run one.
-    openPath: async (target: string) => revealPath(String(target), supervisor.workspaces()),
+    openPath: async (target: string) => revealPath(String(target), shownRuntime().supervisor.workspaces()),
     // Opens a folder of a workspace on this computer in the editor the person chose (VS Code unless they chose another).
-    openInEditor: (target: string) => openFolderInEditor(String(target), supervisor.workspaces(), settings().editor),
+    openInEditor: (target: string) => openFolderInEditor(String(target), shownRuntime().supervisor.workspaces(), settings().editor),
     // The application that opens folders is chosen only in the app's own dialog: a page never names a program.
     chooseEditor: async () => {
       const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
@@ -537,7 +799,7 @@ async function main() {
       }
       if (typeof value?.badge === "boolean") {
         tray.update({ badge: value.badge });
-        setBadge(feed.needsYou().count);
+        updateBadge();
       }
       const next = visibleAppSettings();
       send({ type: "app-settings", settings: next });
@@ -546,7 +808,13 @@ async function main() {
     revokeClientConsent: async (server: string) => {
       // A server's own web app withdraws only its own server's permission; the others any.
       if (mainWindow.target.kind === "server" && String(server) !== account.server) throw new Error("This page can only change its own server's permission.");
-      await supervisor.revokeConsent(String(server));
+      const runtime = runtimes.get(String(server));
+      if (runtime) await runtime.supervisor.revokeConsent();
+      else
+        updateSettings((current) => {
+          delete current.clientConsent[String(server)];
+          delete current.autoStart[String(server)];
+        });
       const next = visibleAppSettings();
       send({ type: "app-settings", settings: next });
       return next;
@@ -658,6 +926,11 @@ async function main() {
   if (app.isPackaged) app.setAsDefaultProtocolClient(APP_SCHEME);
   if (process.platform === "win32") app.setAppUserModelId("dev.octomerge.desktop");
 
+  /** Every server's clients that the app started stop (quitting, or restarting to update). */
+  async function stopAllClients(): Promise<void> {
+    await Promise.all([...runtimes.values()].map((runtime) => runtime.supervisor.stopAll()));
+  }
+
   // Quitting stops the clients the app started, then quits.
   let stoppedClients = false;
   // A logout or shutdown is never held up: the clients get the system's own stop.
@@ -666,7 +939,7 @@ async function main() {
   async function installUpdate() {
     await updates.install(async () => {
       log.info("Stopping the clients before restarting to update…");
-      await Promise.race([supervisor.stopAll(), new Promise((resolve) => setTimeout(resolve, 25_000))]);
+      await Promise.race([stopAllClients(), new Promise((resolve) => setTimeout(resolve, 25_000))]);
       stoppedClients = true;
       // The window closes for real now, instead of hiding in the tray.
       mainWindow.quitting = true;
@@ -675,10 +948,10 @@ async function main() {
   app.on("before-quit", (event) => {
     mainWindow.quitting = true;
     uiHost.stop();
-    if (stoppedClients || systemEnding || supervisor.running().length === 0) return;
+    if (stoppedClients || systemEnding || [...runtimes.values()].every((runtime) => runtime.supervisor.running().length === 0)) return;
     event.preventDefault();
     log.info("Stopping the clients before quitting…");
-    void Promise.race([supervisor.stopAll(), new Promise((resolve) => setTimeout(resolve, 25_000))]).finally(() => {
+    void Promise.race([stopAllClients(), new Promise((resolve) => setTimeout(resolve, 25_000))]).finally(() => {
       stoppedClients = true;
       app.quit();
     });
@@ -708,7 +981,10 @@ async function main() {
       isTrustedPage: (contents, url, isMainFrame) => mainWindow.isTrustedPage(contents, url, isMainFrame),
     },
     token: (origin) => account.token(origin),
-    unauthorized: () => account.emit("unauthorized"),
+    unauthorized: () => {
+      const origin = account.server;
+      if (origin) checkSignInSoon(origin);
+    },
     notify: (title, body, onClick) => notify({ title, body }, onClick),
   });
   serveShellPage(ui);
@@ -716,36 +992,15 @@ async function main() {
   powerMonitor.on("shutdown", () => {
     systemEnding = true;
   });
-  // After sleep the change feed's connection is gone and the sign-in may have changed.
+  // After sleep the change feeds' connections are gone and the sign-ins may have changed.
   powerMonitor.on("resume", () => {
-    void account.refresh().then((value) => value.signedIn && feed.restart());
+    for (const origin of activeOrigins())
+      void account.refresh(origin).then((value) => {
+        if (value.signedIn) runtimes.get(origin)?.feed.restart();
+      });
   });
 
-  const focusedContents = () => (BrowserWindow.getFocusedWindow() ?? mainWindow.window)?.webContents;
-  installAppMenu({
-    newChat: () => navigate({ view: "new-chat" }),
-    settings: () => navigate({ view: "settings" }),
-    changeServer: () => void showServerPicker(),
-    find: () => send({ type: "command", command: "find" }),
-    reload: () => {
-      const contents = focusedContents();
-      if (!contents || contents.isDestroyed()) return;
-      // The shell page chooses again (a retry); the web app reloads the page it shows.
-      if (contents === mainWindow.window?.webContents && mainWindow.target.kind === "shell") void reloadUi(true);
-      else contents.reload();
-    },
-    back: () => {
-      const history = focusedContents()?.navigationHistory;
-      if (history?.canGoBack()) history.goBack();
-    },
-    forward: () => {
-      const history = focusedContents()?.navigationHistory;
-      if (history?.canGoForward()) history.goForward();
-    },
-    toggleDevTools: () => focusedContents()?.toggleDevTools(),
-    quit: () => app.quit(),
-  });
-
+  renderMenus();
   mainWindow.target = await chooseUi();
   mainWindow.create(!startHidden());
   const keepRetrying = () => {
@@ -762,7 +1017,12 @@ async function main() {
   const link = process.argv.find((value) => value.startsWith(`${APP_SCHEME}://`));
   if (link) handleDeepLink(link);
 
-  tray.update({ server: account.server, clients: supervisor.statuses(), badge: settings().badge });
+  tray.update({ badge: settings().badge });
+  // A runtime for each server the app keeps: their clients and feeds go on whichever server the window shows.
+  await syncRuntimes();
+  renderMenus();
+  // The shown server first, the others meanwhile.
+  for (const origin of activeOrigins()) if (origin !== account.server) void account.refresh(origin);
   await account.refresh();
   updates.start();
   if (isDevelopment) watchShellForReload(mainWindow);
