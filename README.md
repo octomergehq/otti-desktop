@@ -185,7 +185,9 @@ editor's branch picker): the folder belongs to its branch.
 
 ## Build from source
 
-You need [Bun](https://bun.sh) 1.3 or newer.
+You need [Bun](https://bun.sh) 1.3 or newer. When Bun resolves versions (`bun add`, `bun update`), `bunfig.toml`
+has it take only package versions published at least 3 days ago, except packages the maintainers publish themselves;
+`bun install` installs `bun.lock`'s versions.
 
 ```sh
 bun install

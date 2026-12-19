@@ -1,0 +1,7 @@
+[install]
+# Bun takes only package versions published at least 3 days ago when it resolves versions (`bun add`, `bun update`);
+# `bun install` installs bun.lock's versions as they are.
+# Exempt, by exact name (Bun has no scope globs): packages the maintainers publish themselves, which the app pins as
+# soon as they are released. Add one when the app starts using it.
+minimumReleaseAge = 259200 # 3 days, in seconds
+minimumReleaseAgeExcludes = ["@ricsam/r5d-api"]
