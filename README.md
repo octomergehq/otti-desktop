@@ -186,6 +186,16 @@ worker under the new label and folder; the earlier worker stays in your list of 
 disconnected, until you remove it in Settings → Workers, and its state stays in
 `~/.local/share/r5d` until you delete it.
 
+### Shut down from its settings
+
+When you shut down or remove the app's worker or browser in its settings on the server (Settings →
+Workers, Settings → Browser, or `otti account workers shutdown` for a worker), it stops by itself.
+The app shows it as stopped, not failed, and says why: in Settings → This computer, in the worker
+and browser menus and in the tray. It stays stopped, also when the app starts again (after an
+update, say), until you start it in the app. From then on **Start with Otti Desktop** starts it with
+the app again. Starting a worker you removed adds it to your account again. A worker or browser that
+stops for any other reason, such as a sign-in the server refuses, shows as failed, in its own words.
+
 ### Your branches in your editor
 
 A worker keeps a copy of every branch of your projects, current within seconds of a change

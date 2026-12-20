@@ -346,6 +346,7 @@ async function main() {
     updateSettings((current) => {
       current.servers = current.servers.filter((item) => item !== origin);
       delete current.autoStart[origin];
+      delete current.stoppedFromAccount[origin];
       delete current.clientConsent[origin];
     });
     log.info(`Removed ${origin}.`);
@@ -880,6 +881,7 @@ async function main() {
         updateSettings((current) => {
           delete current.clientConsent[String(server)];
           delete current.autoStart[String(server)];
+          delete current.stoppedFromAccount[String(server)];
         });
       const next = visibleAppSettings();
       send({ type: "app-settings", settings: next });

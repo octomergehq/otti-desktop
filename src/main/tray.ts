@@ -55,6 +55,12 @@ const STATE_WORDS: Record<LocalClientStatus["state"], string> = {
   external: "running outside the app",
 };
 
+/** A stopped client's words when its account's settings stopped it. */
+const STOPPED_FROM_ACCOUNT_WORDS: Record<NonNullable<LocalClientStatus["stoppedFromAccount"]>, string> = {
+  shutdown: "shut down from its settings",
+  removal: "removed from your account",
+};
+
 export function assetsDirectory(): string {
   return appPath("assets");
 }
@@ -112,7 +118,8 @@ export class AppTray {
       return [{ label: `${status?.label ? `${title} ${status.label}` : `A ${title.toLowerCase()}`} runs on this computer (started outside the app)`, enabled: false }];
     // A client whose process is up can be stopped, also while its start fails and its life vest retries.
     const running = state === "running" || state === "starting" || state === "installing" || (status?.pid ?? null) !== null;
-    const label = `${title}: ${STATE_WORDS[state]}${status?.label && running ? ` (${status.label})` : ""}`;
+    const words = state === "stopped" && status?.stoppedFromAccount ? STOPPED_FROM_ACCOUNT_WORDS[status.stoppedFromAccount] : STATE_WORDS[state];
+    const label = `${title}: ${words}${status?.label && running ? ` (${status.label})` : ""}`;
     return [
       { label, enabled: false },
       running

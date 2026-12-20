@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { app } from "electron";
-import type { LocalClientKind, UiSource } from "../shared/bridge";
+import type { LocalClientKind, StoppedFromAccount, UiSource } from "../shared/bridge";
 import { DEFAULT_SERVER } from "../shared/servers";
 import { normalizeServerOrigin } from "./http";
 
@@ -21,6 +21,9 @@ export interface StoredSettings {
   window: { x?: number; y?: number; width: number; height: number; maximized: boolean } | null;
   /** Per server origin: the clients to start whenever the app starts. */
   autoStart: Record<string, Partial<Record<LocalClientKind, boolean>>>;
+  /** Per server origin: the clients that their settings on the server shut down or removed, and when. The app doesn't
+   * start them with itself until they are started here again. */
+  stoppedFromAccount: Record<string, Partial<Record<LocalClientKind, { stop: StoppedFromAccount; at: string }>>>;
   /** Per server origin: the worker label last used. */
   workerLabels: Record<string, string>;
   /** Per server origin: who the sign-in was the last time the server answered (no secrets), so the
@@ -47,6 +50,7 @@ const defaults = (): StoredSettings => ({
   ui: { source: "server", local: null },
   window: null,
   autoStart: {},
+  stoppedFromAccount: {},
   workerLabels: {},
   knownAccounts: {},
   clientConsent: {},
@@ -97,6 +101,20 @@ function storedEditor(value: unknown): StoredSettings["editor"] {
   return { use: raw.use === "application" && application ? "application" : "vscode", application };
 }
 
+/** The stored clients that their account's settings stopped: known clients with a known reason. */
+function storedStops(value: unknown): StoredSettings["stoppedFromAccount"] {
+  const stops: StoredSettings["stoppedFromAccount"] = {};
+  if (!value || typeof value !== "object") return stops;
+  for (const [origin, kinds] of Object.entries(value as Record<string, unknown>)) {
+    if (!kinds || typeof kinds !== "object") continue;
+    for (const kind of ["worker", "browser", "connect"] as const) {
+      const entry = (kinds as Record<string, { stop?: unknown; at?: unknown } | undefined>)[kind];
+      if (entry?.stop === "shutdown" || entry?.stop === "removal") (stops[origin] ??= {})[kind] = { stop: entry.stop, at: typeof entry.at === "string" ? entry.at : "" };
+    }
+  }
+  return stops;
+}
+
 function sanitize(value: unknown): StoredSettings {
   const base = defaults();
   if (!value || typeof value !== "object") return base;
@@ -122,6 +140,7 @@ function sanitize(value: unknown): StoredSettings {
           }
         : null,
     autoStart: raw.autoStart && typeof raw.autoStart === "object" ? raw.autoStart : {},
+    stoppedFromAccount: storedStops(raw.stoppedFromAccount),
     workerLabels: raw.workerLabels && typeof raw.workerLabels === "object" ? raw.workerLabels : {},
     knownAccounts: raw.knownAccounts && typeof raw.knownAccounts === "object" ? raw.knownAccounts : {},
     clientConsent: raw.clientConsent && typeof raw.clientConsent === "object" ? raw.clientConsent : {},

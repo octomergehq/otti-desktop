@@ -4,8 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { app } from "electron";
-import type { ClientStartOptions, LocalClientKind, LocalClientState, LocalClientStatus } from "../shared/bridge";
+import type { ClientStartOptions, LocalClientKind, LocalClientState, LocalClientStatus, StoppedFromAccount } from "../shared/bridge";
 import { appPath } from "./build-info";
+import { clientEnd, failureWords, stoppedFromAccountIn } from "./client-exit";
 import { describeError, requestJson } from "./http";
 import { log, RotatingLog } from "./log";
 import { downloadVerified, installArchives, npmCliOf } from "./install";
@@ -129,6 +130,8 @@ interface ClientProcess {
   label: string | null;
   startedAt: string | null;
   lastError: string | null;
+  /** It stopped because its account's settings shut it down or removed it (client-exit.ts); null otherwise. */
+  stoppedFromAccount: StoppedFromAccount | null;
   stopRequested: boolean;
   /** A start is under way (installing, or about to spawn). */
   launching: boolean;
@@ -224,6 +227,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         label: null,
         startedAt: null,
         lastError: null,
+        // A client its settings on the server stopped in an earlier run stays stopped, and says why.
+        stoppedFromAccount: settings().stoppedFromAccount[server.origin]?.[kind]?.stop ?? null,
         stopRequested: false,
         launching: false,
         recent: [],
@@ -286,7 +291,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       if (this.disposed || !entry || entry.child || entry.adoptedPid) continue;
       entry.adoptedPid = record.pid;
       entry.folder = typeof record.folder === "string" ? record.folder : null;
-      this.set(record.kind, { state: "running", label: record.label, startedAt: record.startedAt, lastError: `Started by an earlier run of the app (PID ${record.pid}).` });
+      // It runs: nothing keeps it stopped.
+      this.rememberStoppedFromAccount(record.kind, null);
+      this.set(record.kind, { state: "running", label: record.label, startedAt: record.startedAt, lastError: `Started by an earlier run of the app (PID ${record.pid}).`, stoppedFromAccount: null });
       if (record.kind === "worker" && record.label) this.ownWorker = { directory: workerStateDirectory(appWorkerRoot(), record.server, record.label), stoppedAt: null };
       if (record.kind === "browser" && !record.label) void this.learnBrowserLabel();
       const watch = setInterval(async () => {
@@ -296,7 +303,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         entry.adoptedPid = null;
         updateRecords((records) => records.filter((item) => item.pid !== record.pid));
         this.ownWorkerStopped(record.kind);
-        this.set(record.kind, { state: entry.version ? "stopped" : "not-installed", startedAt: null, lastError: null });
+        this.set(record.kind, { state: entry.version ? "stopped" : "not-installed", startedAt: null, lastError: null, stoppedFromAccount: null });
       }, 3_000);
     }
     // Only this server's records: the other servers' supervisors look after theirs.
@@ -363,6 +370,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       label: held ? held.label : entry.label,
       startedAt: held ? null : entry.startedAt,
       lastError: held ? heldReason(held) : entry.lastError,
+      stoppedFromAccount: !held && entry.state === "stopped" ? entry.stoppedFromAccount : null,
       autoStart: this.autoStartOf(kind),
       ...(kind === "worker" ? { workspace: this.ownWorkspace(entry, held) } : {}),
       ...(others ? { otherWorkersHere: others.map(({ label, wsl, workspace }) => ({ label, wsl, workspace })) } : {}),
@@ -399,7 +407,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     if (!this.disposed) this.emit("clients", this.statuses());
   }
 
-  private set(kind: LocalClientKind, change: Partial<Pick<ClientProcess, "state" | "lastError" | "version" | "label" | "startedAt">>) {
+  private set(kind: LocalClientKind, change: Partial<Pick<ClientProcess, "state" | "lastError" | "stoppedFromAccount" | "version" | "label" | "startedAt">>) {
     Object.assign(this.processes.get(kind)!, change);
     this.emitStatuses();
   }
@@ -467,6 +475,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     updateSettings((current) => {
       delete current.clientConsent[origin];
       if (current.autoStart[origin]) delete current.autoStart[origin];
+      if (current.stoppedFromAccount[origin]) delete current.stoppedFromAccount[origin];
     });
     this.emitStatuses();
   }
@@ -566,6 +575,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       if (process_.state !== "failed") return this.status(kind);
       await this.stop(kind);
     }
+    // Started again, it no longer stays stopped for its account's settings, and starts with the app again if it is set
+    // to. Only a start of the person's gets here for such a client: auto-start leaves it alone.
+    process_.stoppedFromAccount = null;
+    this.rememberStoppedFromAccount(kind, null);
     process_.launching = true;
     let refused = false;
     try {
@@ -909,6 +922,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     }
     let external: string | null = null;
     let unavailable: string | null = null;
+    let fromAccount: StoppedFromAccount | null = null;
     let partial = "";
     const onOutput = (chunk: Buffer) => {
       const text = chunk.toString("utf8");
@@ -921,6 +935,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         if (process_.recent.length > 20) process_.recent.shift();
         if (!external && EXTERNAL_PATTERNS.some((pattern) => pattern.test(line))) external = line.trim();
         if (!unavailable && UNAVAILABLE_PATTERNS.some((pattern) => pattern.test(line))) unavailable = line.trim();
+        // Its account's settings shut it down or removed it: it stops by itself, and its exit (78) is no failure. A
+        // start of its life vest's that connects again after that is a run of its own.
+        const stop = stoppedFromAccountIn(line);
+        if (stop) fromAccount = stop;
+        else if (fromAccount && CONNECTED_PATTERNS[kind].some((pattern) => pattern.test(line))) fromAccount = null;
         if (process_.child !== child || process_.stopRequested) continue;
         // What the client says decides its state: connected is running, a failed start is failed
         // (while its life vest tries again), and connecting again after that is running again.
@@ -958,19 +977,14 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         process_.stopTimers = [];
         process_.log.write(`${new Date().toISOString()} [otti-desktop] The ${kind} exited (${error ? error.message : signal ? signal : `code ${code}`})\n`);
         this.ownWorkerStopped(kind, !!external);
-        const last = process_.recent.slice(-3).join(" ").trim();
-        if (process_.stopRequested) this.set(kind, { state: "stopped", startedAt: null, lastError: null });
-        else if (external) this.set(kind, { state: "external", startedAt: null, lastError: external });
-        else if (unavailable) this.set(kind, { state: "unavailable", startedAt: null, lastError: unavailable });
-        // 78 (EX_CONFIG): a refused sign-in, or a setup the client can't start with; its own words say which.
-        else if (code === 78)
-          this.set(kind, {
-            state: "failed",
-            startedAt: null,
-            lastError: last || "The client stopped: its sign-in or its setup was refused (exit code 78). Its log says more.",
-          });
-        else if (code === 127) this.set(kind, { state: "failed", startedAt: null, lastError: last || "No Bun was found to run the client." });
-        else this.set(kind, { state: code === 0 ? "stopped" : "failed", startedAt: null, lastError: code === 0 ? null : last || `It exited (${signal ?? code}).` });
+        const last = failureWords(process_.recent);
+        // Stopped, failed, or shut down from its account's settings, which is no failure (client-exit.ts).
+        const end = clientEnd({ code, signal, error, stopRequested: process_.stopRequested, external, unavailable, fromAccount, last });
+        if (end.stoppedFromAccount) {
+          log.info(`The ${kind} for ${this.origin} stopped: its settings ${end.stoppedFromAccount === "shutdown" ? "shut it down" : "removed it from the account"}. It stays stopped until it is started here.`);
+          this.rememberStoppedFromAccount(kind, end.stoppedFromAccount);
+        }
+        this.set(kind, { ...end, startedAt: null });
         resolve();
       };
       child.once("error", (error) => finish(null, null, error));
@@ -1020,7 +1034,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     const pid = process_.adoptedPid!;
     if (!(await this.isOurClient(pid))) {
       process_.adoptedPid = null;
-      this.set(kind, { state: process_.version ? "stopped" : "not-installed", startedAt: null, lastError: null });
+      this.set(kind, { state: process_.version ? "stopped" : "not-installed", startedAt: null, lastError: null, stoppedFromAccount: null });
       return this.status(kind);
     }
     this.set(kind, { state: "stopping" });
@@ -1040,7 +1054,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     process_.adoptedPid = null;
     updateRecords((records) => records.filter((item) => item.pid !== pid));
     this.ownWorkerStopped(kind);
-    this.set(kind, { state: process_.version ? "stopped" : "not-installed", startedAt: null, lastError: null });
+    this.set(kind, { state: process_.version ? "stopped" : "not-installed", startedAt: null, lastError: null, stoppedFromAccount: null });
     return this.status(kind);
   }
 
@@ -1054,12 +1068,34 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return KINDS.filter((kind) => !!this.processes.get(kind)!.child || !!this.processes.get(kind)!.adoptedPid);
   }
 
-  /** Starts the clients set to start with the app for the server. */
+  /** Starts the clients set to start with the app for the server, except one that its settings on the server shut down
+   * or removed: it stays stopped until it is started here again. */
   async autoStart(): Promise<void> {
     const origin = this.origin;
     if (this.disposed || !this.server.signedIn()) return;
-    for (const kind of KINDS)
-      if (settings().autoStart[origin]?.[kind] && settings().clientConsent[origin] && !this.processes.get(kind)!.child) void this.start(kind);
+    for (const kind of KINDS) {
+      const entry = this.processes.get(kind)!;
+      if (!settings().autoStart[origin]?.[kind] || !settings().clientConsent[origin] || entry.child) continue;
+      if (entry.stoppedFromAccount) {
+        log.info(`Not starting the ${kind} for ${origin} with the app: its settings ${entry.stoppedFromAccount === "shutdown" ? "shut it down" : "removed it from the account"}, so it stays stopped until it is started here.`);
+        continue;
+      }
+      void this.start(kind);
+    }
+  }
+
+  /** Keeps across the app's runs that the client's settings on the server shut it down or removed it (`stop`), or
+   * forgets it (null): auto-start leaves such a client stopped. */
+  private rememberStoppedFromAccount(kind: LocalClientKind, stop: StoppedFromAccount | null): void {
+    const origin = this.origin;
+    if (!stop && !settings().stoppedFromAccount[origin]?.[kind]) return;
+    updateSettings((current) => {
+      const kept = { ...current.stoppedFromAccount[origin] };
+      if (stop) kept[kind] = { stop, at: new Date().toISOString() };
+      else delete kept[kind];
+      if (Object.keys(kept).length) current.stoppedFromAccount[origin] = kept;
+      else delete current.stoppedFromAccount[origin];
+    });
   }
 
   /** Whether the server lists the worker `label` as connected (GET /api/user/workers). */
