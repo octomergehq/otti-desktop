@@ -146,7 +146,7 @@ export interface ServerAccount {
   baseUrl: string;
   signedIn: boolean;
   user: { id: string; name: string; email: string; handle: string; image: string | null } | null;
-  /** The sign-in's scopes, as `GET /api/r5dctl/auth/status` reports them. */
+  /** The sign-in's scopes, as `GET /api/otti/auth/status` reports them. */
   scopes: string[];
   /** Whether the sign-in can run this computer's worker (Full access). */
   canRunWorker: boolean;
@@ -271,7 +271,7 @@ export interface OttiDesktopBridge {
    * progress as "sign-in" events. Never signs in inside the app. */
   signIn(): Promise<SignInState>;
   cancelSignIn(): Promise<void>;
-  /** Asks in a native dialog, then revokes the sign-in (POST /api/r5dctl/auth/logout) and forgets
+  /** Asks in a native dialog, then revokes the sign-in (POST /api/otti/auth/logout) and forgets
    * it; resolves with the account as it is after (still signed in when the person cancelled). */
   signOut(): Promise<ServerAccount>;
 

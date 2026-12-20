@@ -49,7 +49,7 @@ class SignInFailure extends Error {
 
 /** What the app knows of one server's sign-in. */
 interface ServerState {
-  /** The server's answer the last time it was asked (GET /api/r5dctl/auth/status), or who was signed in the last
+  /** The server's answer the last time it was asked (GET /api/otti/auth/status), or who was signed in the last
    * time it answered while it is out of reach; null when not signed in. */
   status: AuthStatus | null;
   /** Why the sign-in couldn't be checked just now (the server out of reach), or null. */
@@ -170,7 +170,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     return this.signInState;
   }
 
-  /** Checks the saved sign-in for `origin` (the shown server by default) with the server (GET /api/r5dctl/auth/status). */
+  /** Checks the saved sign-in for `origin` (the shown server by default) with the server (GET /api/otti/auth/status). */
   async refresh(origin = this.server): Promise<ServerAccount> {
     if (!origin) return this.account(origin);
     const state = this.state(origin);
@@ -185,7 +185,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     let status: AuthStatus | null = state.status;
     let error: string | null = null;
     try {
-      const result = await requestJson(`${origin}/api/r5dctl/auth/status`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 15_000 });
+      const result = await requestJson(`${origin}/api/otti/auth/status`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 15_000 });
       if (result.status === 401 || result.status === 403) {
         status = null;
         if (check === state.checks)
@@ -439,7 +439,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     if (origin && token) {
       if (!apiKey) {
         try {
-          const result = await requestJson(`${origin}/api/r5dctl/auth/logout`, { method: "POST", body: {}, headers: { authorization: `Bearer ${token}` }, timeoutMs: 15_000 });
+          const result = await requestJson(`${origin}/api/otti/auth/logout`, { method: "POST", body: {}, headers: { authorization: `Bearer ${token}` }, timeoutMs: 15_000 });
           if (!result.ok && result.status !== 401) log.warn(`Sign-out on ${origin} answered ${result.status}: ${errorOf(result).message}`);
         } catch (error) {
           log.warn(`Sign-out couldn't reach ${origin}:`, describeError(error));
@@ -472,7 +472,7 @@ function knownAccount(origin: string): AuthStatus | null {
 
 async function revoke(origin: string, token: string) {
   try {
-    await requestJson(`${origin}/api/r5dctl/auth/logout`, { method: "POST", body: {}, headers: { authorization: `Bearer ${token}` }, timeoutMs: 15_000 });
+    await requestJson(`${origin}/api/otti/auth/logout`, { method: "POST", body: {}, headers: { authorization: `Bearer ${token}` }, timeoutMs: 15_000 });
   } catch {
     // Best effort.
   }
