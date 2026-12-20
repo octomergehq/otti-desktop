@@ -52,7 +52,10 @@ Open the app and choose **Sign in with your browser**: it signs in to Octomerge
 app never asks for your password itself, and its window never holds a web session. The sign-in is
 saved in the computer's shared otti configuration
 (`~/.config/otti/config.json`), which `otti`, `otti-worker` and `otti-browser` on the same
-computer use too: if one of them is signed in already, the app uses that sign-in.
+computer use too: if one of them is signed in already, the app uses that sign-in. A sign-in saved
+in the earlier format (`r5d_…`) is exchanged in place for one in the current format (`otti_…`)
+once your server issues that format, as `otti`, `otti-worker` and `otti-browser` do: it stays the
+same sign-in, with the same access, so nothing on the computer has to sign in again.
 
 If that sign-in can't show your chats, such as the sign-in of a computer that `otti-worker`
 connected as a remote or that only `otti-browser` uses, the app says so and asks you to sign in,

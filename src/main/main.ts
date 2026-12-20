@@ -684,7 +684,8 @@ async function main() {
     if (signIn.state === "approved") mainWindow.show();
   });
   account.on("unauthorized", (origin) => checkSignInSoon(origin));
-  // otti on this computer signed in or out somewhere: the servers' sign-ins are checked again.
+  // otti on this computer signed in or out somewhere, or a sign-in was swapped for the current format (by the app or
+  // another client): the servers' sign-ins are checked again.
   let configTimer: NodeJS.Timeout | null = null;
   account.on("config", () => {
     if (configTimer) return;

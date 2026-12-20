@@ -7,10 +7,14 @@ import {
   clearClientConfigCredential,
   ClientConfigWriteError,
   defaultClientDeviceName,
+  isEarlierFormatAccountCredential,
   readClientConfigFile,
   saveIssuedCredential,
+  swapEarlierFormatCredential,
+  type CredentialSwapOutcome,
+  type SwappableConnection,
 } from "@ricsam/r5d-api/client-login";
-import { clientConfigSignIn, clientCredentialKind, defaultClientConfigPath } from "@ricsam/r5d-api/client-connection";
+import { clientConfigSignIn, clientCredentialKind, defaultClientConfigPath, type ClientCredential } from "@ricsam/r5d-api/client-connection";
 import { credentialAllows, normalizeCredentialScopes } from "@ricsam/r5d-api/credential-scopes";
 import type { ServerAccount, SignInState } from "../shared/bridge";
 import { describeError, errorOf, requestJson, sleep, clientHeaders } from "./http";
@@ -21,6 +25,12 @@ import { settings, updateSettings } from "./settings";
  * so that the same sign-in also runs this computer's worker and browser. */
 export const DESKTOP_CLIENT_ID = "otti-desktop";
 const REQUESTED_SCOPES = ["full"] as const;
+
+/** How long the app waits before it asks a server again to swap a sign-in of the earlier format, by why the last
+ * request didn't: the server still issues the earlier format or predates the swap (it may switch while the app runs,
+ * which can be for days), another client of this computer held the lock (it saves the new sign-in, which the app then
+ * reads), or the server was out of reach or the file couldn't be saved. */
+const SWAP_RETRY_MS = { unavailable: 6 * 60 * 60_000, busy: 60_000, failed: 5 * 60_000 } as const;
 
 type AuthStatus = {
   authenticated: boolean;
@@ -75,6 +85,20 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
   private configCache: { mtimeMs: number; size: number; values: ReturnType<typeof readClientConfigFile> } | null = null;
   /** What the configuration held when it was last read (undefined before the first read). */
   private configSeen: string | undefined;
+  /** Per server, the sign-in of the earlier format the app last asked it to swap, when it may ask again, and whether
+   * the asks keep failing (the server out of reach, say), which is said once until another answer comes. */
+  private readonly swapAttempts = new Map<string, { value: string; retryAt: number; failing: boolean }>();
+  /** The app's swaps, one after the other (they take the same lock beside the configuration), and each server's while
+   * it is under way. */
+  private swapQueue: Promise<void> = Promise.resolve();
+  private readonly swapping = new Map<string, Promise<void>>();
+  /** The servers being signed out of: no swap starts there meanwhile, which could save its new secret again. */
+  private readonly signingOut = new Set<string>();
+  /** The server whose sign-in in the app is under way, from `device/start` until its poll ends (it has saved what the
+   * approval issued, or the sign-in ended), with that sign-in's signal: no swap starts there meanwhile. A swap writes
+   * the entry it read before its request, so one that started then would save the earlier sign-in's new secret over
+   * the sign-in just saved. */
+  private readonly signingIn = new Map<string, AbortSignal>();
 
   /** The server the window shows. */
   get server(): string | null {
@@ -118,13 +142,100 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
    * file changed, so a sign-in or sign-out by otti on this computer takes effect here too. */
   token(origin = this.server): string | null {
     if (!origin) return null;
+    return this.savedCredential(origin)?.value ?? null;
+  }
+
+  /** `origin`'s sign-in in the configuration, as the clients take it from there: its device sign-in's token, else
+   * the API key saved for it. */
+  private savedCredential(origin: string): ClientCredential | null {
     try {
       const signIn = clientConfigSignIn(this.config(), this.configPath, origin);
-      return signIn?.token ?? signIn?.apiKey ?? null;
+      if (signIn?.token) return { value: signIn.token, type: "token", source: { kind: "config", path: this.configPath, explicit: false } };
+      if (signIn?.apiKey) return { value: signIn.apiKey, type: "apiKey", source: { kind: "config", path: this.configPath, explicit: false } };
+      return null;
     } catch (error) {
       log.warn("Can't read the otti configuration:", describeError(error));
       return null;
     }
+  }
+
+  /** The configuration read again at once, so that a change made just now is used, and announced (`config`). */
+  private rereadConfig(): void {
+    this.configCache = null;
+    try {
+      this.config();
+    } catch (error) {
+      log.warn("Can't read the otti configuration:", describeError(error));
+    }
+  }
+
+  /**
+   * Swaps `origin`'s sign-in for one in the current format (`otti_…`) while the configuration keeps it in the earlier
+   * one (`r5d_…`), as otti, otti-worker and otti-browser do when they start (`swapEarlierFormatCredential`): the server
+   * gives the same credential a new secret, with its access, and it is saved in place under the lock that the
+   * computer's clients share, so nothing signs in again, and a client still running with the earlier secret goes on
+   * with it until it starts again. It runs beside the check that asked for it, since either secret signs in until the
+   * earlier format is retired; the app takes the new one from the file, as any change there. The app may run for days,
+   * so while the server can't swap yet it asks again later (`SWAP_RETRY_MS`). Nothing is said while the server still
+   * issues the earlier format or predates the swap.
+   */
+  private swapEarlierFormat(origin: string): void {
+    if (this.signingOut.has(origin) || this.signingIn.has(origin)) return;
+    const credential = this.savedCredential(origin);
+    if (!credential || !isEarlierFormatAccountCredential(credential.value)) return;
+    const last = this.swapAttempts.get(origin);
+    if (last?.value === credential.value && Date.now() < last.retryAt) return;
+    // Under way: no other check asks again until it answers.
+    this.swapAttempts.set(origin, { value: credential.value, retryAt: Number.POSITIVE_INFINITY, failing: last?.value === credential.value && last.failing });
+    const run = this.swapQueue.then(() => this.swap(origin, credential)).catch((error: unknown) => log.warn(`The swap of the sign-in to ${origin} stopped:`, describeError(error)));
+    this.swapQueue = run;
+    this.swapping.set(origin, run);
+    void run.then(() => {
+      if (this.swapping.get(origin) === run) this.swapping.delete(origin);
+    });
+  }
+
+  /** Waits for `origin`'s swap while one is under way. */
+  private async swapped(origin: string): Promise<void> {
+    await this.swapping.get(origin);
+  }
+
+  private async swap(origin: string, credential: ClientCredential): Promise<void> {
+    let outcome: CredentialSwapOutcome<SwappableConnection>;
+    try {
+      outcome = await swapEarlierFormatCredential({ origin, credential }, { headers: clientHeaders() });
+    } catch (error) {
+      outcome = { swapped: false, reason: "failed", detail: describeError(error), connection: { origin, credential } };
+    }
+    const failing = this.swapAttempts.get(origin)?.failing === true;
+    const askAgainIn = (ms: number, stillFailing = false) => this.swapAttempts.set(origin, { value: credential.value, retryAt: Date.now() + ms, failing: stillFailing });
+    if (outcome.swapped) {
+      this.swapAttempts.delete(origin);
+      if (outcome.by === "this")
+        log.info(`Swapped this computer's sign-in to ${origin} for one in the current format (otti_…), saved in ${outcome.configPath}: the same sign-in, with the same access.`);
+    } else if (outcome.reason === "not_saved" || outcome.reason === "current") {
+      // The file holds another sign-in for the server now, or none: the next check looks at that one.
+      this.swapAttempts.delete(origin);
+    } else if (outcome.reason === "unavailable") {
+      askAgainIn(SWAP_RETRY_MS.unavailable);
+    } else if (outcome.reason === "busy") {
+      log.info(`Another client on this computer is swapping the sign-in to ${origin} for one in the current format: the app takes the new one from the file.`);
+      askAgainIn(SWAP_RETRY_MS.busy);
+    } else if (outcome.reason === "failed") {
+      // Said once while the asks keep failing (a server out of reach is checked every 30 seconds): another answer, or a
+      // swap, ends it.
+      if (!failing)
+        log.warn(
+          `Couldn't swap this computer's sign-in to ${origin} for one in the current format (${outcome.detail}): the app goes on with it and asks again every few minutes, without saying so again until the server answers.`,
+        );
+      askAgainIn(SWAP_RETRY_MS.failed, true);
+    } else if (outcome.reason === "elsewhere") {
+      // Another computer's copy of this sign-in was swapped and uses the new secret: asking again changes nothing.
+      // This copy keeps working until the earlier format is retired, which signs it out.
+      log.warn(`This computer's sign-in to ${origin} can't be swapped for one in the current format: ${outcome.detail}`);
+    }
+    // The file changed (this swap, or another client's sign-in or swap): the app uses what it holds now.
+    if (outcome.swapped || outcome.reason === "not_saved" || outcome.reason === "current") this.rereadConfig();
   }
 
   /** The sign-in at `origin` (the shown server by default), as the app last checked it. */
@@ -182,6 +293,8 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       this.emitAccount(origin);
       return this.account(origin);
     }
+    // A sign-in of the earlier format is swapped beside this check.
+    this.swapEarlierFormat(origin);
     let status: AuthStatus | null = state.status;
     let error: string | null = null;
     try {
@@ -265,14 +378,24 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     this.cancelSignIn();
     const abort = new AbortController();
     this.signInAbort = abort;
+    /** Whether the poll took over the sign-in (and with it `signingIn`). */
+    let polling = false;
     try {
       assertClientConfigWritable(this.configPath, "No sign-in was started.");
-      const saved = this.token(origin);
-      const savedAccount = saved && clientCredentialKind(saved) === "account" ? saved : null;
+      // The machine's sign-in for the server, in either format (`otti_…`, or `r5d_…` before the swap).
+      const accountCredential = () => {
+        const saved = this.token(origin);
+        return saved && clientCredentialKind(saved) === "account" ? saved : null;
+      };
+      let savedAccount = accountCredential();
       let before: AuthStatus | null = null;
       if (savedAccount) {
         await this.refresh(origin);
         before = this.states.get(origin)?.status ?? null;
+        // A sign-in of the earlier format was swapped meanwhile (the check asks for it): the same credential, which
+        // the upgrade below names by its current secret, as `otti auth login` does.
+        await this.swapped(origin);
+        savedAccount = accountCredential();
       }
       const beforeScopes = before ? normalizeCredentialScopes(before.scopes ?? []) : [];
       if (before?.authenticated && credentialAllows(beforeScopes, "full")) {
@@ -282,6 +405,11 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       }
       // Only a device sign-in is added to in place; the server issues a new credential otherwise.
       const upgradeToken = before?.credentialType === "device" && !before.workerLabel ? savedAccount : null;
+      // No swap starts for this server from here until the poll has saved what the approval issues, and one under way
+      // ends first (`signingIn`). A sign-in replaced meanwhile by a newer one leaves it to that one.
+      if (abort.signal.aborted) return this.signInState;
+      this.signingIn.set(origin, abort.signal);
+      await this.swapped(origin);
       const started = await requestJson(`${origin}/api/auth/device/start`, {
         method: "POST",
         body: { deviceName: defaultClientDeviceName(), client: DESKTOP_CLIENT_ID, scopes: [...REQUESTED_SCOPES] },
@@ -308,6 +436,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       };
       this.setSignIn(waiting);
       await openApprovalPage(origin, start.verificationUriComplete);
+      polling = true;
       void this.poll(origin, start, upgradeToken, beforeScopes, abort.signal);
       return waiting;
     } catch (error) {
@@ -319,7 +448,14 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       };
       this.setSignIn(failed);
       return failed;
+    } finally {
+      // The poll ends it once it has saved what the approval issued; any other way out of here ends it now.
+      if (!polling) this.endSigningIn(origin, abort.signal);
     }
+  }
+
+  private endSigningIn(origin: string, signal: AbortSignal): void {
+    if (this.signingIn.get(origin) === signal) this.signingIn.delete(origin);
   }
 
   private async poll(origin: string, start: DeviceStart, upgradeToken: string | null, beforeScopes: string[], signal: AbortSignal) {
@@ -412,6 +548,8 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       });
     } finally {
       if (this.signInAbort?.signal === signal) this.signInAbort = null;
+      // Saved, or ended: a swap may start for this server again.
+      this.endSigningIn(origin, signal);
     }
   }
 
@@ -433,6 +571,18 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
    * the server, as `otti auth logout` does; an API key is only forgotten here, since other computers may use it too
    * (it can be revoked in the web app's Settings). */
   async signOut(origin = this.server): Promise<ServerAccount> {
+    if (!origin) return this.signOutOf(origin);
+    // No swap starts while the sign-in goes, and one under way ends first: either would save its new secret again.
+    this.signingOut.add(origin);
+    try {
+      await this.swapped(origin);
+      return await this.signOutOf(origin);
+    } finally {
+      this.signingOut.delete(origin);
+    }
+  }
+
+  private async signOutOf(origin: string | null): Promise<ServerAccount> {
     const token = this.token(origin);
     const apiKey = this.isApiKey(origin);
     if (origin === this.server) this.cancelSignIn();

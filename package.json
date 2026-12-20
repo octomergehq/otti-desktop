@@ -1,7 +1,7 @@
 {
   "name": "@ricsam/r5d-desktop",
   "productName": "Otti Desktop",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "private": true,
   "description": "Otti Desktop: your server's web app, a tray, notifications, and this computer's worker and browser in one app.",
   "homepage": "https://octomerge.dev",
@@ -24,7 +24,7 @@
   ],
   "devDependencies": {
     "@napi-rs/canvas": "1.2.1",
-    "@ricsam/r5d-api": "0.0.197-prod.1797607330548.gbc0a63add610467240912684252c2b23306a8c1d",
+    "@ricsam/r5d-api": "0.0.198-prod.1797798089042.g99d527dbb9da7c88f8de14eb27764083b9181585",
     "@types/bun": "1.4.5",
     "@types/node": "24.12.2",
     "electron": "45.7.0",
