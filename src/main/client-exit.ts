@@ -17,12 +17,13 @@ export const STOPPED_FOR_GOOD_EXIT_CODE = 78;
  * The lines that say a client stops because its account's settings shut it down or removed it. Each client writes
  * them after its tag (`[otti-worker]`, `[otti-browser]`, or the `r5d-` names of earlier releases), which the time may
  * precede:
- * - the worker: "Shut down from your account's settings: this worker stops; …" when it begins to stop, and
+ * - the worker: "Shut down from your account: this worker stops; …" (or remote) when it begins to stop, and
  *   "Shut down: …" once it stopped; "Removed from your account: …" and "Removed: …" for a removal; and "This worker
  *   was removed from your account, …" (or remote) when a start finishes a removal that its last run left unfinished;
- * - the browser: "Shut down from your account's settings: …" and "Shut down: …", also when it is removed.
- * The worker's life vest names every reason in one line of its own ("… or it was shut down or removed from your
- * account: its own last lines say which"), which matches none of them.
+ * - the browser: "Shut down from your account: …" and "Shut down: …", also when it is removed.
+ * Earlier releases wrote "Shut down from your account's settings: …", which matches too. The worker's life vest names
+ * every reason in one line of its own ("… or it was shut down or removed from your account: its own last lines say
+ * which"), which matches none of them.
  */
 const FROM_ACCOUNT: ReadonlyArray<{ stop: StoppedFromAccount; pattern: RegExp }> = [
   { stop: "shutdown", pattern: /\[[\w.-]+\] Shut down(?: from your account(?:['’]s settings)?)?: / },
@@ -52,6 +53,40 @@ export function failureWords(lines: readonly string[], count = 3): string {
     .slice(-count)
     .join(" ")
     .trim();
+}
+
+/**
+ * The app's words for the failures whose own words say what only someone starting the client by hand can change, by
+ * a pattern of the client's words: the app chooses the client's options itself.
+ * - The worker on Windows, when its keeper's socket fits nowhere: AF_UNIX takes a path of 107 bytes at most there,
+ *   and the socket's path is too long both beside the worker's state, in the app's folder in the user's profile, and
+ *   in the account's folder in %ProgramData%, which the worker uses when the first is too long. Its words name both
+ *   paths and a shorter `--root`.
+ * - A worker of an earlier release on Windows, which knew only the first place, when the user's profile has a long
+ *   path (a folder name of 19 bytes or more): its words ask for a shorter `--root`. The app installs the worker release
+ *   the server names, so a later one comes with the server's next release.
+ */
+const APP_WORDS: ReadonlyArray<{ pattern: RegExp; words: (match: RegExpExecArray) => string }> = [
+  {
+    pattern: /Windows takes at most (\d+) bytes for the path of the keeper's socket, and neither place for it is that short/,
+    words: (match) =>
+      `The worker can't run on this computer: Windows takes at most ${match[1]} bytes for the path of its socket, and both places for one have longer paths here, in your user folder and in %ProgramData% (its log names them). With %ProgramData% at its usual C:\\ProgramData it would fit.`,
+  },
+  {
+    pattern: /The keeper's socket .+ is \d+ bytes long, and Windows takes at most (\d+): start the remote with a shorter --root/,
+    words: (match) =>
+      `The worker can't start on this computer yet: Windows takes at most ${match[1]} bytes for the path of its socket, and its path in your user folder is longer. Later releases of the worker keep the socket elsewhere: it starts once your server offers one.`,
+  },
+];
+
+/** A failure as the app shows it: the client's own words (`failureWords`, or a line that says its start failed), or the
+ * app's where those name what only someone starting it by hand can change (`APP_WORDS`). */
+export function failureText(words: string): string {
+  for (const { pattern, words: appWords } of APP_WORDS) {
+    const match = pattern.exec(words);
+    if (match) return appWords(match);
+  }
+  return words;
 }
 
 /** What the supervisor knows when a client it started exits. */
@@ -88,7 +123,8 @@ export function clientEnd(exit: ClientExit): ClientEnd {
   if (exit.external) return end("external", exit.external);
   if (exit.unavailable) return end("unavailable", exit.unavailable);
   // Any other 78: a refused sign-in, or a setup the client can't start with; its own words say which.
-  if (exit.code === STOPPED_FOR_GOOD_EXIT_CODE) return end("failed", exit.last || "The client stopped: its sign-in or its setup was refused (exit code 78). Its log says more.");
+  if (exit.code === STOPPED_FOR_GOOD_EXIT_CODE)
+    return end("failed", exit.last ? failureText(exit.last) : "The client stopped: its sign-in or its setup was refused (exit code 78). Its log says more.");
   if (exit.code === 127) return end("failed", exit.last || "No Bun was found to run the client.");
   if (exit.code === 0) return end("stopped");
   return end("failed", exit.last || `It exited (${exit.error ? exit.error.message : (exit.signal ?? exit.code)}).`);

@@ -6,7 +6,7 @@ import path from "node:path";
 import { app } from "electron";
 import type { ClientStartOptions, LocalClientKind, LocalClientState, LocalClientStatus, StoppedFromAccount } from "../shared/bridge";
 import { appPath } from "./build-info";
-import { clientEnd, failureWords, stoppedFromAccountIn } from "./client-exit";
+import { clientEnd, failureText, failureWords, stoppedFromAccountIn } from "./client-exit";
 import { describeError, requestJson } from "./http";
 import { log, RotatingLog } from "./log";
 import { downloadVerified, installArchives, npmCliOf } from "./install";
@@ -948,7 +948,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
           // The browser's label is the server's to tell: its rows are marked "this computer" by it.
           if (kind === "browser" && !process_.label) void this.learnBrowserLabel();
         } else if (FAILURE_PATTERNS[kind].some((pattern) => pattern.test(line))) {
-          this.set(kind, { state: "failed", lastError: line.replace(/^\S+Z\s+/, "").trim().slice(0, 500) });
+          this.set(kind, { state: "failed", lastError: failureText(line.replace(/^\S+Z\s+/, "").trim()).slice(0, 500) });
         }
       }
     };
