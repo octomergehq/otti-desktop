@@ -43,6 +43,17 @@ const OWN_WORKER_GRACE_MS = 30_000;
 const OWN_WORKSPACE_READ_MS = 5_000;
 /** How often a running browser whose label the server hasn't told yet is looked up again (when a menu asks). */
 const BROWSER_LOOKUP_MS = 10_000;
+/** How often, and at most how long, the app looks whether the worker an earlier run of the app started has released
+ * its state folder (its processes release their locks a moment after the one the app watched exits), before it
+ * starts its own worker there. */
+const EARLIER_RUN_RELEASE_CHECK_MS = 1_000;
+const EARLIER_RUN_RELEASE_MS = 30_000;
+
+/** Why a client is stopped that an earlier run of the app started and this run took over: it stopped by itself, as
+ * such a client does once it can't write its output to the run that started it, and the app doesn't start it again
+ * because it isn't set to start with the app. */
+const EARLIER_RUN_ENDED =
+  "It stopped: an earlier run of the app started it and ended without stopping it, so it lost its connection to the app. Start it to run it again.";
 
 /** A process, started outside the app, that holds the app's own worker's state folder: an earlier run's worker the
  * app couldn't take back (Windows can't tell its processes apart), or one started by hand with the app's root. */
@@ -51,9 +62,10 @@ interface HeldWorker {
   pid: number;
 }
 
-/** Why the app doesn't start its worker while another process holds its state. */
-function heldReason(held: HeldWorker): string {
-  return `Another process (PID ${held.pid}) runs the app's worker with its state folder, so the app doesn't start a second copy. Start worker comes back once that process stops.`;
+/** Why the app doesn't start its worker while another process holds its state; `waiting`: the app starts its own
+ * once that process stops (it is set to start with the app). */
+function heldReason(held: HeldWorker, waiting = false): string {
+  return `Another process (PID ${held.pid}) runs the app's worker with its state folder, so the app doesn't start a second copy. ${waiting ? "The app starts the worker once that process stops." : "Start worker comes back once that process stops."}`;
 }
 
 /** Output that says the client connected to the server, and that its start failed (its life
@@ -202,6 +214,18 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
 
   /** When the app last looked for its worker's workspace (`ownWorkspace`), and what it found. */
   private ownWorkspaceRead: { directory: string; at: number; workspace: string | null } | null = null;
+  /**
+   * The clients the app means to start as soon as nothing else runs them: a start with the app (`autoStart`) that
+   * found the client an earlier run of the app started still running, or another process holding the worker's
+   * state. Such a client from an earlier run stops by itself at its next line of output, which no longer reaches the
+   * app; the app then starts its own (`startWhenFree`), never a second one beside it. A start or a stop of the
+   * person's, a sign-out and switching off "Start with Otti Desktop" forget it.
+   */
+  private readonly waitingToStart = new Set<LocalClientKind>();
+  /** The clients `startWhenFree` waits for now. */
+  private readonly startingWhenFree = new Set<LocalClientKind>();
+  /** Taking over the clients an earlier run left running (`adoptOrphans`): a start with the app waits for it. */
+  private readonly adopted: Promise<void>;
   private readonly checkTimer: NodeJS.Timeout;
   /** The app no longer keeps the server: nothing more is started, checked or reported. */
   private disposed = false;
@@ -240,7 +264,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       });
     this.refreshInstalled();
     // Clients an earlier run left are the app's own: adopt them before looking at what holds the app's worker's state.
-    void this.adoptOrphans().then(() => this.checkThisComputer());
+    this.adopted = this.adoptOrphans().catch((error: unknown) => log.warn("Can't look for the clients an earlier run started:", describeError(error)));
+    void this.adopted.then(() => this.checkThisComputer());
     this.checkTimer = setInterval(() => void this.checkThisComputer(), THIS_COMPUTER_CHECK_MS);
     this.checkTimer.unref?.();
   }
@@ -248,6 +273,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   /** The app no longer keeps the server (its clients stopped first): the supervisor stops looking and reporting. */
   dispose(): void {
     this.disposed = true;
+    this.waitingToStart.clear();
     clearInterval(this.checkTimer);
     this.removeAllListeners();
   }
@@ -299,15 +325,73 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       const watch = setInterval(async () => {
         if (entry.adoptedPid !== record.pid) return clearInterval(watch);
         if (await this.isOurClient(record.pid)) return;
+        // A stop of the person's (`stopAdopted`) that is under way, or saw it go first, says what happened.
+        if (entry.adoptedPid !== record.pid || entry.state === "stopping") return clearInterval(watch);
         clearInterval(watch);
         entry.adoptedPid = null;
         updateRecords((records) => records.filter((item) => item.pid !== record.pid));
         this.ownWorkerStopped(record.kind);
-        this.set(record.kind, { state: entry.version ? "stopped" : "not-installed", startedAt: null, lastError: null, stoppedFromAccount: null });
+        this.earlierRunEnded(record.kind, record.pid);
       }, 3_000);
     }
     // Only this server's records: the other servers' supervisors look after theirs.
     if (gone.size) updateRecords((records) => records.filter((record) => record.server !== this.origin || !gone.has(record.pid)));
+  }
+
+  /**
+   * A client an earlier run of the app started, which this run took over (`adoptOrphans`), stopped by itself: its
+   * output went to the run that started it, so it ends at its next line once that run is gone. The app starts its
+   * own when it means to (`waitingToStart`), as soon as nothing of the earlier one holds its state; otherwise the
+   * client stays stopped, and its status says why.
+   */
+  private earlierRunEnded(kind: LocalClientKind, pid: number): void {
+    const entry = this.processes.get(kind)!;
+    if (this.waitingToStart.has(kind)) {
+      log.info(`The ${kind} for ${this.origin} that an earlier run of the app started (PID ${pid}) has stopped: starting the app's own now.`);
+      void this.startWhenFree(kind);
+      return;
+    }
+    log.info(`The ${kind} for ${this.origin} that an earlier run of the app started (PID ${pid}) has stopped.`);
+    this.set(kind, { state: entry.version ? "stopped" : "not-installed", startedAt: null, lastError: EARLIER_RUN_ENDED, stoppedFromAccount: null });
+  }
+
+  /**
+   * Starts `kind` as the app means to (`waitingToStart`) once nothing else runs it: for the worker, once its state
+   * folder's locks name no process that runs (an earlier run's worker releases them a moment after its launcher
+   * exits). It looks every EARLIER_RUN_RELEASE_CHECK_MS, for at most EARLIER_RUN_RELEASE_MS; a process that still
+   * holds the state then is shown as running outside the app (`held`), and the start follows once it stops
+   * (`applyFound`). Its status says "starting" meanwhile.
+   */
+  private async startWhenFree(kind: LocalClientKind): Promise<void> {
+    const entry = this.processes.get(kind)!;
+    if (this.disposed || this.startingWhenFree.has(kind) || this.active(entry)) return;
+    this.startingWhenFree.add(kind);
+    try {
+      this.set(kind, { state: "starting", startedAt: null, lastError: null, stoppedFromAccount: null });
+      if (kind === "worker") {
+        const directory = workerStateDirectory(appWorkerRoot(), this.origin, this.workerLabel(this.origin));
+        for (const until = Date.now() + EARLIER_RUN_RELEASE_MS; Date.now() < until; ) {
+          let holder: number | null;
+          try {
+            holder = await workerRunningIn(directory);
+          } catch {
+            holder = null;
+          }
+          if (holder === null) break;
+          await new Promise((resolve) => setTimeout(resolve, EARLIER_RUN_RELEASE_CHECK_MS));
+          if (this.disposed || !this.waitingToStart.has(kind) || this.active(entry)) return;
+        }
+      }
+      if (this.disposed || !this.waitingToStart.has(kind) || this.active(entry)) return;
+      this.waitingToStart.delete(kind);
+      await this.start(kind);
+      // Refused: a process that holds the worker's state still runs. The start follows once it stops.
+      if (kind === "worker" && !this.active(entry) && this.held && !this.disposed) this.waitingToStart.add(kind);
+    } finally {
+      this.startingWhenFree.delete(kind);
+      // Nothing started it: it is stopped (a start shows its own state).
+      if (!this.active(entry) && entry.state === "starting") this.set(kind, { state: entry.version ? "stopped" : "not-installed" });
+    }
   }
 
   /** Each server's clients log on their own: logs/<server>/<client>.log. */
@@ -369,7 +453,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       pid: held ? null : (entry.child?.pid ?? entry.adoptedPid ?? null),
       label: held ? held.label : entry.label,
       startedAt: held ? null : entry.startedAt,
-      lastError: held ? heldReason(held) : entry.lastError,
+      lastError: held ? heldReason(held, this.waitingToStart.has("worker")) : entry.lastError,
       stoppedFromAccount: !held && entry.state === "stopped" ? entry.stoppedFromAccount : null,
       autoStart: this.autoStartOf(kind),
       ...(kind === "worker" ? { workspace: this.ownWorkspace(entry, held) } : {}),
@@ -421,6 +505,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     updateSettings((current) => {
       current.autoStart[origin] = { ...current.autoStart[origin], [kind]: autoStart };
     });
+    // No longer set to start with the app: it doesn't start once an earlier run's copy stops either.
+    if (!autoStart) this.waitingToStart.delete(kind);
     this.emitStatuses();
     return this.status(kind);
   }
@@ -565,7 +651,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   /** Starts `kind` for the server. `checked`: the caller looked just now at what holds the app's worker's state
    * (`refusal`), so the start goes ahead at once and answers "installing". */
   async start(kind: LocalClientKind, options: ClientStartOptions = {}, fromPerson = false, checked = false): Promise<LocalClientStatus> {
-    if (fromPerson) this.declined.delete(`${this.origin}\u0000${kind}`);
+    if (fromPerson) {
+      this.declined.delete(`${this.origin}\u0000${kind}`);
+      // The person's start answers now, and a start the app waited to make is no longer needed.
+      this.waitingToStart.delete(kind);
+    }
     const process_ = this.processes.get(kind);
     if (!process_) throw new Error("Unknown client.");
     if (this.disposed) return this.status(kind);
@@ -746,6 +836,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     // A start that found another copy holding the same state (EXTERNAL_PATTERNS): that copy has stopped since.
     const released = !held && !this.active(entry) && entry.state === "external";
     if (released) Object.assign(entry, { state: entry.version ? "stopped" : "not-installed", lastError: null });
+    // Nothing else runs the worker any more: the start the app waited to make follows (`waitingToStart`).
+    if (!held && !this.active(entry) && this.waitingToStart.has("worker")) void this.startWhenFree("worker");
     const hereChanged = JSON.stringify(here) !== JSON.stringify(this.here);
     const heldChanged = JSON.stringify(held) !== JSON.stringify(this.held);
     if (!released && !hereChanged && !heldChanged) return;
@@ -914,6 +1006,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       return;
     }
     process_.child = child;
+    // It runs now: no start waits any more, and its exit never starts it again (`waitingToStart`).
+    this.waitingToStart.delete(kind);
     if (child.pid !== undefined) {
       const record: RunningRecord = { kind, server: this.origin, pid: child.pid, startedAt: new Date().toISOString(), label, ...(kind === "connect" ? { folder: process_.folder } : {}) };
       updateRecords((records) => [...records.filter((item) => item.kind !== kind || item.server !== record.server), record]);
@@ -996,10 +1090,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     const process_ = this.processes.get(kind);
     if (!process_) throw new Error("Unknown client.");
     process_.stopRequested = true;
+    // A start the app waited to make (`waitingToStart`) is called off too.
+    const waited = this.waitingToStart.delete(kind);
     const child = process_.child;
     if ((!child || child.pid === undefined) && process_.adoptedPid) return this.stopAdopted(kind, process_);
     if (!child || child.pid === undefined) {
       if (process_.state === "installing") this.set(kind, { state: "stopping" });
+      else if (waited && process_.state === "starting" && !process_.launching) this.set(kind, { state: process_.version ? "stopped" : "not-installed" });
       return this.status(kind);
     }
     this.set(kind, { state: "stopping" });
@@ -1058,8 +1155,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return this.status(kind);
   }
 
-  /** Stops every client the app started for the server (on quit, sign-out, or when the app no longer keeps it). */
+  /** Stops every client the app started for the server (on quit, sign-out, or when the app no longer keeps it), and
+   * calls off the starts it waited to make. */
   async stopAll(): Promise<void> {
+    this.waitingToStart.clear();
     await Promise.all(KINDS.filter((kind) => this.processes.get(kind)!.child || this.processes.get(kind)!.adoptedPid).map((kind) => this.stop(kind)));
   }
 
@@ -1069,9 +1168,14 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   /** Starts the clients set to start with the app for the server, except one that its settings on the server shut down
-   * or removed: it stays stopped until it is started here again. */
+   * or removed: it stays stopped until it is started here again. One that an earlier run of the app started and that
+   * still runs, or (the worker) whose state another process holds, is started as soon as that one stops
+   * (`waitingToStart`), never beside it. */
   async autoStart(): Promise<void> {
     const origin = this.origin;
+    if (this.disposed || !this.server.signedIn()) return;
+    // What an earlier run left running is taken over first, so that it isn't started a second time.
+    await this.adopted;
     if (this.disposed || !this.server.signedIn()) return;
     for (const kind of KINDS) {
       const entry = this.processes.get(kind)!;
@@ -1080,7 +1184,21 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         log.info(`Not starting the ${kind} for ${origin} with the app: its settings ${entry.stoppedFromAccount === "shutdown" ? "shut it down" : "removed it from the account"}, so it stays stopped until it is started here.`);
         continue;
       }
-      void this.start(kind);
+      this.waitingToStart.add(kind);
+      if (entry.adoptedPid) {
+        log.info(`Not starting the ${kind} for ${origin} with the app yet: the one an earlier run of the app started still runs (PID ${entry.adoptedPid}). The app starts its own once that one stops.`);
+        continue;
+      }
+      if (this.startingWhenFree.has(kind)) continue;
+      void this.start(kind).then(
+        () => {
+          // Refused: another process holds the worker's state. The start follows once it stops (`applyFound`).
+          if (kind === "worker" && !this.active(entry) && this.held && this.waitingToStart.has(kind))
+            log.info(`Not starting the worker for ${origin} with the app yet: another process (PID ${this.held.pid}) holds its state. The app starts its own once that process stops.`);
+          else this.waitingToStart.delete(kind);
+        },
+        () => this.waitingToStart.delete(kind),
+      );
     }
   }
 

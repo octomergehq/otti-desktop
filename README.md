@@ -181,7 +181,15 @@ Only a process that holds the app's worker's own state folder keeps the app from
 worker, since two copies of one worker can't run: an earlier run's worker the app couldn't take
 back, or a worker started by hand with that folder as its `--root`. While it runs, the app shows
 it as running ("started outside the app") in the worker menus, Settings → This computer and the
-tray, and Start worker comes back once it stops.
+tray, and Start worker comes back once it stops. When the worker is set to start with the app,
+the app starts it by itself once that process stops.
+
+If the app ends without stopping its worker (it crashed, or was force quit) and you open it again
+soon after, the worker of its earlier run may still be running for a moment: the app shows it as
+running, started by an earlier run, and doesn't start a second copy. That worker stops by itself
+shortly after, because it can no longer reach the app. Then the app starts its own worker if it
+is set to start with the app; otherwise it shows the worker as stopped, says why, and offers
+Start.
 
 Earlier versions of the app ran the worker in `otti-worker`'s default state folder
 (`~/.local/share/r5d`), labelled with this computer's name. After the update the app starts its
