@@ -17,6 +17,8 @@ export interface TrayActions extends ServerMenuActions {
   openUpdate(): void;
   /** Restarts into the downloaded version. */
   installUpdate(): void;
+  /** Opens the macOS VM's setup window. */
+  setUpMacosVm(): void;
   quit(): void;
 }
 
@@ -41,6 +43,9 @@ export interface TrayState {
   update: { version: string; ready: boolean } | null;
   /** Whether the icon shows the count (the app's badge setting). */
   badge: boolean;
+  /** The macOS VM's setup item (what it says: Set Up a macOS VM…, or where a setup is); null where this computer
+   * can't run macOS VMs. */
+  macosVm: { label: string } | null;
 }
 
 const STATE_WORDS: Record<LocalClientStatus["state"], string> = {
@@ -79,7 +84,7 @@ function trayImage(badge: boolean): NativeImage {
  * window shows, then a submenu for each other server the app keeps, and the Server menu. */
 export class AppTray {
   private tray: Tray | null = null;
-  private state: TrayState = { shown: null, others: [], servers: [], update: null, badge: true };
+  private state: TrayState = { shown: null, others: [], servers: [], update: null, badge: true, macosVm: null };
   private badge = false;
 
   constructor(private readonly actions: TrayActions) {}
@@ -168,7 +173,7 @@ export class AppTray {
   private render(): void {
     const tray = this.tray;
     if (!tray || tray.isDestroyed()) return;
-    const { shown, others, update } = this.state;
+    const { shown, others, update, macosVm } = this.state;
     const host = shown ? hostOf(shown.origin) : null;
     const template: MenuItemConstructorOptions[] = [
       // With other servers below it, the first part names the server the window shows.
@@ -182,6 +187,7 @@ export class AppTray {
       { label: "New Chat", enabled: !!shown?.signedIn, click: () => this.actions.newChat() },
       { label: "Open Otti Desktop", click: () => this.actions.showWindow() },
       ...(host ? [{ label: `Open ${host} in browser`, click: () => this.actions.openServerInBrowser() }] : []),
+      ...(macosVm ? [{ label: macosVm.label, click: () => this.actions.setUpMacosVm() }] : []),
       { label: "Server", submenu: serverMenuItems(this.state.servers, this.actions) },
       ...(update
         ? [

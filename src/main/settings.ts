@@ -179,3 +179,20 @@ export function updateSettings(change: (current: StoredSettings) => void): Store
   }
   return next;
 }
+
+/** Whether the person allowed `origin` to install and run `packages` here from `registry` (the native dialog that a
+ * client's first start, or the macOS VM's setup, shows). A registry that changed is asked about again. */
+export function consentCovers(origin: string, registry: string, packages: string[]): boolean {
+  const given = settings().clientConsent[origin];
+  return !!given && given.registry === registry && packages.every((name) => given.packages.includes(name));
+}
+
+/** Keeps that the person allowed `origin` to install and run `packages` from `registry`, with what they allowed
+ * before from the same registry. Settings can withdraw it. */
+export function rememberConsent(origin: string, registry: string, packages: string[]): void {
+  updateSettings((current) => {
+    const previous = current.clientConsent[origin];
+    const kept = previous && previous.registry === registry ? previous.packages : [];
+    current.clientConsent[origin] = { registry, packages: [...new Set([...kept, ...packages])].sort() };
+  });
+}

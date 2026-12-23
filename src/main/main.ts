@@ -23,6 +23,8 @@ import { describeError, normalizeServerOrigin } from "./http";
 import { ABOUT_LINK, parseAppLink, sessionLink, SHOW_LINK } from "./links";
 import { chooseEditorApplication, editorSettings, openFolderInEditor, revealPath } from "./local-folders";
 import { log } from "./log";
+import { MacosVmSetup, macosVmSupported } from "./macos-vm";
+import { MacosVmWindow } from "./macos-vm-window";
 import { installAppMenu, type MenuActions } from "./menu";
 import { Notifications } from "./notifications";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
@@ -89,6 +91,10 @@ async function main() {
 
   const preload = appPath("dist", "preload", "preload.cjs");
   const iconFile = path.join(assetsDirectory(), "icons", "icon.png");
+  // A Mac with Apple silicon sets up macOS VMs (macos-vm.ts): the service and its window, made once the app is ready.
+  let macosVm: MacosVmSetup | null = null;
+  let setupWindow: MacosVmWindow | null = null;
+  const showMacosVmSetup = () => setupWindow?.show();
   let notificationIcon: NativeImage | null | undefined;
   // Every notification's click goes through `openLink`, however it arrives (see notifications.ts).
   const notifications = new Notifications({
@@ -125,6 +131,7 @@ async function main() {
       if (url) void shell.openExternal(url);
     },
     installUpdate: () => void installUpdate().catch((error) => log.warn("Can't install the update:", describeError(error))),
+    setUpMacosVm: () => showMacosVmSetup(),
     quit: () => app.quit(),
   });
 
@@ -331,6 +338,8 @@ async function main() {
     if (origin === account.server || !settings().servers.includes(origin)) return;
     const host = hostOf(origin);
     const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
+    const detailFor = (setupStops: boolean) =>
+      `The app stops the worker, browser and Otti Connect it runs for ${host}, ${setupStops ? "the macOS VM setup it runs for it, " : ""}and its notifications. You stay signed in there: otti, otti-worker and otti-browser on this computer keep the sign-in. To use ${host} here again, choose Server → Other Server….`;
     const options = {
       type: "question" as const,
       buttons: ["Remove", "Cancel"],
@@ -339,7 +348,7 @@ async function main() {
       noLink: true,
       title: "Otti Desktop",
       message: `Remove ${host} from Otti Desktop?`,
-      detail: `The app stops the worker, browser and Otti Connect it runs for ${host}, and its notifications. You stay signed in there: otti, otti-worker and otti-browser on this computer keep the sign-in. To use ${host} here again, choose Server → Other Server….`,
+      detail: detailFor(setupRunsFor(origin)),
     };
     const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
     if (answer.response !== 0 || origin === account.server) return;
@@ -351,9 +360,14 @@ async function main() {
     });
     log.info(`Removed ${origin}.`);
     closeNotificationsOf(origin);
-    await syncRuntimes();
+    await Promise.all([syncRuntimes(), macosVm?.stopFor(origin, `${host} was removed from Otti Desktop.`)]);
     account.forget(origin);
     renderMenus();
+  }
+
+  /** Whether a macOS VM is being set up for `origin` now. */
+  function setupRunsFor(origin: string): boolean {
+    return !!macosVm?.running() && macosVm.view().run?.server === origin;
   }
 
   /** The Server menu's servers: the ones the app keeps, and the one the window shows. */
@@ -377,6 +391,7 @@ async function main() {
       shown: current ? trayServer(current) : null,
       others: [...runtimes.values()].filter((runtime) => runtime.origin !== shown && runtime.signedIn).map(trayServer),
       servers: serverChoices(),
+      macosVm: macosVm ? { label: macosVm.trayLabel() } : null,
     });
   }
 
@@ -385,6 +400,7 @@ async function main() {
   const menuActions: MenuActions = {
     newChat: () => navigate({ view: "new-chat" }),
     settings: () => navigate({ view: "settings" }),
+    setUpMacosVm: macosVmSupported() ? () => showMacosVmSetup() : null,
     switchServer: (origin) => void showServer(origin),
     chooseServer: () => void showServerPicker(),
     forgetServer: (origin) => void forgetServer(origin),
@@ -665,6 +681,8 @@ async function main() {
   account.on("account", (value) => {
     const origin = value.baseUrl;
     if (!origin) return;
+    // What the macOS VM's setup window offers depends on the sign-in of the server the window shows.
+    macosVm?.changed();
     if (origin === account.server) {
       send({ type: "account", account: visibleAccount(value) });
       // Signed in, the server the window shows is one the app keeps.
@@ -737,14 +755,16 @@ async function main() {
           title: "Otti Desktop",
           // A short heading (Windows cuts a long one off); the details name the server.
           message: "Sign out on this computer?",
-          detail: account.isApiKey(origin)
-            ? `This computer forgets its API key for ${new URL(origin).host}, and otti, otti-worker and otti-browser here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere. The worker and browser the app started for it stop.`
-            : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and otti, otti-worker and otti-browser on this computer, which share it, are signed out too. The worker and browser the app started for it stop.`,
+          detail: `${
+            account.isApiKey(origin)
+              ? `This computer forgets its API key for ${new URL(origin).host}, and otti, otti-worker and otti-browser here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere. The worker and browser the app started for it stop.`
+              : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and otti, otti-worker and otti-browser on this computer, which share it, are signed out too. The worker and browser the app started for it stop.`
+          }${setupRunsFor(origin) ? " So does the macOS VM setup the app runs for it." : ""}`,
         };
         const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
         if (answer.response !== 0) return visibleAccount(account.account());
       }
-      if (origin) await runtimeOf(origin).supervisor.stopAll();
+      if (origin) await Promise.all([runtimeOf(origin).supervisor.stopAll(), macosVm?.stopFor(origin, `You signed out of ${new URL(origin).host} in Otti Desktop.`)]);
       const value = await account.signOut(origin);
       // Signed out in the app, the app no longer keeps the server (signing in again keeps it again).
       if (origin && settings().servers.includes(origin))
@@ -877,6 +897,8 @@ async function main() {
       // A server's own web app withdraws only its own server's permission; the others any.
       if (mainWindow.target.kind === "server" && String(server) !== account.server) throw new Error("This page can only change its own server's permission.");
       const runtime = runtimes.get(String(server));
+      // A macOS VM's setup for that server stops too: it runs what the server's registry installed.
+      await macosVm?.stopFor(String(server), "Its server's permission to install and run software on this computer was withdrawn.");
       if (runtime) await runtime.supervisor.revokeConsent();
       else
         updateSettings((current) => {
@@ -988,17 +1010,60 @@ async function main() {
   let stoppedClients = false;
   // A logout or shutdown is never held up: the clients get the system's own stop.
   let systemEnding = false;
+  // The person agreed to stop the macOS VM's setup that runs (quitting, or restarting to update).
+  let setupStopAgreed = false;
+  let setupStopAsked: Promise<boolean> | null = null;
+  /** Asks before the app quits or restarts while it sets up a macOS VM: setup stops then, and goes on where it stopped
+   * when it starts again. Resolves with whether to go ahead. */
+  function agreeToStopSetup(action: "quit" | "restart"): Promise<boolean> {
+    const vm = macosVm?.runningVm();
+    if (!vm) return Promise.resolve(true);
+    setupStopAsked ??= (async () => {
+      const options = {
+        type: "warning" as const,
+        buttons: [action === "quit" ? "Quit" : "Restart", "Cancel"],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        title: "Otti Desktop",
+        message: action === "quit" ? "Quit while setting up the macOS VM?" : "Restart while setting up the macOS VM?",
+        detail: `The setup of ${vm} stops when Otti Desktop ${action === "quit" ? "quits" : "restarts"}. What it has done stays done: choose Set Up a macOS VM… again later, and it goes on where it stopped.`,
+      };
+      const shown = mainWindow.window && !mainWindow.window.isDestroyed() && mainWindow.window.isVisible() ? mainWindow.window : null;
+      const window = setupWindow?.openWindow() ?? shown;
+      const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+      return answer.response === 0;
+    })().finally(() => {
+      setupStopAsked = null;
+    });
+    return setupStopAsked;
+  }
   /** Restart to update: the clients stop first (as on quitting), then the app restarts into the new version. */
   async function installUpdate() {
+    if (macosVm?.running()) {
+      if (!(await agreeToStopSetup("restart"))) return;
+      setupStopAgreed = true;
+    }
     await updates.install(async () => {
       log.info("Stopping the clients before restarting to update…");
-      await Promise.race([stopAllClients(), new Promise((resolve) => setTimeout(resolve, 25_000))]);
+      await Promise.race([Promise.all([stopAllClients(), macosVm?.stop("Otti Desktop restarted to update.")]), new Promise((resolve) => setTimeout(resolve, 25_000))]);
       stoppedClients = true;
       // The window closes for real now, instead of hiding in the tray.
       mainWindow.quitting = true;
     });
   }
   app.on("before-quit", (event) => {
+    // A macOS VM's setup stops with the app, once the person agrees (a logout or shutdown doesn't wait for that).
+    if (!setupStopAgreed && !systemEnding && macosVm?.running()) {
+      event.preventDefault();
+      void agreeToStopSetup("quit").then(async (quit) => {
+        if (!quit) return;
+        setupStopAgreed = true;
+        await Promise.race([macosVm?.stop("Otti Desktop quit."), new Promise((resolve) => setTimeout(resolve, 25_000))]);
+        app.quit();
+      });
+      return;
+    }
     mainWindow.quitting = true;
     uiHost.stop();
     if (stoppedClients || systemEnding || [...runtimes.values()].every((runtime) => runtime.supervisor.running().length === 0)) return;
@@ -1042,6 +1107,36 @@ async function main() {
   });
   serveShellPage(ui);
 
+  if (macosVmSupported()) {
+    const setup = new MacosVmSetup({
+      shownServer: () => account.server,
+      signedIn: (origin) => account.account(origin).signedIn,
+      canApprove: (origin) => account.account(origin).canRunWorker,
+      token: (origin) => account.token(origin),
+      release: (origin) => runtimes.get(origin)?.supervisor.currentRelease(true) ?? Promise.resolve(null),
+      webOrigin: (origin) => runtimes.get(origin)?.bootstrap?.server.webOrigin ?? null,
+      confirm: async (message, detail) => {
+        const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: "Otti Desktop", message, detail };
+        const window = setupWindow?.openWindow() ?? null;
+        const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+        return answer.response === 0;
+      },
+      notify: (title, body) => {
+        if (!setupWindow?.isFocused()) notifications.show({ title, body, tag: "macos-vm-setup", click: { run: () => showMacosVmSetup() } });
+      },
+    });
+    macosVm = setup;
+    setupWindow = new MacosVmWindow(setup, appPath("dist", "preload", "setup.cjs"), fs.existsSync(iconFile) ? iconFile : undefined);
+    // The tray's item says where the setup is.
+    let trayLabel = setup.trayLabel();
+    setup.on("view", () => {
+      const label = setup.trayLabel();
+      if (label === trayLabel) return;
+      trayLabel = label;
+      renderTray();
+    });
+  }
+
   powerMonitor.on("shutdown", () => {
     systemEnding = true;
   });
@@ -1083,7 +1178,7 @@ async function main() {
   const startLink = process.argv.find((value) => value.startsWith(`${APP_SCHEME}://`));
   if (startLink) void openLink(startLink, "system");
   updates.start();
-  if (isDevelopment) watchShellForReload(mainWindow);
+  if (isDevelopment) watchShellForReload(mainWindow, () => setupWindow?.reload());
 }
 
 /** A path inside an Exec line's double quotes (Desktop Entry spec): ", `, $ and \ escaped for the
@@ -1121,14 +1216,15 @@ async function loadLoginShellPath(): Promise<void> {
   });
 }
 
-/** `bun run dev`: reload the shell page when its build changes. */
-function watchShellForReload(mainWindow: MainWindow) {
+/** `bun run dev`: reload the shell page, and the setup window's (`reloadSetup`), when their build changes. */
+function watchShellForReload(mainWindow: MainWindow, reloadSetup: () => void) {
   let timer: NodeJS.Timeout | null = null;
   try {
     fs.watch(shellDirectory(), { recursive: true }, () => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         if (mainWindow.target.kind === "shell") mainWindow.window?.webContents.reloadIgnoringCache();
+        reloadSetup();
       }, 300);
     });
   } catch {

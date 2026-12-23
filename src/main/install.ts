@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { clientHeaders } from "./http";
-import type { NodeRuntime } from "./runtime";
+import { ensureNodeRuntime, type NodeRuntime } from "./runtime";
 
 /** The most a client package may weigh. */
 const MAX_TARBALL_BYTES = 128 * 1024 * 1024;
@@ -88,6 +88,92 @@ export async function downloadVerified(input: {
       }
   }
   return [...seen.values()];
+}
+
+/** The environment a client runs in: the person's own, with `binDirectories` first on PATH (the Bun and Node.js the
+ * app chose) and nothing that would make a client use another sign-in than the machine's saved one. */
+export function clientEnvironment(binDirectories: Array<string | null | undefined>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of Object.keys(env)) if (name.startsWith("OTTI_") || name.startsWith("R5D_") || name === "ELECTRON_RUN_AS_NODE" || name.startsWith("npm_")) delete env[name];
+  const pathName = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
+  env[pathName] = [...binDirectories, env[pathName]].filter(Boolean).join(path.delimiter);
+  return env;
+}
+
+/**
+ * Installs `packages` (exact versions of first-party packages) from `registry` into `prefix`, replacing what was
+ * there: every package, with the first-party packages it depends on, is downloaded and checked against its SHA-512
+ * integrity first (`downloadVerified`), then npm installs the verified archives into a fresh folder, which replaces
+ * `prefix` once everything installed, without running package scripts (`installArchives`). npm runs on `node`; a
+ * Node.js reached through a version manager's shim has no npm beside it, and the app's own Node.js installs then.
+ * Returns the Node.js that installed.
+ */
+export async function installVerifiedPackages(input: {
+  prefix: string;
+  registry: string;
+  packages: Array<{ name: string; version: string }>;
+  /** The SHA-512 integrity the server gives for each package; a package without one is checked against the
+   * registry's metadata. */
+  expected: Record<string, string>;
+  revision: string | null;
+  node: NodeRuntime;
+  /** The environment npm runs in, with the Node.js that runs it. */
+  env: (node: NodeRuntime) => NodeJS.ProcessEnv;
+  log: (text: string) => void;
+  ptyHelper?: string;
+}): Promise<NodeRuntime> {
+  let node = input.node;
+  let npmCli = npmCliOf(node);
+  if (!npmCli && node.source === "system") {
+    input.log(`npm isn't next to ${node.node}: installing with the app's own Node.js.`);
+    node = await ensureNodeRuntime(input.log, true);
+    npmCli = npmCliOf(node);
+  }
+  if (!npmCli) throw new Error(`npm wasn't found next to ${node.node}.`);
+  input.log(`\n${new Date().toISOString()} [otti-desktop] Installing ${input.packages.map(({ name, version }) => `${name}@${version}`).join(", ")} from ${input.registry}`);
+  fs.mkdirSync(path.dirname(input.prefix), { recursive: true });
+  const staging = `${input.prefix}.staging-${process.pid}`;
+  fs.rmSync(staging, { recursive: true, force: true });
+  fs.mkdirSync(staging, { recursive: true });
+  try {
+    const archives = await downloadVerified({ registry: input.registry, packages: input.packages, expected: input.expected, revision: input.revision, directory: staging, log: input.log });
+    await installArchives({
+      node,
+      npmCli,
+      registry: input.registry,
+      archives,
+      staging,
+      target: input.prefix,
+      env: { ...input.env(node), npm_config_update_notifier: "false", npm_config_fund: "false" },
+      log: input.log,
+      ...(input.ptyHelper ? { ptyHelper: input.ptyHelper } : {}),
+    });
+  } catch (error) {
+    fs.rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+  return node;
+}
+
+/** The version of `name` installed in `prefix` (its node_modules), or null. */
+export function installedVersionIn(prefix: string, name: string): string | null {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(prefix, "node_modules", ...name.split("/"), "package.json"), "utf8")) as { version?: unknown };
+    return typeof manifest.version === "string" ? manifest.version : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The bin file the package `name` installed in `prefix` names for its command. */
+export function binIn(prefix: string, name: string): string {
+  const directory = path.join(prefix, "node_modules", ...name.split("/"));
+  const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8")) as { bin?: string | Record<string, string> };
+  const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin ? Object.values(manifest.bin)[0] : undefined;
+  if (!bin) throw new Error(`${name} has no command.`);
+  const file = path.resolve(directory, bin);
+  if (!file.startsWith(directory + path.sep)) throw new Error(`${name} names a command outside its package.`);
+  return file;
 }
 
 /** npm's own script next to `node`, as Node.js's releases and installers lay it out. */

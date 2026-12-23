@@ -9,13 +9,14 @@ import { appPath } from "./build-info";
 import { clientEnd, failureText, failureWords, stoppedFromAccountIn } from "./client-exit";
 import { describeError, requestJson } from "./http";
 import { log, RotatingLog } from "./log";
-import { downloadVerified, installArchives, npmCliOf } from "./install";
+import { binIn, clientEnvironment, installedVersionIn, installVerifiedPackages } from "./install";
 import { ensureNodeRuntime, ensureRuntime, type BunRuntime, type NodeRuntime } from "./runtime";
 import type { ClientRelease } from "./server-info";
-import { settings, updateSettings } from "./settings";
+import { consentCovers, rememberConsent, settings, updateSettings } from "./settings";
 import {
   appWorkerRoot,
   browserResourceId,
+  computerLabel,
   findWorkersOnThisComputer,
   readListedBrowsers,
   readListedWorkers,
@@ -162,14 +163,7 @@ interface ClientProcess {
  * characters): this computer's name followed by `-desktop`. The app's worker is a worker of its own, apart from
  * any started with otti-worker on this computer. */
 export function defaultWorkerLabel(): string {
-  const host = os
-    .hostname()
-    .replace(/\.local$/i, "")
-    .replace(/[^A-Za-z0-9_.-]+/g, "-")
-    .replace(/^[^A-Za-z0-9]+/, "")
-    .slice(0, 63 - "-desktop".length)
-    .replace(/[^A-Za-z0-9]+$/, "");
-  return host ? `${host}-desktop` : "desktop";
+  return computerLabel("desktop", "desktop");
 }
 
 /** The folder name of a server's clients: its host (and port). */
@@ -409,14 +403,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   private installedVersion(kind: LocalClientKind, name: string | null): string | null {
-    const prefix = this.prefix(kind);
-    if (!name) return null;
-    try {
-      const manifest = JSON.parse(fs.readFileSync(path.join(prefix, "node_modules", ...name.split("/"), "package.json"), "utf8")) as { version?: unknown };
-      return typeof manifest.version === "string" ? manifest.version : null;
-    } catch {
-      return null;
-    }
+    return name ? installedVersionIn(this.prefix(kind), name) : null;
   }
 
   /** Updates what each idle client shows from what is installed for the server. */
@@ -530,8 +517,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    */
   private async consent(kind: LocalClientKind, origin: string, release: ClientRelease): Promise<boolean> {
     const packages = this.wantedPackages(kind, release).map(({ name }) => name);
-    const given = settings().clientConsent[origin];
-    if (given && given.registry === release.registry && packages.every((name) => given.packages.includes(name))) return true;
+    if (consentCovers(origin, release.registry, packages)) return true;
     if (this.declined.has(`${origin}\u0000${kind}`)) return false;
     const names = { worker: "otti-worker", browser: "otti-browser", connect: "Otti Connect" } as const;
     const what = {
@@ -545,12 +531,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       `${new URL(origin).host} asks to install and run ${names[kind]} here. ${what[kind]}\n\nServer: ${origin}\nPackages: ${packages.join(", ")}\nFrom: ${release.registry}\n\nYou can withdraw this in Settings.`,
     );
     if (!allowed) this.declined.add(`${origin}\u0000${kind}`);
-    if (allowed)
-      updateSettings((current) => {
-        const previous = current.clientConsent[origin];
-        const kept = previous && previous.registry === release.registry ? previous.packages : [];
-        current.clientConsent[origin] = { registry: release.registry, packages: [...new Set([...kept, ...packages])].sort() };
-      });
+    if (allowed) rememberConsent(origin, release.registry, packages);
     return allowed;
   }
 
@@ -587,65 +568,34 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    * archives without running any package scripts.
    */
   private async install(kind: LocalClientKind, release: ClientRelease, runtime: BunRuntime, systemOrOwnNode: NodeRuntime): Promise<void> {
-    const prefix = this.prefix(kind);
     const wanted = this.wantedPackages(kind, release);
     if (!wanted.length) throw new Error(kind === "connect" ? "This server offers no Otti Connect." : "This server names no client release.");
     if (wanted.every(({ name, version }) => this.installedVersion(kind, name) === version)) return;
     const processLog = this.processes.get(kind)!.log;
     const log = (text: string) => processLog.write(text.endsWith("\n") ? text : `${text}\n`);
-    // A Node.js reached through a version manager's shim has no npm beside it: the app's own Node.js installs then.
-    let node = systemOrOwnNode;
-    let npmCli = npmCliOf(node);
-    if (!npmCli && node.source === "system") {
-      log(`npm isn't next to ${node.node}: installing with the app's own Node.js.`);
-      node = await ensureNodeRuntime(log, true);
-      npmCli = npmCliOf(node);
-    }
-    if (!npmCli) throw new Error(`npm wasn't found next to ${node.node}.`);
-    log(`\n${new Date().toISOString()} [otti-desktop] Installing ${wanted.map(({ name, version }) => `${name}@${version}`).join(", ")} from ${release.registry}`);
-    fs.mkdirSync(path.dirname(prefix), { recursive: true });
-    const staging = `${prefix}.staging-${process.pid}`;
-    fs.rmSync(staging, { recursive: true, force: true });
-    fs.mkdirSync(staging, { recursive: true });
-    try {
-      const archives = await downloadVerified({ registry: release.registry, packages: wanted, expected: release.integrity, revision: release.revision, directory: staging, log });
-      await installArchives({
-        node,
-        npmCli,
-        registry: release.registry,
-        archives,
-        staging,
-        target: prefix,
-        env: { ...this.clientEnvironment(runtime, node), npm_config_update_notifier: "false", npm_config_fund: "false" },
-        log,
-        ...(kind === "worker" ? { ptyHelper: path.join("node_modules", "@ricsam", "r5d-worker", "dist", "mjs", "runtime", "pty-host.mjs") } : {}),
-      });
-    } catch (error) {
-      fs.rmSync(staging, { recursive: true, force: true });
-      throw error;
-    }
+    await installVerifiedPackages({
+      prefix: this.prefix(kind),
+      registry: release.registry,
+      packages: wanted,
+      expected: release.integrity,
+      revision: release.revision,
+      node: systemOrOwnNode,
+      env: (node) => this.clientEnvironment(runtime, node),
+      log,
+      ...(kind === "worker" ? { ptyHelper: path.join("node_modules", "@ricsam", "r5d-worker", "dist", "mjs", "runtime", "pty-host.mjs") } : {}),
+    });
     for (const { name, version } of wanted) if (this.installedVersion(kind, name) !== version) throw new Error(`${name}@${version} didn't install.`);
   }
 
   /** The environment of the clients: the person's own, with the Bun the app chose first on PATH and
    * nothing that would make a client use another sign-in than the machine's saved one. */
   private clientEnvironment(runtime: BunRuntime, node?: NodeRuntime | null): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    for (const name of Object.keys(env)) if (name.startsWith("OTTI_") || name.startsWith("R5D_") || name === "ELECTRON_RUN_AS_NODE" || name.startsWith("npm_")) delete env[name];
-    const pathName = Object.keys(env).find((name) => name.toUpperCase() === "PATH") ?? "PATH";
-    env[pathName] = [path.dirname(runtime.path), node?.binDirectory, env[pathName]].filter(Boolean).join(path.delimiter);
-    return env;
+    return clientEnvironment([path.dirname(runtime.path), node?.binDirectory]);
   }
 
   /** The bin file a front door's package names for its command. */
   private binOf(kind: LocalClientKind, name: string): string {
-    const directory = path.join(this.prefix(kind), "node_modules", ...name.split("/"));
-    const manifest = JSON.parse(fs.readFileSync(path.join(directory, "package.json"), "utf8")) as { bin?: string | Record<string, string> };
-    const bin = typeof manifest.bin === "string" ? manifest.bin : manifest.bin ? Object.values(manifest.bin)[0] : undefined;
-    if (!bin) throw new Error(`${name} has no command.`);
-    const file = path.resolve(directory, bin);
-    if (!file.startsWith(directory + path.sep)) throw new Error(`${name} names a command outside its package.`);
-    return file;
+    return binIn(this.prefix(kind), name);
   }
 
   /** Starts `kind` for the server. `checked`: the caller looked just now at what holds the app's worker's state

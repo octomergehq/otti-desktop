@@ -1,9 +1,11 @@
 /**
  * Builds Otti Desktop into dist/:
  * - dist/main/main.cjs and dist/main/client-host.cjs: the main process (Node, CommonJS);
- * - dist/preload/preload.cjs: the preload script (sandboxed, CommonJS);
+ * - dist/preload/preload.cjs: the preload script (sandboxed, CommonJS), and dist/preload/setup.cjs, the macOS VM setup
+ *   window's own;
  * - dist/shell/: the shell page (src/shell), the app's own small page: the server picker, and why the server's web
- *   app can't be shown. The UI itself is the connected server's web app.
+ *   app can't be shown; and macos-vm.html, the macOS VM setup window's page. The UI itself is the connected server's
+ *   web app.
  *
  * OTTI_DESKTOP_BUILD chooses the kind of build: "fork" (the default for any build from source),
  * "official" (set by the official release process) or "development" (`bun run dev`).
@@ -62,7 +64,7 @@ async function buildMain() {
 
 async function buildPreload() {
   const result = await Bun.build({
-    entrypoints: [path.join(root, "src/preload/preload.ts")],
+    entrypoints: [path.join(root, "src/preload/preload.ts"), path.join(root, "src/preload/setup.ts")],
     outdir: path.join(dist, "preload"),
     target: "browser",
     format: "cjs",
@@ -73,12 +75,12 @@ async function buildPreload() {
   check(result, "preload");
 }
 
-/** The shell page, with relative addresses, for otti-desktop://app/. */
+/** The shell page and the setup window's page, with relative addresses, for otti-desktop://app/. */
 async function buildShell() {
   const out = path.join(dist, "shell");
   fs.rmSync(out, { recursive: true, force: true });
   const result = await Bun.build({
-    entrypoints: [path.join(root, "src/shell/index.html")],
+    entrypoints: [path.join(root, "src/shell/index.html"), path.join(root, "src/shell/macos-vm.html")],
     outdir: out,
     target: "browser",
     minify,

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Set Up a macOS VM</title>
+    <link rel="stylesheet" href="./shell.css" />
+    <link rel="stylesheet" href="./macos-vm.css" />
+    <script type="module" src="./macos-vm.ts"></script>
+  </head>
+  <body class="setup">
+    <div class="drag" aria-hidden="true"></div>
+    <div class="setup-scroll" id="scroll">
+      <header class="setup-header">
+        <img class="setup-mark" src="../../assets/otti-mark.svg" alt="" width="44" height="43" draggable="false" />
+        <div class="setup-heading">
+          <h1 id="title">Set up a macOS VM</h1>
+          <p id="subtitle" class="subtitle"></p>
+        </div>
+      </header>
+
+      <!-- Before Start: what setup will do. -->
+      <section id="plan" class="plan" hidden>
+        <p id="plan-lead" class="lead"></p>
+        <p id="plan-note" class="callout info" hidden></p>
+        <ul class="facts">
+          <li>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" /></svg>
+            <div><strong id="fact-vm-title"></strong> <span id="fact-vm"></span></div>
+          </li>
+          <li>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v11m0 0-4-4m4 4 4-4" /><path d="M4 16v2.5A2.5 2.5 0 0 0 6.5 21h11a2.5 2.5 0 0 0 2.5-2.5V16" /></svg>
+            <div><strong>About 30 GB of disk</strong> and a 25 GB download of macOS from Apple.</div>
+          </li>
+          <li>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>
+            <div><strong>About 20 minutes.</strong> You can close this window: setup goes on, and Set Up a macOS VM… shows it again.</div>
+          </li>
+          <li>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></svg>
+            <div><strong>An administrator account, <code>otti</code>.</strong> Its password stays in this Mac's login keychain.</div>
+          </li>
+          <li>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 7.6-1.7" /></svg>
+            <div><strong>Full access for agents.</strong> They can do anything in the VM: sudo without a password, automatic login, no screen lock. Keep it for them alone.</div>
+          </li>
+          <li>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="m7 9 3 3-3 3M13 15h4" /></svg>
+            <div><strong id="fact-worker-title"></strong> <span id="fact-worker"></span></div>
+          </li>
+        </ul>
+        <p id="plan-blocked" class="callout danger" role="alert" hidden></p>
+      </section>
+
+      <!-- After Start: each step, and how it went. -->
+      <section id="run" class="run" hidden>
+        <div id="sign-in" class="callout action" hidden>
+          <p class="callout-title">Approve the worker's sign-in</p>
+          <p id="sign-in-what" class="callout-text"></p>
+          <div class="code-row">
+            <code id="sign-in-code" class="code"></code>
+            <div class="code-buttons">
+              <button id="open-approval" type="button" class="primary">Open Approval Page</button>
+              <button id="copy-code" type="button">Copy Code</button>
+            </div>
+          </div>
+          <p id="sign-in-reason" class="callout-text muted"></p>
+          <p id="sign-in-expiry" class="callout-text muted"></p>
+        </div>
+        <div id="failure" class="callout danger top" role="alert" hidden>
+          <p id="failure-title" class="callout-title"></p>
+          <p id="failure-message" class="callout-text pre"></p>
+          <p class="callout-text muted">Try Again goes on where setup stopped: what it has done stays done.</p>
+        </div>
+        <div id="done" class="callout ok top" hidden>
+          <p id="done-title" class="callout-title"></p>
+          <p id="done-message" class="callout-text"></p>
+        </div>
+        <div id="warnings" class="callout warn top" hidden>
+          <p class="callout-title">Setup says</p>
+          <ul id="warning-list"></ul>
+        </div>
+        <ol id="steps" class="steps"></ol>
+        <details id="log" class="log">
+          <summary>Details</summary>
+          <pre id="log-lines"></pre>
+        </details>
+      </section>
+
+      <p id="error" class="callout danger" role="alert" hidden></p>
+    </div>
+    <footer class="setup-footer">
+      <p id="footer-note" class="footer-note"></p>
+      <div class="footer-buttons">
+        <button id="secondary" type="button"></button>
+        <button id="primary" type="button" class="primary"></button>
+      </div>
+    </footer>
+  </body>
+</html>

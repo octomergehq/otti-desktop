@@ -20,6 +20,9 @@ you, so one download gets everything going.
 - **This computer's clients:** the app installs and runs `otti-worker` and `otti-browser` for the
   servers you are signed in to, and keeps them updating themselves. Otti Connect can run the same
   way.
+- **A macOS VM for your agents** on a Mac with Apple silicon: **Set Up a macOS VM…** creates one and
+  connects its worker to your server, approving its sign-in for you ([A macOS VM for your
+  agents](#a-macos-vm-for-your-agents)).
 - **Keyboard shortcuts** and links that open the app (`otti-desktop://session/<id>`).
 
 ## Install
@@ -232,6 +235,43 @@ on every worker, also the one an agent works on, and so do files your editor wri
 as `.idea/`, unless the project ignores it). Don't switch branches there (`git switch`, or your
 editor's branch picker): the folder belongs to its branch.
 
+## A macOS VM for your agents
+
+On a Mac with Apple silicon, the app sets up a macOS virtual machine for your agents: choose **Set Up a macOS VM…** in
+the app menu or in the tray's menu. Its window says what setup will do before anything starts:
+
+- a new macOS VM named `otti-macos`, which takes about 30 GB of disk; macOS comes from Apple, a 25 GB download;
+- about 20 minutes;
+- an administrator account, `otti`, whose password stays in this Mac's login keychain (`otti-macos-vm password`
+  prints it);
+- full access for agents: sudo without a password, automatic login and no screen lock, so keep the VM for them;
+- its worker, named after this computer (`<computer name>-vm`, such as `studio-mac-vm`), signs in to the server the
+  window shows, and the app approves that sign-in itself.
+
+**Start** installs `otti-macos-vm` from the server's package registry, at the newest release there, as the app
+installs the clients: the first time, the app asks you to allow it in the same dialog. It then runs `otti-macos-vm
+setup`, and the window shows each of its steps with its progress: checking this Mac, downloading and installing macOS,
+starting it once, creating the account, starting the VM, preparing macOS, installing the tools, checking Terminal's
+privacy permissions, signing the worker in and starting it. What setup warns about, such as a permission it couldn't
+give, shows above the steps.
+
+- **Closing the window doesn't stop setup.** Choose Set Up a macOS VM… again to see where it is; the tray's menu
+  shows the step it is in. One setup runs at a time.
+- **When a step fails**, the window says why, and **Try Again** goes on where setup stopped: what it did stays done.
+- **Setup stops** when you quit the app (it asks first), sign out of the server, remove the server from the app or
+  withdraw its permission to install and run software here. Set Up a macOS VM… then goes on where it stopped.
+- **The worker's sign-in.** The app approves it with its own sign-in on that server, and only once the server confirms
+  that the code belongs to the sign-in setup started: named `macOS VM (<VM name>)`, asking for Full access. When the
+  app can't approve it (its sign-in has less than Full access, say), the window shows the code and opens the approval
+  page for you.
+- **A VM named `otti-macos` that setup didn't make** is never taken over: setup makes `otti-macos-2` (or the next free
+  name) instead, and the window says so before you start. A VM setup made for another server is left alone the same
+  way, and one it made for this server goes on where it stopped.
+
+The VM is an ordinary `otti-macos-vm` VM, in its own window. To stop, start or delete it from a terminal, install
+`otti-macos-vm` yourself (`npm install -g @octomerge/otti-macos-vm --registry <your server's registry>`); the app keeps
+its own copy in its data folder.
+
 ## Build from source
 
 You need [Bun](https://bun.sh) 1.3 or newer. When Bun resolves versions (`bun add`, `bun update`), `bunfig.toml`
@@ -252,6 +292,12 @@ If Bun skipped Electron's download during `bun install`, `bun run dev` downloads
 `node node_modules/electron/install.js`. `bun run icons` regenerates the icons in `assets/` from
 the mark (it needs `@napi-rs/canvas`).
 
+A development build can set up a macOS VM with an `otti-macos-vm` other than the release, and away from this Mac's own
+VMs: `OTTI_DESKTOP_MACOS_VM_CLI` names a program that stands in for `otti-macos-vm` (a `.js`, `.cjs` or `.mjs` file runs
+with Node.js), `OTTI_DESKTOP_MACOS_VM_STATE_ROOT` a folder for the VMs (setup's `--state-root`), and
+`OTTI_DESKTOP_MACOS_VM_SETUP_ARGS` more arguments for `setup`, as a JSON array such as
+`["--ipsw", "/path/to/restore.ipsw"]`. Other builds ignore them.
+
 The app signs in and reads the machine's otti configuration with `@ricsam/r5d-api`, the API client
 that `otti`, `otti-worker` and `otti-browser` use, so all of them share one sign-in. It is a released
 package, installed from Octomerge's npm registry (`https://npm.octomerge.dev`, as `.npmrc` says), and
@@ -265,10 +311,11 @@ The layout:
 
 | Path | What it is |
 | --- | --- |
-| `src/main/` | The main process: the windows, sign-in, how the page's requests get the sign-in (`ui-session.ts`), the UI host for a local UI (`ui-host.ts`), the clients, the tray and menus |
-| `src/preload/` | The preload script, which exposes the bridge as `window.otti` |
+| `src/main/` | The main process: the windows, sign-in, how the page's requests get the sign-in (`ui-session.ts`), the UI host for a local UI (`ui-host.ts`), the clients, the macOS VM's setup (`macos-vm.ts`) and its window, the tray and menus |
+| `src/preload/` | The preload script, which exposes the bridge as `window.otti`, and the setup window's own (`setup.ts`, `window.ottiSetup`) |
 | `src/shared/bridge.ts` | The bridge: every call and event between the page and the main process |
-| `src/shell/` | The app's own small page: the server picker, and when the server's web app can't be shown |
+| `src/shared/macos-vm.ts` | What the macOS VM's setup window shows, and its calls |
+| `src/shell/` | The app's own small pages: the server picker, when the server's web app can't be shown, and the macOS VM's setup window (`macos-vm.html`) |
 | `build.ts` | The build (Bun) |
 | `electron-builder.yml` | Packaging |
 
@@ -362,7 +409,12 @@ source update from a feed on your own computer, for testing.
   against what the server states (the working packages also against the release's source revision)
   and run no package scripts, except a rebuild of the worker's terminal library when its prebuilt
   binary doesn't load on the computer. The front doors' digests are what the server reads from its registry,
-  so they are as trustworthy as that registry, as with any npm install of them.
+  so they are as trustworthy as that registry, as with any npm install of them. `otti-macos-vm`, which only you start
+  (Set Up a macOS VM…), installs the same way, with the same permission; its digests are the registry's own.
+- The macOS VM's setup window is the app's own page, in a session of its own that reaches no network. Its preload
+  exposes only the setup's few calls (`src/preload/setup.ts`), never the bridge, and the main process answers them
+  only for that window's page. The app approves the VM worker's sign-in only after the server confirms that the code
+  belongs to the sign-in setup started (named for the VM, asking for Full access).
 - Servers must be https (plain http only for localhost).
 - Any program or web page can hand the app a link of its scheme (`otti-desktop://`), so a link never
   makes it load an address: a chat link opens a chat only on a server the app keeps and you are

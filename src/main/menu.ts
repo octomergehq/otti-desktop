@@ -5,6 +5,9 @@ import { serverMenuItems, type ServerChoice, type ServerMenuActions } from "./se
 export interface MenuActions extends ServerMenuActions {
   newChat(): void;
   settings(): void;
+  /** Opens the macOS VM's setup window; null where this computer can't run macOS VMs (only a Mac with Apple silicon
+   * can). */
+  setUpMacosVm: (() => void) | null;
   find(): void;
   reload(): void;
   back(): void;
@@ -14,12 +17,13 @@ export interface MenuActions extends ServerMenuActions {
 }
 
 /** The app menu: macOS's standard menus, and everywhere File → New Chat, Settings, Server (both in the app menu on
- * macOS), Back, Forward, Reload and (in development and fork builds) the developer tools. Installed again when the
- * servers change. */
+ * macOS), Back, Forward, Reload and (in development and fork builds) the developer tools. On a Mac with Apple silicon
+ * the app menu also has Set Up a macOS VM…. Installed again when the servers change. */
 export function installAppMenu(actions: MenuActions, servers: ServerChoice[]): void {
   const mac = process.platform === "darwin";
   const developer = !isOfficial;
   const server: MenuItemConstructorOptions = { label: "Server", submenu: serverMenuItems(servers, actions) };
+  const setUpMacosVm = actions.setUpMacosVm;
   const template: MenuItemConstructorOptions[] = [
     ...(mac
       ? [
@@ -30,6 +34,7 @@ export function installAppMenu(actions: MenuActions, servers: ServerChoice[]): v
               { type: "separator" as const },
               { label: "Settings…", accelerator: "CmdOrCtrl+,", click: () => actions.settings() },
               server,
+              ...(setUpMacosVm ? [{ label: "Set Up a macOS VM…", click: () => setUpMacosVm() }] : []),
               { type: "separator" as const },
               { role: "services" as const },
               { type: "separator" as const },

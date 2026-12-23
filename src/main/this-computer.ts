@@ -52,6 +52,20 @@ export interface ThisComputersWorker {
 
 const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
 
+/** A label the server accepts (letters, digits, `_`, `.` and `-`, at most 63 characters) for something of this
+ * computer: its name followed by `-<suffix>`, such as `studio-mac-desktop` for the app's own worker and
+ * `studio-mac-vm` for the worker of the macOS VM the app sets up; `fallback` when the computer has no usable name. */
+export function computerLabel(suffix: string, fallback: string): string {
+  const host = os
+    .hostname()
+    .replace(/\.local$/i, "")
+    .replace(/[^A-Za-z0-9_.-]+/g, "-")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .slice(0, 63 - suffix.length - 1)
+    .replace(/[^A-Za-z0-9]+$/, "");
+  return host ? `${host}-${suffix}` : fallback;
+}
+
 /** Where a worker started without `--root` or `OTTI_WORKER_ROOT` keeps its state: `~/.local/share/otti`, or
  * `~/.local/share/r5d` for a worker an earlier release set up there, which keeps its state there. */
 export function defaultWorkerRoots(): string[] {
