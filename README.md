@@ -21,7 +21,8 @@ you, so one download gets everything going.
   servers you are signed in to, and keeps them updating themselves. Otti Connect can run the same
   way.
 - **A macOS VM for your agents** on a Mac with Apple silicon: **Set Up a macOS VM…** creates one and
-  connects its worker to your server, approving its sign-in for you ([A macOS VM for your
+  connects its worker to your server, approving its sign-in for you, and Settings → **This
+  computer** starts, stops and deletes it ([A macOS VM for your
   agents](#a-macos-vm-for-your-agents)).
 - **Keyboard shortcuts** and links that open the app (`otti-desktop://session/<id>`).
 
@@ -238,7 +239,8 @@ editor's branch picker): the folder belongs to its branch.
 ## A macOS VM for your agents
 
 On a Mac with Apple silicon, the app sets up a macOS virtual machine for your agents: choose **Set Up a macOS VM…** in
-the app menu or in the tray's menu. Its window says what setup will do before anything starts:
+the app menu, in the tray's menu or in Settings → This computer. Its window says what setup will do before anything
+starts:
 
 - a new macOS VM named `otti-macos`, which takes about 30 GB of disk; macOS comes from Apple, a 25 GB download;
 - about 20 minutes;
@@ -256,7 +258,7 @@ privacy permissions, signing the worker in and starting it. What setup warns abo
 give, shows above the steps.
 
 - **Closing the window doesn't stop setup.** Choose Set Up a macOS VM… again to see where it is; the tray's menu
-  shows the step it is in. One setup runs at a time.
+  shows the step it is in, and so does Settings → This computer. One setup runs at a time.
 - **When a step fails**, the window says why, and **Try Again** goes on where setup stopped: what it did stays done.
 - **Setup stops** when you quit the app (it asks first), sign out of the server, remove the server from the app or
   withdraw its permission to install and run software here. Set Up a macOS VM… then goes on where it stopped.
@@ -268,9 +270,30 @@ give, shows above the steps.
   name) instead, and the window says so before you start. A VM setup made for another server is left alone the same
   way, and one it made for this server goes on where it stopped.
 
-The VM is an ordinary `otti-macos-vm` VM, in its own window. To stop, start or delete it from a terminal, install
-`otti-macos-vm` yourself (`npm install -g @octomerge/otti-macos-vm --registry <your server's registry>`); the app keeps
-its own copy in its data folder.
+### This Mac's VMs
+
+Settings → This computer → **macOS VMs** lists every macOS VM of `otti-macos-vm` on this Mac, also one you made in a
+terminal or set up for another server: what it is doing, its worker and whether that is connected, its macOS, and what
+it takes on disk. A setup under way shows its step and progress there, and one that didn't finish offers **Continue
+setup…**. On a server whose web app predates the list, the app sets VMs up as before.
+
+- **Start** opens the VM's window, which belongs to `otti-macos-vm` and runs on when you quit the app. A VM whose
+  window you closed is paused, and Start resumes it. The worker menu of a chat has the same Start on the row of a worker
+  whose VM doesn't run.
+- **Stop** shuts macOS down. A VM that setup made shuts down at once, and what an app there hasn't saved is lost. In one
+  you made in a terminal, an app that asks about a document can hold it up: after two minutes, the list says why and
+  offers **Turn Off…**, which is like pulling its plug.
+- **Delete…** asks whether to move the VM to the Trash or to delete it permanently, and shuts it down first when it
+  runs. Its disk holds a sign-in with Full access, so the dialog also offers, ticked, to remove its worker from your
+  account and sign it out. The app offers that for the worker that uses the VM's own sign-in (`macOS VM (<VM name>)`),
+  so a worker of that name on another computer stays. The worker goes first and publishes what it has. When you delete
+  the VM permanently and the worker couldn't publish everything, the app names what would be lost and asks again before
+  anything changes. A VM you put back from the Trash asks for a new sign-in in its window.
+
+Starting, stopping and deleting take `otti-macos-vm` 0.0.203 or newer. The app installs or updates its own copy, in its
+data folder, once you allow it, as for setup. Until then the list comes from the VMs' folders. To manage the VMs from a
+terminal, install `otti-macos-vm` yourself (`npm install -g @octomerge/otti-macos-vm --registry <your server's
+registry>`).
 
 ## Build from source
 
@@ -292,9 +315,9 @@ If Bun skipped Electron's download during `bun install`, `bun run dev` downloads
 `node node_modules/electron/install.js`. `bun run icons` regenerates the icons in `assets/` from
 the mark (it needs `@napi-rs/canvas`).
 
-A development build can set up a macOS VM with an `otti-macos-vm` other than the release, and away from this Mac's own
-VMs: `OTTI_DESKTOP_MACOS_VM_CLI` names a program that stands in for `otti-macos-vm` (a `.js`, `.cjs` or `.mjs` file runs
-with Node.js), `OTTI_DESKTOP_MACOS_VM_STATE_ROOT` a folder for the VMs (setup's `--state-root`), and
+A development build can set up and run macOS VMs with an `otti-macos-vm` other than the release, and away from this
+Mac's own VMs: `OTTI_DESKTOP_MACOS_VM_CLI` names a program that stands in for `otti-macos-vm` (a `.js`, `.cjs` or `.mjs` file runs
+with Node.js), `OTTI_DESKTOP_MACOS_VM_STATE_ROOT` a folder for the VMs (its `--state-root`), and
 `OTTI_DESKTOP_MACOS_VM_SETUP_ARGS` more arguments for `setup`, as a JSON array such as
 `["--ipsw", "/path/to/restore.ipsw"]`. Other builds ignore them.
 
@@ -311,7 +334,7 @@ The layout:
 
 | Path | What it is |
 | --- | --- |
-| `src/main/` | The main process: the windows, sign-in, how the page's requests get the sign-in (`ui-session.ts`), the UI host for a local UI (`ui-host.ts`), the clients, the macOS VM's setup (`macos-vm.ts`) and its window, the tray and menus |
+| `src/main/` | The main process: the windows, sign-in, how the page's requests get the sign-in (`ui-session.ts`), the UI host for a local UI (`ui-host.ts`), the clients, the macOS VMs (their setup, `macos-vm.ts`, and its window; the list with Start, Stop and Delete, `macos-vms.ts`; `otti-macos-vm` itself, `macos-vm-cli.ts`), the tray and menus |
 | `src/preload/` | The preload script, which exposes the bridge as `window.otti`, and the setup window's own (`setup.ts`, `window.ottiSetup`) |
 | `src/shared/bridge.ts` | The bridge: every call and event between the page and the main process |
 | `src/shared/macos-vm.ts` | What the macOS VM's setup window shows, and its calls |
@@ -409,8 +432,13 @@ source update from a feed on your own computer, for testing.
   against what the server states (the working packages also against the release's source revision)
   and run no package scripts, except a rebuild of the worker's terminal library when its prebuilt
   binary doesn't load on the computer. The front doors' digests are what the server reads from its registry,
-  so they are as trustworthy as that registry, as with any npm install of them. `otti-macos-vm`, which only you start
-  (Set Up a macOS VM…), installs the same way, with the same permission; its digests are the registry's own.
+  so they are as trustworthy as that registry, as with any npm install of them. `otti-macos-vm` installs the same way,
+  with the same permission; its digests are the registry's own.
+- The web app can't set up a macOS VM: it opens the app's setup window, and only you press Start there. It can ask to
+  start and stop the VMs the app lists, and the app asks you in its own dialog before it deletes a VM, turns one off, or
+  starts or stops one that is set up for another server. The web app learns that a VM belongs to another server, never
+  to which, and neither passwords nor the VMs' folders. A server's page can bring up the question whether it may install
+  `otti-macos-vm` three times; then your refusal stands until you open the app again.
 - The macOS VM's setup window is the app's own page, in a session of its own that reaches no network. Its preload
   exposes only the setup's few calls (`src/preload/setup.ts`), never the bridge, and the main process answers them
   only for that window's page. The app approves the VM worker's sign-in only after the server confirms that the code

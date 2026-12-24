@@ -23,8 +23,10 @@ import { describeError, normalizeServerOrigin } from "./http";
 import { ABOUT_LINK, parseAppLink, sessionLink, SHOW_LINK } from "./links";
 import { chooseEditorApplication, editorSettings, openFolderInEditor, revealPath } from "./local-folders";
 import { log } from "./log";
-import { MacosVmSetup, macosVmSupported } from "./macos-vm";
+import { MacosVmSetup } from "./macos-vm";
+import { MacosVmCli, macosVmSupported } from "./macos-vm-cli";
 import { MacosVmWindow } from "./macos-vm-window";
+import { MacosVms } from "./macos-vms";
 import { installAppMenu, type MenuActions } from "./menu";
 import { Notifications } from "./notifications";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
@@ -47,6 +49,7 @@ const CAPABILITIES: DesktopCapability[] = [
   "updates",
   "update-install",
   "editor",
+  ...(macosVmSupported() ? (["macos-vms"] as const) : []),
   ...(isOfficial ? [] : (["ui-source"] as const)),
 ];
 const CLIENT_KINDS = new Set<LocalClientKind>(["worker", "browser", "connect"]);
@@ -91,10 +94,12 @@ async function main() {
 
   const preload = appPath("dist", "preload", "preload.cjs");
   const iconFile = path.join(assetsDirectory(), "icons", "icon.png");
-  // A Mac with Apple silicon sets up macOS VMs (macos-vm.ts): the service and its window, made once the app is ready.
+  // A Mac with Apple silicon runs macOS VMs: their setup (macos-vm.ts) and its window, and the ones there are
+  // (macos-vms.ts), made once the app is ready.
   let macosVm: MacosVmSetup | null = null;
   let setupWindow: MacosVmWindow | null = null;
-  const showMacosVmSetup = () => setupWindow?.show();
+  let macosVms: MacosVms | null = null;
+  const showMacosVmSetup = (vm: string | null = null) => setupWindow?.show(vm);
   let notificationIcon: NativeImage | null | undefined;
   // Every notification's click goes through `openLink`, however it arrives (see notifications.ts).
   const notifications = new Notifications({
@@ -814,6 +819,28 @@ async function main() {
       if (url.origin !== new URL(origin).origin || !externalUrl(url.toString())) throw new Error("Invalid path.");
       await shell.openExternal(url.toString());
     },
+    // This Mac's macOS VMs. A VM the page names is one the app listed (macos-vms.ts), and the page starts no setup: it
+    // opens the app's own window, where the person does.
+    macosVms: () => requireMacosVms().checked(),
+    startMacosVm: async (name: string) => {
+      const vms = requireMacosVms();
+      await vms.start(String(name));
+      return vms.view();
+    },
+    stopMacosVm: async (name: string, options?: { turnOff?: boolean }) => {
+      const vms = requireMacosVms();
+      await vms.stop(String(name), options?.turnOff === true);
+      return vms.view();
+    },
+    deleteMacosVm: async (name: string) => {
+      const vms = requireMacosVms();
+      await vms.delete(String(name));
+      return vms.view();
+    },
+    openMacosVmSetup: (name?: string) => {
+      const vms = requireMacosVms();
+      showMacosVmSetup(typeof name === "string" && vms.unfinished(name) ? name : null);
+    },
     contextMenu: (items: MenuItem[]) => popupMenu(items),
     // A chat's notification opens the chat on the server whose page asked, also once the window shows another.
     notify: (request: NotificationRequest) => {
@@ -906,6 +933,8 @@ async function main() {
           delete current.autoStart[String(server)];
           delete current.stoppedFromAccount[String(server)];
         });
+      // The macOS VMs run on; the app lists them without that server's otti-macos-vm.
+      void macosVms?.refresh();
       const next = visibleAppSettings();
       send({ type: "app-settings", settings: next });
       return next;
@@ -914,6 +943,11 @@ async function main() {
     checkForUpdates: () => updates.checkNow(),
     installUpdate: () => installUpdate(),
   };
+
+  function requireMacosVms(): MacosVms {
+    if (!macosVms) throw new Error("macOS VMs run only on a Mac with Apple silicon.");
+    return macosVms;
+  }
 
   ipcMain.handle("otti:invoke", async (event, method: unknown, args: unknown) => {
     if (!mainWindow.isTrustedFrame(event.senderFrame)) {
@@ -1046,7 +1080,7 @@ async function main() {
     }
     await updates.install(async () => {
       log.info("Stopping the clients before restarting to update…");
-      await Promise.race([Promise.all([stopAllClients(), macosVm?.stop("Otti Desktop restarted to update.")]), new Promise((resolve) => setTimeout(resolve, 25_000))]);
+      await Promise.race([Promise.all([stopAllClients(), macosVm?.stop("Otti Desktop restarted to update."), macosVms?.settle()]), new Promise((resolve) => setTimeout(resolve, 25_000))]);
       stoppedClients = true;
       // The window closes for real now, instead of hiding in the tray.
       mainWindow.quitting = true;
@@ -1066,10 +1100,11 @@ async function main() {
     }
     mainWindow.quitting = true;
     uiHost.stop();
-    if (stoppedClients || systemEnding || [...runtimes.values()].every((runtime) => runtime.supervisor.running().length === 0)) return;
+    if (stoppedClients || systemEnding || (!macosVms?.busy() && [...runtimes.values()].every((runtime) => runtime.supervisor.running().length === 0))) return;
     event.preventDefault();
     log.info("Stopping the clients before quitting…");
-    void Promise.race([stopAllClients(), new Promise((resolve) => setTimeout(resolve, 25_000))]).finally(() => {
+    // The macOS VMs run on; starting, stopping or deleting one is waited for.
+    void Promise.race([Promise.all([stopAllClients(), macosVms?.settle()]), new Promise((resolve) => setTimeout(resolve, 25_000))]).finally(() => {
       stoppedClients = true;
       app.quit();
     });
@@ -1108,24 +1143,46 @@ async function main() {
   serveShellPage(ui);
 
   if (macosVmSupported()) {
-    const setup = new MacosVmSetup({
-      shownServer: () => account.server,
-      signedIn: (origin) => account.account(origin).signedIn,
-      canApprove: (origin) => account.account(origin).canRunWorker,
-      token: (origin) => account.token(origin),
-      release: (origin) => runtimes.get(origin)?.supervisor.currentRelease(true) ?? Promise.resolve(null),
-      webOrigin: (origin) => runtimes.get(origin)?.bootstrap?.server.webOrigin ?? null,
-      confirm: async (message, detail) => {
-        const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: "Otti Desktop", message, detail };
-        const window = setupWindow?.openWindow() ?? null;
-        const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
-        return answer.response === 0;
+    const release = (origin: string) => runtimes.get(origin)?.supervisor.currentRelease(true) ?? Promise.resolve(null);
+    const cli = new MacosVmCli({ release });
+    const setup = new MacosVmSetup(
+      {
+        shownServer: () => account.server,
+        signedIn: (origin) => account.account(origin).signedIn,
+        canApprove: (origin) => account.account(origin).canRunWorker,
+        token: (origin) => account.token(origin),
+        release,
+        webOrigin: (origin) => runtimes.get(origin)?.bootstrap?.server.webOrigin ?? null,
+        confirm: async (message, detail) => {
+          const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: "Otti Desktop", message, detail };
+          const window = setupWindow?.openWindow() ?? null;
+          const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+          return answer.response === 0;
+        },
+        notify: (title, body) => {
+          if (!setupWindow?.isFocused()) notifications.show({ title, body, tag: "macos-vm-setup", click: { run: () => showMacosVmSetup() } });
+        },
+        busy: (vm) => macosVms?.busyWith(vm) ?? null,
       },
-      notify: (title, body) => {
-        if (!setupWindow?.isFocused()) notifications.show({ title, body, tag: "macos-vm-setup", click: { run: () => showMacosVmSetup() } });
-      },
-    });
+      cli,
+    );
     macosVm = setup;
+    macosVms = new MacosVms(
+      {
+        shownServer: () => account.server,
+        // A server the app keeps, or the one shown: the sign-in as the app last checked it.
+        fullAccessToken: (origin) => (runtimes.has(origin) && account.account(origin).signedIn && account.account(origin).canRunWorker ? account.token(origin) : null),
+        ask: async (options) => {
+          const shown = { noLink: true, title: "Otti Desktop", ...options };
+          mainWindow.show();
+          const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
+          return window ? await dialog.showMessageBox(window, shown) : await dialog.showMessageBox(shown);
+        },
+      },
+      cli,
+      setup,
+    );
+    macosVms.on("changed", (view) => send({ type: "macos-vms", macosVms: view }));
     setupWindow = new MacosVmWindow(setup, appPath("dist", "preload", "setup.cjs"), fs.existsSync(iconFile) ? iconFile : undefined);
     // The tray's item says where the setup is.
     let trayLabel = setup.trayLabel();

@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { app, clipboard, shell } from "electron";
+import type { MacosVmSetupProgress } from "../shared/bridge";
 import {
   MACOS_VM_STEP_TITLES,
   MACOS_VM_STEPS,
@@ -14,38 +14,32 @@ import {
   type MacosVmStep,
   type MacosVmStepId,
 } from "../shared/macos-vm";
-import { compareVersions } from "../shared/releases";
 import { DEFAULT_SERVER } from "../shared/servers";
-import { isDevelopment } from "./build-info";
-import { clientHeaders, describeError, errorOf, requestJson } from "./http";
-import { binIn, clientEnvironment, installedVersionIn, installVerifiedPackages } from "./install";
+import { describeError, errorOf, requestJson } from "./http";
 import { log, RotatingLog } from "./log";
-import { ensureNodeRuntime, type NodeRuntime } from "./runtime";
+import { FIRST_SETUP_RELEASE, hostOf, lastWords, macosVmSupported, sameOrigin, signalGroup, type Cli, type CliEvent, type MacosVmCli } from "./macos-vm-cli";
+import { setupStateIn, storageFolder, workerLabelIn } from "./macos-vm-storage";
 import type { ClientRelease } from "./server-info";
-import { consentCovers, rememberConsent } from "./settings";
 import { computerLabel } from "./this-computer";
 
 /**
  * Sets up a macOS VM on this Mac with `otti-macos-vm setup`, for the server the app's window shows: the setup window
  * (macos-vm-window.ts) shows what it does. The CLI does the work and reports it as JSON events, one per line; the app
- * installs it from the server's npm registry as it installs this computer's clients, runs it, and approves the VM
- * worker's sign-in with its own sign-in there.
+ * gets it from the server's npm registry (macos-vm-cli.ts), runs it, and approves the VM worker's sign-in with its own
+ * sign-in there.
  *
  * One setup runs at a time. It goes on while the window is closed; quitting the app, signing out of its server,
  * removing that server from the app and withdrawing its permission to install software here stop it. Setup goes on
  * where it stopped when it starts again.
  */
 
-/** The front door the app installs: `otti-macos-vm`. */
-export const MACOS_VM_PACKAGE = "@octomerge/otti-macos-vm";
-/** The first release whose `setup` sets a VM up by itself. */
-const FIRST_SETUP_RELEASE = "0.0.201";
 /** The VM setup makes: `otti-macos`, or the first free `otti-macos-<n>` when that name is taken. */
 const VM_NAME = "otti-macos";
 /** The administrator account setup creates in the VM. */
 const ACCOUNT = "otti";
-/** The name the VM's sign-in asks under (setup's `--device-name`): the app approves only a sign-in that asks so. */
-const deviceName = (vm: string) => `macOS VM (${vm})`;
+/** The name a VM's sign-in asks under (its `--device-name`), and has in its account's list of sign-ins: the app
+ * approves only a sign-in that asks so, and knows a VM's worker by it. */
+export const deviceName = (vm: string) => `macOS VM (${vm})`;
 /** A CLI release as a server's registry publishes it, which setup's `--cli-version` takes. */
 const CLI_RELEASE = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)-(?:rev\.g[0-9a-f]{40}|prod\.[1-9][0-9]*\.g[0-9a-f]{40})$/;
 /** How long a stop waits after SIGINT before SIGTERM, and after SIGTERM before SIGKILL. */
@@ -53,88 +47,14 @@ const STOP_GRACE_MS = 10_000;
 /** The lines of output the window shows. */
 const OUTPUT_LINES = 200;
 
-/** Whether this computer can run macOS VMs: a Mac with Apple silicon. */
-export function macosVmSupported(): boolean {
-  return process.platform === "darwin" && process.arch === "arm64";
-}
-
-/** What a development build (`bun run dev`) may use instead of the release, to try a CLI before it is published
- * without touching this Mac's own VMs: `OTTI_DESKTOP_MACOS_VM_CLI`, a program that stands in for `otti-macos-vm` (a
- * `.js`, `.cjs` or `.mjs` file runs with Node.js); `OTTI_DESKTOP_MACOS_VM_STATE_ROOT`, the folder of the VMs
- * (`--state-root`); `OTTI_DESKTOP_MACOS_VM_SETUP_ARGS`, a JSON array of more arguments for `setup`, such as
- * `["--ipsw", "/path/to/restore.ipsw"]`. Other builds ignore them. */
-function developmentOverrides(): { cli: string | null; stateRoot: string | null; setupArgs: string[] } {
-  if (!isDevelopment) return { cli: null, stateRoot: null, setupArgs: [] };
-  const value = (name: string) => process.env[name]?.trim() || null;
-  let setupArgs: string[] = [];
-  const raw = value("OTTI_DESKTOP_MACOS_VM_SETUP_ARGS");
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) setupArgs = parsed;
-      else log.warn("OTTI_DESKTOP_MACOS_VM_SETUP_ARGS isn't a JSON array of strings: ignored.");
-    } catch {
-      log.warn("OTTI_DESKTOP_MACOS_VM_SETUP_ARGS isn't JSON: ignored.");
-    }
-  }
-  const cli = value("OTTI_DESKTOP_MACOS_VM_CLI");
-  const stateRoot = value("OTTI_DESKTOP_MACOS_VM_STATE_ROOT");
-  return { cli: cli ? path.resolve(cli) : null, stateRoot: stateRoot ? path.resolve(stateRoot) : null, setupArgs };
-}
-
-/** Where the VMs are: otti-macos-vm's own storage folder, or `--state-root`'s. */
-function storageFolder(stateRoot: string | null): string {
-  return stateRoot ?? path.join(os.homedir(), "Library", "Application Support", "Octomerge", "macos-vms");
-}
-
-const hostOf = (origin: string) => {
-  try {
-    return new URL(origin).host;
-  } catch {
-    return origin;
-  }
-};
-
-function sameOrigin(a: string, b: string): boolean {
-  try {
-    return new URL(a).origin === new URL(b).origin;
-  } catch {
-    return false;
-  }
-}
-
-/** What `setup` keeps in a VM's folder (`setup.json`): the server it set the VM up for and whether it finished; null
- * for a VM setup didn't make. */
-function setupStateIn(bundle: string): { server: string; finished: boolean } | null {
-  let value: { environment?: { baseUrl?: unknown } | null; done?: unknown } | null;
-  try {
-    value = JSON.parse(fs.readFileSync(path.join(bundle, "setup.json"), "utf8")) as typeof value;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    // Setup's own file that can't be read: setup's VM all the same, for a server the app can't tell.
-    return { server: "", finished: false };
-  }
-  const server = typeof value?.environment?.baseUrl === "string" ? value.environment.baseUrl : DEFAULT_SERVER;
-  return { server, finished: Array.isArray(value?.done) && value.done.includes("worker") };
-}
-
-/** The worker label a VM's manifest names. */
-function workerLabelIn(bundle: string): string | null {
-  try {
-    const manifest = JSON.parse(fs.readFileSync(path.join(bundle, "manifest.json"), "utf8")) as { workerLabel?: unknown };
-    return typeof manifest.workerLabel === "string" && manifest.workerLabel ? manifest.workerLabel : null;
-  } catch {
-    return null;
-  }
-}
-
 type VmChoice = {
   name: string;
   /** Setup made this VM for the same server: setup goes on with it. */
   resume: boolean;
   finished: boolean;
-  /** A resumed VM's worker label (its manifest's). */
+  /** A resumed VM's worker label (its manifest's), and the account setup created in it. */
   label: string | null;
+  account: string | null;
   /** The VMs whose names were passed over, and why. */
   passed: Array<{ name: string; server: string | null }>;
 };
@@ -149,12 +69,18 @@ function chooseVm(origin: string, bundleOf: (name: string) => string | null): Vm
   for (let index = 1; index <= 99; index += 1) {
     const name = index === 1 ? VM_NAME : `${VM_NAME}-${index}`;
     const bundle = bundleOf(name);
-    if (bundle === null) return { name, resume: false, finished: false, label: null, passed };
+    if (bundle === null) return { name, resume: false, finished: false, label: null, account: null, passed };
     const state = setupStateIn(bundle);
-    if (state && sameOrigin(state.server, origin)) return { name, resume: true, finished: state.finished, label: workerLabelIn(bundle), passed };
+    if (state && sameOrigin(state.server, origin)) return { name, resume: true, finished: state.finished, label: workerLabelIn(bundle), account: state.account, passed };
     passed.push({ name, server: state ? state.server : null });
   }
   throw new Error(`VMs named ${VM_NAME} to ${VM_NAME}-99 exist already.`);
+}
+
+/** The VM `name` when setup made it for `origin`, whatever its name: setup goes on with it. Null otherwise. */
+function chosenVm(origin: string, name: string, bundle: string | null): VmChoice | null {
+  const state = bundle === null ? null : setupStateIn(bundle);
+  return state && sameOrigin(state.server, origin) ? { name, resume: true, finished: state.finished, label: workerLabelIn(bundle!), account: state.account, passed: [] } : null;
 }
 
 /** What the window says about the VM it chose, before Start. */
@@ -164,21 +90,19 @@ function choiceNote(choice: VmChoice, origin: string): string | null {
   if (passed.length === 1) return `A VM named ${passed[0]!.name} already exists${other(passed[0]!)}: setup makes ${choice.name}${choice.resume ? "" : ` for ${hostOf(origin)}`}.`;
   if (passed.length > 1) return `VMs named ${passed.map((entry) => entry.name).join(", ")} already exist: setup ${choice.resume ? "goes on with" : "makes"} ${choice.name}.`;
   if (choice.finished) return `${choice.name} is set up for ${hostOf(origin)} already. Check goes through setup again: it skips what is done, and starts the VM if it isn't running.`;
-  if (choice.resume) return `Setup of ${choice.name} began before: Continue goes on where it stopped.`;
+  if (choice.resume) return `The setup of ${choice.name} didn't finish. Continue goes on where it stopped, and skips what is done.`;
   return null;
 }
-
-/** How the app runs otti-macos-vm: its command, and the arguments before the CLI's own. */
-type Cli = { command: string; args: string[]; env: NodeJS.ProcessEnv; marker: string };
-
-/** One event `otti-macos-vm setup --json` prints. */
-type SetupEvent = { event?: unknown; [key: string]: unknown };
 
 interface Run {
   origin: string;
   webOrigin: string | null;
   vm: string;
   label: string;
+  /** The administrator setup creates in the VM; a VM that `otti-macos-vm setup --account` began has another. */
+  account: string;
+  /** The VM the person chose to go on with (`show`), rather than the first that fits. */
+  chosen: boolean;
   /** The VM was chosen anew (a first start), so `list` may still change it. */
   firstStart: boolean;
   /** Setup refused the VM as one it didn't make (it appeared after the app chose it): Try Again chooses anew. */
@@ -219,6 +143,8 @@ export interface MacosVmSetupDeps {
   confirm(message: string, detail: string): Promise<boolean>;
   /** Says that setup ended, when the setup window isn't in front. */
   notify(title: string, body: string): void;
+  /** What else the app is doing with the VM now ("It is being deleted."), which setup waits for; null for nothing. */
+  busy(vm: string): string | null;
 }
 
 /** The app's macOS VM setup (see above). */
@@ -226,11 +152,15 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
   /** The label the worker of a VM the app sets up gets: this computer's name followed by `-vm`. */
   readonly workerLabel = computerLabel("vm", "macos-vm");
   private run: Run | null = null;
-  private readonly overrides = developmentOverrides();
+  /** The VM whose setup the person chose to go on with; null for the one that fits the server. */
+  private target: string | null = null;
   private readonly setupLog = new RotatingLog("macos-vm-setup");
   private emitTimer: NodeJS.Timeout | null = null;
 
-  constructor(private readonly deps: MacosVmSetupDeps) {
+  constructor(
+    private readonly deps: MacosVmSetupDeps,
+    private readonly cli: MacosVmCli,
+  ) {
     super();
     void this.stopEarlierRun();
   }
@@ -257,6 +187,56 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
     return "Set Up a macOS VM…";
   }
 
+  /**
+   * What the window shows when it opens: a setup under way, or how one for the shown server ended (Try Again goes on
+   * with one that stopped). One that ended for another server, or on another VM than `vm`, makes room for a new plan.
+   * `vm` names the VM the plan goes on with, one whose setup didn't finish.
+   */
+  show(vm: string | null = null): void {
+    const run = this.run;
+    if (this.running()) return;
+    if (run && (!sameOrigin(run.origin, this.deps.shownServer() ?? "") || (vm !== null && run.vm !== vm))) this.run = null;
+    this.target = vm;
+    this.changed();
+  }
+
+  /** The window closed: a finished setup is over, and the window shows a new plan the next time. */
+  closed(): void {
+    if (this.run?.state !== "done") return;
+    this.run = null;
+    this.target = null;
+    this.changed();
+  }
+
+  /** A VM was deleted: a setup that ended on it has nothing to go on with. */
+  forget(vm: string): void {
+    if (this.running()) return;
+    if (this.run?.vm === vm) this.run = null;
+    if (this.target === vm) this.target = null;
+    this.changed();
+  }
+
+  /** The setup as the web app of `origin` may see it: under way, or ended before it was done. Of a setup under way for
+   * another server it learns the VM, the step and its progress, never what setup says. */
+  progress(origin: string | null): MacosVmSetupProgress | null {
+    const run = this.run;
+    if (!run || run.state === "done") return null;
+    const own = origin !== null && sameOrigin(run.origin, origin);
+    if (!own && run.state !== "running") return null;
+    const step = run.steps.find((item) => item.state === "running") ?? run.steps.find((item) => item.id === run.error?.step) ?? null;
+    return {
+      vm: run.vm,
+      thisServer: own,
+      state: run.state,
+      step: step?.title ?? null,
+      message: !own ? null : run.state === "running" ? (step?.message ?? null) : (run.error?.message ?? null),
+      fraction: step?.fraction ?? null,
+      stepsDone: run.steps.filter((item) => item.state === "done" || item.state === "skipped").length,
+      stepsTotal: run.steps.length,
+      needsApproval: own && run.signIn?.approval === "manual" && step?.id === "sign-in",
+    };
+  }
+
   view(): MacosVmSetupView {
     const run = this.run;
     return {
@@ -273,7 +253,7 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
       host: hostOf(run.origin),
       vm: run.vm,
       workerLabel: run.result?.workerLabel ?? run.label,
-      account: run.result?.account ?? ACCOUNT,
+      account: run.result?.account ?? run.account,
       state: run.state,
       steps: run.steps.map((step) => ({ ...step })),
       warnings: [...run.warnings],
@@ -295,27 +275,31 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
     return {
       server: origin,
       host: hostOf(origin),
-      blocked: this.blockedReason(origin),
+      blocked: this.blockedReason(origin) ?? this.deps.busy(choice.name),
       vm: choice.name,
       resume: choice.resume,
       finished: choice.finished,
       note: choiceNote(choice, origin),
       workerLabel: choice.label ?? this.workerLabel,
-      account: ACCOUNT,
+      account: choice.account ?? ACCOUNT,
       approval: this.deps.canApprove(origin) ? "automatic" : "manual",
     };
   }
 
-  /** The VM for `origin`, from the VMs' folder; Start asks otti-macos-vm again before it sets anything up. */
+  /** The VM for `origin`, from the VMs' folder: the one the person chose to go on with, else the one that fits. Start
+   * asks otti-macos-vm again before it sets anything up. */
   private chooseOnDisk(origin: string): VmChoice {
-    const folder = storageFolder(this.overrides.stateRoot);
+    const folder = storageFolder(this.cli.overrides.stateRoot);
+    const bundleOf = (name: string) => {
+      const bundle = path.join(folder, `${name}.ottivm`);
+      return fs.existsSync(bundle) ? bundle : null;
+    };
+    const chosen = this.target ? chosenVm(origin, this.target, bundleOf(this.target)) : null;
+    if (chosen) return chosen;
     try {
-      return chooseVm(origin, (name) => {
-        const bundle = path.join(folder, `${name}.ottivm`);
-        return fs.existsSync(bundle) ? bundle : null;
-      });
+      return chooseVm(origin, bundleOf);
     } catch {
-      return { name: VM_NAME, resume: false, finished: false, label: null, passed: [] };
+      return { name: VM_NAME, resume: false, finished: false, label: null, account: null, passed: [] };
     }
   }
 
@@ -350,6 +334,9 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
     if (blocked) throw new Error(blocked);
     // A first start chooses the VM, and so does Try Again after setup refused the one chosen.
     const choice = !again || again.rechoose ? this.chooseOnDisk(origin) : null;
+    const vm = choice?.name ?? again?.vm ?? VM_NAME;
+    const busy = this.deps.busy(vm);
+    if (busy) throw new Error(busy);
     let end: () => void = () => undefined;
     const ended = new Promise<void>((resolve) => {
       end = () => resolve();
@@ -357,8 +344,10 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
     const run: Run = {
       origin,
       webOrigin: this.deps.webOrigin(origin),
-      vm: choice?.name ?? again?.vm ?? VM_NAME,
+      vm,
       label: choice ? (choice.label ?? this.workerLabel) : (again?.label ?? this.workerLabel),
+      account: (choice ? choice.account : again?.account) ?? ACCOUNT,
+      chosen: choice ? choice.name === this.target : again?.chosen === true,
       firstStart: !!choice,
       rechoose: false,
       state: "running",
@@ -406,17 +395,7 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
 
   /** Signals the CLI and what it started (its process group); the VM's own window runs apart and keeps running. */
   private signal(run: Run, signal: NodeJS.Signals): void {
-    const pid = run.child?.pid;
-    if (!pid) return;
-    try {
-      process.kill(-pid, signal);
-    } catch {
-      try {
-        run.child?.kill(signal);
-      } catch {
-        // Gone already.
-      }
-    }
+    if (run.child) signalGroup(run.child, signal);
   }
 
   async openApproval(): Promise<void> {
@@ -479,55 +458,38 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
   private async prepare(run: Run): Promise<{ cli: Cli; environment: string[] } | null> {
     run.current = "cli";
     this.step(run, "cli", { state: "running", message: "Getting otti-macos-vm…" });
-    const host = hostOf(run.origin);
-    const release = await this.deps.release(run.origin);
-    if (!release && !sameOrigin(run.origin, DEFAULT_SERVER) && !this.overrides.cli) throw new Error(`${host} didn't say where its npm registry is. Try again in a moment.`);
-    let cli: Cli;
-    const node = await ensureNodeRuntime((message) => this.step(run, "cli", { message }));
+    const cli = await this.cli.get(run.origin, {
+      minimum: FIRST_SETUP_RELEASE,
+      does: "sets up VMs",
+      purpose: "To set up the macOS VM",
+      explains: "It downloads macOS from Apple, and creates and runs the VM on this Mac.",
+      update: "always",
+      fromPage: false,
+      confirm: (message, detail) => this.deps.confirm(message, detail),
+      progress: (message) => this.step(run, "cli", { message }),
+      log: this.setupLog,
+      stopped: () => run.stopRequested !== null,
+    });
+    if (!cli) return null;
+    run.cliVersion = cli.version;
+    // The CLI's own server needs no naming.
+    const environment = sameOrigin(run.origin, DEFAULT_SERVER) ? [] : this.environmentArgs(run, await this.deps.release(run.origin));
     if (run.stopRequested) return null;
-    if (this.overrides.cli) {
-      const script = /\.[cm]?js$/.test(this.overrides.cli);
-      cli = { command: script ? node.node : this.overrides.cli, args: script ? [this.overrides.cli] : [], env: this.cliEnvironment(run, node), marker: this.overrides.cli };
-      run.cliVersion = "development";
-      this.step(run, "cli", { message: `Using ${this.overrides.cli} (development)` });
-    } else {
-      if (!release) throw new Error(`${host} didn't say where its npm registry is. Try again in a moment.`);
-      const version = await this.newestRelease(release.registry, host);
-      if (run.stopRequested) return null;
-      if (!(await this.consent(run, release.registry))) throw new Error("Not allowed on this computer. Try Again asks again.");
-      const prefix = this.prefix(run.origin);
-      let installer = node;
-      if (installedVersionIn(prefix, MACOS_VM_PACKAGE) !== version) {
-        this.step(run, "cli", { message: `Installing otti-macos-vm ${version}…` });
-        installer = await installVerifiedPackages({
-          prefix,
-          registry: release.registry,
-          packages: [{ name: MACOS_VM_PACKAGE, version }],
-          expected: {},
-          revision: null,
-          node,
-          env: (runtime) => clientEnvironment([runtime.binDirectory]),
-          log: (text) => this.setupLog.write(text.endsWith("\n") ? text : `${text}\n`),
-        });
-        if (installedVersionIn(prefix, MACOS_VM_PACKAGE) !== version) throw new Error(`otti-macos-vm ${version} didn't install.`);
-      }
-      const bin = binIn(prefix, MACOS_VM_PACKAGE);
-      cli = { command: installer.node, args: [bin], env: this.cliEnvironment(run, installer), marker: bin };
-      run.cliVersion = version;
-    }
-    if (run.stopRequested) return null;
-    const environment = this.environmentArgs(run, release);
     if (run.firstStart) {
       this.step(run, "cli", { message: "Looking at this Mac's VMs…" });
-      const listed = await this.listVms(run, cli);
+      const vms = await this.cli.list(cli, { log: this.setupLog, timeoutMs: 10 * 60_000, onSpawn: (child) => this.runs(run, cli, child) }).finally(() => this.ran(run));
       if (run.stopRequested) return null;
-      const choice = chooseVm(run.origin, (name) => listed.get(name) ?? null);
+      const listed = new Map(vms.map((vm) => [vm.name, vm.path]));
+      const chosen = run.chosen ? chosenVm(run.origin, run.vm, listed.get(run.vm) ?? null) : null;
+      if (run.chosen && !chosen) throw new Error(`The macOS VM ${run.vm} isn't here any more, or setup didn't make it for ${hostOf(run.origin)}.`);
+      const choice = chosen ?? chooseVm(run.origin, (name) => listed.get(name) ?? null);
       if (choice.name !== run.vm) {
         log.info(`The macOS VM ${run.vm} isn't setup's for ${run.origin}: setting up ${choice.name} instead.`);
         run.warnings.push(choiceNote(choice, run.origin) ?? `Setup makes ${choice.name}.`);
         run.vm = choice.name;
       }
       run.label = choice.label ?? run.label;
+      run.account = choice.account ?? run.account;
       run.firstStart = false;
     }
     this.step(run, "cli", { state: "done", message: run.cliVersion === "development" ? "A development otti-macos-vm" : `otti-macos-vm ${run.cliVersion}` });
@@ -535,151 +497,50 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
     return { cli, environment };
   }
 
-  /** Where the server's otti-macos-vm is installed: beside its clients, in the app's own folder. */
-  private prefix(origin: string): string {
-    return path.join(app.getPath("userData"), "clients", new URL(origin).host.replace(/[^A-Za-z0-9.-]+/g, "_"), "macos-vm");
+  /** The run's command runs: a stop reaches it, and so does a later run of the app (`stopEarlierRun`). */
+  private runs(run: Run, cli: Cli, child: ChildProcess): void {
+    run.child = child;
+    if (child.pid) this.record({ pid: child.pid, marker: cli.marker });
+    if (run.stopRequested) this.signal(run, "SIGINT");
   }
 
-  /** The CLI's environment: the clients' own, with Node.js first on PATH, and the server whose error reporting it
-   * uses. */
-  private cliEnvironment(run: Run, node: NodeRuntime): NodeJS.ProcessEnv {
-    return { ...clientEnvironment([node.binDirectory]), OTTI_BASE_URL: run.origin };
-  }
-
-  /** The release of otti-macos-vm the registry offers (its `latest`), which must set up VMs by itself. */
-  private async newestRelease(registry: string, host: string): Promise<string> {
-    const url = new URL(MACOS_VM_PACKAGE.replace("/", "%2f"), registry.endsWith("/") ? registry : `${registry}/`).href;
-    const response = await fetch(url, { headers: { accept: "application/json", ...clientHeaders() }, redirect: "error", signal: AbortSignal.timeout(30_000) });
-    const missing = `${host}'s registry has no otti-macos-vm that sets up VMs yet`;
-    if (response.status === 404) throw new Error(`${missing}.`);
-    if (!response.ok) throw new Error(`${registry} didn't answer for otti-macos-vm (${response.status}).`);
-    const text = await response.text();
-    if (text.length > 20 * 1024 * 1024) throw new Error(`${registry} answered for otti-macos-vm with too much.`);
-    let latest: unknown;
-    try {
-      latest = (JSON.parse(text) as { "dist-tags"?: { latest?: unknown } })["dist-tags"]?.latest;
-    } catch {
-      throw new Error(`${registry} didn't answer for otti-macos-vm with its metadata.`);
-    }
-    if (typeof latest !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(latest)) throw new Error(`${missing}.`);
-    if (compareVersions(latest, FIRST_SETUP_RELEASE) < 0) throw new Error(`${missing}: its newest is ${latest}, and setting up a VM takes ${FIRST_SETUP_RELEASE} or newer.`);
-    return latest;
-  }
-
-  /** Whether the person allows the server to install and run otti-macos-vm here from its registry: asked in a native
-   * dialog the first time, and again when the registry changes, as for the clients. Settings can withdraw it. */
-  private async consent(run: Run, registry: string): Promise<boolean> {
-    if (consentCovers(run.origin, registry, [MACOS_VM_PACKAGE])) return true;
-    const host = hostOf(run.origin);
-    const allowed = await this.deps.confirm(
-      "Install otti-macos-vm on this computer?",
-      `To set up the macOS VM, Otti Desktop installs otti-macos-vm from ${host}'s registry and runs it here. It downloads macOS from Apple, and creates and runs the VM on this Mac.\n\nServer: ${run.origin}\nPackages: ${MACOS_VM_PACKAGE}\nFrom: ${registry}\n\nYou can withdraw this in Settings.`,
-    );
-    if (allowed) rememberConsent(run.origin, registry, [MACOS_VM_PACKAGE]);
-    return allowed;
-  }
-
-  /** The arguments that name the CLI's VM folder, in a development build that has one. */
-  private stateRootArgs(): string[] {
-    return this.overrides.stateRoot ? ["--state-root", this.overrides.stateRoot] : [];
-  }
-
-  /** This Mac's VMs, as otti-macos-vm lists them (also the ones it hasn't moved from an earlier version's folder
-   * yet): each one's folder, by name. */
-  private async listVms(run: Run, cli: Cli): Promise<Map<string, string>> {
-    const events: SetupEvent[] = [];
-    let stderr = "";
-    const code = await this.runCli(run, cli, ["list", "--json", ...this.stateRootArgs()], {
-      onEvent: (event) => events.push(event),
-      onStderr: (line) => (stderr += `${line}\n`),
-      timeoutMs: 10 * 60_000,
-    });
-    const failure = events.find((event) => event.event === "error");
-    const result = events.find((event) => event.event === "result");
-    if (code !== 0 || !result) {
-      const message = typeof failure?.message === "string" ? failure.message : stderr.trim().split("\n").slice(-3).join(" ");
-      throw new Error(`otti-macos-vm couldn't list this Mac's VMs${message ? `: ${message}` : ` (${code ?? "stopped"})`}`);
-    }
-    const listed = new Map<string, string>();
-    for (const vm of Array.isArray(result.vms) ? (result.vms as Array<{ name?: unknown; path?: unknown }>) : [])
-      if (typeof vm?.name === "string" && typeof vm.path === "string") listed.set(vm.name, vm.path);
-    return listed;
-  }
-
-  /** Runs otti-macos-vm with `args` in a process group of its own (a stop reaches what it starts), passing on each JSON
-   * event and each other line it prints; resolves with its exit code once its output has ended. */
-  private runCli(
-    run: Run,
-    cli: Cli,
-    args: string[],
-    handlers: { onEvent: (event: SetupEvent) => void; onStderr?: (line: string) => void; onLine?: (line: string) => void; timeoutMs?: number },
-  ): Promise<number | null> {
-    return new Promise((resolve, reject) => {
-      const argv = [...cli.args, ...args];
-      this.setupLog.write(`${new Date().toISOString()} [otti-desktop] Running ${path.basename(cli.marker)} ${args.join(" ")}\n`);
-      let child: ChildProcess;
-      try {
-        child = spawn(cli.command, argv, { env: cli.env, cwd: os.homedir(), stdio: ["ignore", "pipe", "pipe"], detached: true });
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      run.child = child;
-      if (child.pid) this.record({ pid: child.pid, marker: cli.marker });
-      const timer = handlers.timeoutMs ? setTimeout(() => this.signal(run, "SIGTERM"), handlers.timeoutMs) : null;
-      const lines = (stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
-        let pending = "";
-        stream.setEncoding("utf8");
-        stream.on("data", (chunk: string) => {
-          this.setupLog.write(chunk);
-          pending += chunk;
-          const parts = pending.split(/\r?\n/);
-          pending = parts.pop() ?? "";
-          for (const part of parts) if (part.trim()) onLine(part);
-        });
-        stream.on("end", () => {
-          if (pending.trim()) onLine(pending);
-        });
-      };
-      lines(child.stdout!, (line) => {
-        const event = parseEvent(line);
-        if (event) handlers.onEvent(event);
-        else handlers.onLine?.(line);
-      });
-      lines(child.stderr!, (line) => handlers.onStderr?.(line));
-      child.once("error", (error) => {
-        if (timer) clearTimeout(timer);
-        if (run.child === child) run.child = null;
-        this.record(null);
-        reject(error);
-      });
-      child.once("close", (code, signal) => {
-        if (timer) clearTimeout(timer);
-        if (run.child === child) run.child = null;
-        this.record(null);
-        this.setupLog.write(`${new Date().toISOString()} [otti-desktop] ${path.basename(cli.marker)} ${args[0]} exited (${signal ?? `code ${code}`})\n`);
-        resolve(code);
-      });
-    });
+  /** The run's command ended. */
+  private ran(run: Run): void {
+    run.child = null;
+    this.record(null);
   }
 
   /** Runs `otti-macos-vm setup --json` and follows its events until it ends. */
   private async runSetup(run: Run, cli: Cli, environment: string[]): Promise<void> {
-    const args = ["setup", run.vm, "--json", "--worker-label", run.label, ...environment, ...this.stateRootArgs(), ...this.overrides.setupArgs];
+    const args = [
+      "setup",
+      run.vm,
+      "--json",
+      "--worker-label",
+      run.label,
+      ...(run.account === ACCOUNT ? [] : ["--account", run.account]),
+      ...environment,
+      ...this.cli.stateRootArgs(),
+      ...this.cli.overrides.setupArgs,
+    ];
     const stderr: string[] = [];
-    const code = await this.runCli(run, cli, args, {
-      onEvent: (event) => this.onEvent(run, event),
-      onLine: (line) => this.output(run, line),
-      onStderr: (line) => {
-        stderr.push(line);
-        if (stderr.length > 20) stderr.shift();
-        this.output(run, line);
-      },
-    });
+    const code = await this.cli
+      .run(cli, args, {
+        onEvent: (event) => this.onEvent(run, event),
+        onLine: (line) => this.output(run, line),
+        onStderr: (line) => {
+          stderr.push(line);
+          if (stderr.length > 20) stderr.shift();
+          this.output(run, line);
+        },
+        onSpawn: (child) => this.runs(run, cli, child),
+        log: this.setupLog,
+        long: true,
+      })
+      .finally(() => this.ran(run));
     if (run.result || run.error || run.stopRequested) return;
     // It ended without saying how (an error before setup began, such as an argument it refused, goes to stderr).
-    const words = stderr.join("\n").trim().split("\n").slice(-3).join(" ").replace(/^otti-macos-vm:\s*/, "");
-    this.fail(run, run.steps.filter((step) => step.state === "running").pop()?.id ?? null, words || `otti-macos-vm stopped (${code ?? "signal"}) without saying why.`);
+    this.fail(run, run.steps.filter((step) => step.state === "running").pop()?.id ?? null, lastWords(stderr) || `otti-macos-vm stopped (${code ?? "signal"}) without saying why.`);
   }
 
   /** The server setup names for a VM whose worker serves a server other than the CLI's default (the CLI's own
@@ -700,7 +561,7 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
   }
 
   /** One of setup's events (README of otti-macos-vm: Setup events). */
-  private onEvent(run: Run, event: SetupEvent): void {
+  private onEvent(run: Run, event: CliEvent): void {
     const text = (value: unknown, max = 1000) => (typeof value === "string" && value.trim() ? value.trim().slice(0, max) : null);
     switch (event.event) {
       case "step": {
@@ -741,7 +602,7 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
       }
       case "result":
         run.result = {
-          account: text(event.account, 100) ?? ACCOUNT,
+          account: text(event.account, 100) ?? run.account,
           workerLabel: text(event.workerLabel, 100) ?? run.label,
           address: text(event.address, 100),
         };
@@ -863,16 +724,5 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
     } catch {
       // Gone already.
     }
-  }
-}
-
-function parseEvent(line: string): SetupEvent | null {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith("{")) return null;
-  try {
-    const value = JSON.parse(trimmed) as unknown;
-    return value && typeof value === "object" && !Array.isArray(value) && typeof (value as SetupEvent).event === "string" ? (value as SetupEvent) : null;
-  } catch {
-    return null;
   }
 }

@@ -47,8 +47,9 @@ export class MacosVmWindow {
     ipcMain.handle(SETUP_INVOKE_CHANNEL, (event, method: unknown) => this.invoke(event, method));
   }
 
-  /** Shows the window, opening it when it is closed. */
-  show(): void {
+  /** Shows the window, opening it when it is closed. `vm`: for that VM, one whose setup didn't finish. */
+  show(vm: string | null = null): void {
+    this.setup.show(vm);
     const open = this.window && !this.window.isDestroyed() ? this.window : null;
     if (open) {
       if (open.isMinimized()) open.restore();
@@ -106,6 +107,7 @@ export class MacosVmWindow {
     });
     window.on("closed", () => {
       if (this.window === window) this.window = null;
+      this.setup.closed();
     });
     void window.loadURL(SETUP_PAGE).catch((error: unknown) => log.error("The setup window's page didn't load:", error instanceof Error ? error.message : String(error)));
   }

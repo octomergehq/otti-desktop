@@ -40,12 +40,14 @@
  * - 6: `LocalClientStatus.stoppedFromAccount`: a client that stopped because its settings on the
  *   server shut it down or removed it is "stopped", not "failed", and the app doesn't start it with
  *   itself until it is started again. A UI reads its absence (an older app) as null.
+ * - 7: this Mac's macOS VMs (capability "macos-vms", on a Mac with Apple silicon: `macosVms`,
+ *   `startMacosVm`, `stopMacosVm`, `deleteMacosVm`, `openMacosVmSetup` and the "macos-vms" event).
  *
  * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
  * app, the shell page). Change it only together.
  */
 
-export const BRIDGE_VERSION = 6;
+export const BRIDGE_VERSION = 7;
 
 /** The capabilities this app offers; UIs feature-check against them. */
 export type DesktopCapability =
@@ -62,7 +64,10 @@ export type DesktopCapability =
   /** `uiSource` and `setUiSource`: a build from source can show a fork's UI. */
   | "ui-source"
   /** `AppSettings.editor`, `chooseEditor` and `openInEditor`: opens folders of this computer's workspaces in an editor. */
-  | "editor";
+  | "editor"
+  /** `macosVms`, `startMacosVm`, `stopMacosVm`, `deleteMacosVm`, `openMacosVmSetup`: this Mac's macOS VMs. Only on a
+   * Mac with Apple silicon. */
+  | "macos-vms";
 
 export type DesktopPlatform = "darwin" | "win32" | "linux";
 
@@ -229,6 +234,68 @@ export interface ClientStartOptions {
   label?: string;
 }
 
+/** What the app is doing with a macOS VM: it starts it, shuts it down (or turns it off), or deletes it. */
+export type MacosVmAction = "start" | "stop" | "delete";
+
+/** A macOS VM on this Mac, which otti-macos-vm makes and runs. */
+export interface MacosVm {
+  name: string;
+  /** otti-macos-vm's word for what it is doing: "running", "starting", "stopping", "paused", "waiting for unlock"
+   * (its saved state can be read once this Mac is unlocked), "busy" (a command holds it), "saved" (paused with its
+   * window closed), "stopped", or "not moved" (an earlier version of otti-macos-vm runs it). A UI shows one it
+   * doesn't know as it is. */
+  state: string;
+  /** Who set it up: setup, for the connected server or for another one (which one, the page isn't told), or a person
+   * (otti-macos-vm create). */
+  setUp: "this-server" | "another-server" | "by-hand";
+  /** Setup made it for the connected server and didn't finish: `openMacosVmSetup(name)` goes on with it. */
+  unfinished: boolean;
+  /** Its worker's label; null for a VM of another server. */
+  workerLabel: string | null;
+  /** The macOS version it was installed with, such as "27.3.1". */
+  macOS: string | null;
+  cpuCount: number | null;
+  memoryBytes: number | null;
+  /** What it takes on this Mac's disk. */
+  diskUsedBytes: number | null;
+  /** What the app is doing with it now, and how far it is, in words. */
+  activity: { action: MacosVmAction; message: string | null } | null;
+  /** Why the last thing the app did with it failed, in words; null once the app does another. */
+  error: string | null;
+  /** macOS in it didn't shut down in time: `stopMacosVm(name, { turnOff: true })` turns it off. */
+  canTurnOff: boolean;
+}
+
+/** A macOS VM's setup that is under way in the app, or that failed or was stopped (the app's own window starts it
+ * and goes on with it). */
+export interface MacosVmSetupProgress {
+  /** The VM it makes or goes on with. */
+  vm: string;
+  /** Whether it is for the connected server. Of another server's, a page learns no message. */
+  thisServer: boolean;
+  state: "running" | "failed" | "stopped";
+  /** The step it is in, or failed in, such as "Install macOS". */
+  step: string | null;
+  /** What the step does, or why setup ended, in words. */
+  message: string | null;
+  /** How far the step is, from 0 to 1, when setup knows. */
+  fraction: number | null;
+  stepsDone: number;
+  stepsTotal: number;
+  /** It waits for the person to approve the VM's sign-in, which the setup window shows. */
+  needsApproval: boolean;
+}
+
+/** This Mac's macOS VMs, and the setup of one. */
+export interface MacosVms {
+  /** Whether the app has read them; an event follows once it has. */
+  ready: boolean;
+  vms: MacosVm[];
+  setup: MacosVmSetupProgress | null;
+  /** Why the app couldn't ask otti-macos-vm for them just now, in words. */
+  error: string | null;
+}
+
 /** A native context menu item. Separators have no id. */
 export type MenuItem =
   | { type?: "normal"; id: string; label: string; enabled?: boolean; accelerator?: string }
@@ -262,6 +329,7 @@ export type DesktopEvent =
   | { type: "clients"; clients: LocalClientStatus[] }
   | { type: "update"; update: UpdateStatus }
   | { type: "app-settings"; settings: AppSettings }
+  | { type: "macos-vms"; macosVms: MacosVms }
   /** The tray, a notification, the app menu or a deep link asks the UI to show something. */
   | { type: "navigate"; to: { view: "session"; sessionId: string } | { view: "new-chat" } | { view: "settings"; section?: "about" } | { view: "home" } }
   /** An item of the app menu or tray menu that the UI handles. */
@@ -293,6 +361,23 @@ export interface OttiDesktopBridge {
   setClientAutoStart(kind: LocalClientKind, autoStart: boolean): Promise<LocalClientStatus>;
   /** The client's recent output (the last lines of its log). */
   clientLog(kind: LocalClientKind): Promise<string>;
+
+  // This Mac's macOS VMs (capability "macos-vms")
+  /** The VMs as the app knows them; it looks again when its last look is a few seconds old, and an event follows what
+   * it finds. A UI asks every few seconds while it shows them. */
+  macosVms(): Promise<MacosVms>;
+  /** Starts a VM in its window; it runs on when the app quits. The app asks the person in its own dialog before it
+   * installs otti-macos-vm, and for a VM of another server. Resolves once it is done; a failure is the VM's `error`. */
+  startMacosVm(name: string): Promise<MacosVms>;
+  /** Shuts macOS in a VM down. `turnOff`: turns the VM off instead, as pulling a plug does, once the person agrees in
+   * the app's own dialog. */
+  stopMacosVm(name: string, options?: { turnOff?: boolean }): Promise<MacosVms>;
+  /** Asks in the app's own dialog whether to move the VM to the Trash or delete it permanently, and whether its worker
+   * leaves the account too; shuts it down first when it runs. */
+  deleteMacosVm(name: string): Promise<MacosVms>;
+  /** Shows the app's own window that sets up a macOS VM, where the person starts it: a new one, or `name`, one whose
+   * setup didn't finish. A page starts no setup itself. */
+  openMacosVmSetup(name?: string): Promise<void>;
 
   // Native
   /** Opens an http(s) URL in the system browser. */

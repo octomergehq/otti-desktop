@@ -1,7 +1,7 @@
 {
   "name": "@ricsam/r5d-desktop",
   "productName": "Otti Desktop",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": true,
   "description": "Otti Desktop: your server's web app, a tray, notifications, and this computer's worker and browser in one app.",
   "homepage": "https://octomerge.dev",

@@ -17,6 +17,8 @@ const planNote = element<HTMLParagraphElement>("plan-note");
 const planBlocked = element<HTMLParagraphElement>("plan-blocked");
 const factVmTitle = element<HTMLElement>("fact-vm-title");
 const factVm = element<HTMLSpanElement>("fact-vm");
+const factDisk = element<HTMLLIElement>("fact-disk");
+const factTime = element<HTMLElement>("fact-time");
 const factWorkerTitle = element<HTMLElement>("fact-worker-title");
 const factWorker = element<HTMLSpanElement>("fact-worker");
 const runSection = element<HTMLElement>("run");
@@ -222,7 +224,7 @@ function renderRun(run: MacosVmRun): void {
   failureBox.hidden = !ended;
   if (ended) {
     const step = run.error?.step ? run.steps.find((item) => item.id === run.error?.step) : null;
-    failureTitle.textContent = run.state === "stopped" ? "Setup stopped" : step ? `${step.title} failed` : "Setup failed";
+    failureTitle.textContent = run.state === "stopped" ? "Setup stopped" : step ? `Setup failed at “${step.title}”` : "Setup failed";
     failureMessage.textContent = run.error?.message ?? "Setup ended without saying why.";
   }
   doneBox.hidden = run.state !== "done";
@@ -254,12 +256,16 @@ function renderRun(run: MacosVmRun): void {
 function renderPlan(plan: MacosVmPlan): void {
   runSection.hidden = true;
   planSection.hidden = false;
-  title.textContent = "Set up a macOS VM";
+  title.textContent = !plan.resume ? "Set up a macOS VM" : plan.finished ? `Check ${plan.vm}` : `Continue setting up ${plan.vm}`;
   subtitle.textContent = `On this Mac, for ${plan.host}`;
-  planLead.textContent = `Otti Desktop creates a macOS virtual machine on this Mac for your agents, and connects it to ${plan.host} as a worker.`;
+  planLead.textContent = !plan.resume
+    ? `Otti Desktop creates a macOS virtual machine on this Mac for your agents, and connects it to ${plan.host} as a worker.`
+    : `${plan.vm} is a macOS virtual machine on this Mac for your agents, a worker of ${plan.host}${plan.finished ? "." : " once its setup is done."}`;
   fill(planNote, plan.note);
   factVmTitle.textContent = plan.resume ? "The macOS VM" : "A new macOS VM";
-  factVm.replaceChildren(...words(plan.resume ? [["code", plan.vm], ["", plan.finished ? ", which setup made before." : ", which setup began before."]] : [["", "named "], ["code", plan.vm], ["", "."]]));
+  factVm.replaceChildren(...words(plan.resume ? [["code", plan.vm], ["", ", which has its disk and macOS already."]] : [["", "named "], ["code", plan.vm], ["", "."]]));
+  factDisk.hidden = plan.resume;
+  factTime.textContent = !plan.resume ? "About 20 minutes." : plan.finished ? "A minute or two." : "Up to 10 minutes.";
   factWorkerTitle.replaceChildren(...words([["", "Its worker, "], ["code", plan.workerLabel], ["", ","]]));
   factWorker.textContent =
     plan.approval === "automatic"
