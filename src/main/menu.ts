@@ -73,7 +73,7 @@ export function installAppMenu(actions: MenuActions, servers: ServerChoice[]): v
         ...(mac ? [{ role: "pasteAndMatchStyle" as const }] : []),
         { role: "selectAll" },
         { type: "separator" },
-        { label: "Search Conversation", accelerator: "CmdOrCtrl+F", click: () => actions.find() },
+        { label: "Search Chat", accelerator: "CmdOrCtrl+F", click: () => actions.find() },
       ],
     },
     {

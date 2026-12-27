@@ -231,7 +231,7 @@ stops for any other reason, such as a sign-in the server refuses, shows as faile
 
 A worker keeps a copy of every branch of your projects, current within seconds of a change
 wherever an agent works, so the worker on this computer has your agents' work. A branch's menu (a
-session's menu, a branch's heading and header, the Branches pages) opens it here:
+chat's menu, a branch's heading and header, the Branches pages) opens it here:
 
 - **Open in VS Code** opens the branch's folder in Visual Studio Code, which asks once before it
   opens a folder another app sends it. For another editor, such as PyCharm, choose it in Settings →

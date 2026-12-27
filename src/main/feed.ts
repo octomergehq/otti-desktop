@@ -17,6 +17,9 @@ export interface NeedsYou {
 /** Families of the change feed whose changes can change the session list's counts. */
 const LIST_FAMILIES = new Set(["sessions", "sessionArchives", "chatViews", "teamSessions", "projects", "branches"]);
 
+/** What a row of the chat list is called: its name, or what it is while it has none. */
+const rowName = (row: { name?: string | null; parentSessionId?: string | null }) => row.name || (row.parentSessionId ? "Untitled sub-agent" : "Untitled chat");
+
 type FeedEvents = {
   event: [type: string, data: unknown];
   connected: [connected: boolean];
@@ -251,7 +254,7 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
         if (!row) continue;
         sessions.push({
           id,
-          name: row.name || "Untitled session",
+          name: rowName(row),
           asks: row.asks && typeof row.asks.text === "string" ? { kind: String(row.asks.kind ?? "question"), text: row.asks.text } : null,
         });
       }
@@ -261,7 +264,7 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
       if (this.seeded)
         for (const row of asking) {
           const key = `${row.id}\u0000${row.asks!.kind}\u0000${row.asks!.text}`;
-          if (!this.knownAsks.has(key)) this.emit("asked", { id: row.id as string, name: row.name || "Untitled session", asks: { kind: String(row.asks!.kind), text: row.asks!.text! } });
+          if (!this.knownAsks.has(key)) this.emit("asked", { id: row.id as string, name: rowName(row), asks: { kind: String(row.asks!.kind), text: row.asks!.text! } });
         }
       this.knownAsks = keys;
       this.seeded = true;
