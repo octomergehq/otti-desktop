@@ -152,8 +152,12 @@ uses your computer's default state folder, so starting `otti-browser` by hand la
 browser; the worker keeps its state in a folder of its own (below).
 
 - The worker uses Git 2.42 or newer: install Git if your computer doesn't have it.
-- The browser needs Google Chrome.
-- On Windows, the computer connects as a remote: a worker with a workspace runs in WSL2.
+- The browser needs Google Chrome. Stopping the browser, with **Stop**, by quitting the app or by
+  signing out, leaves the Chrome your agents use open, with its tabs, and the next start picks it up
+  again. Quit that Chrome yourself when you don't need it.
+- On Windows, the computer connects as a remote: a worker with a workspace runs in WSL2. The app
+  runs its worker and browser there in a console without a window, and stops them as Ctrl+C does in
+  a terminal.
 
 Each client's output is in the app's logs folder and in Settings → This computer. To make the app use
 its own Bun and Node.js even when the computer has them, start it with `OTTI_DESKTOP_OWN_RUNTIMES=1`.
@@ -164,6 +168,10 @@ Otti Desktop runs one worker of its own: the one **Start worker** starts. It kee
 folder of its own, `~/.local/share/otti-desktop/worker`, and its label is this computer's name
 followed by `-desktop` (such as `studio-mac-desktop`), so it is never the same worker as one you
 start with `otti-worker`.
+
+Stopping the worker, with **Stop**, by quitting the app or by signing out, ends the commands and
+terminals it runs, also those it ran before it last started again, after a crash or an update. They
+are told to end and get up to 10 seconds to clean up, so stopping can take that long.
 
 Workers you start yourself with `otti-worker`, on this computer, in WSL on Windows or anywhere
 else, are separate workers. They never stop the app from starting its own, and quitting the app

@@ -1,6 +1,7 @@
 /**
  * Builds Otti Desktop into dist/:
- * - dist/main/main.cjs and dist/main/client-host.cjs: the main process (Node, CommonJS);
+ * - dist/main/main.cjs and dist/main/client-host.cjs: the main process (Node, CommonJS), and dist/main/client-console.mjs,
+ *   which runs the worker and the browser on Windows (Bun);
  * - dist/preload/preload.cjs: the preload script (sandboxed, CommonJS), and dist/preload/setup.cjs, the macOS VM setup
  *   window's own;
  * - dist/shell/: the shell page (src/shell), the app's own small page: the server picker, and why the server's web
@@ -60,6 +61,17 @@ async function buildMain() {
     tsconfig: path.join(root, "tsconfig.json"),
   });
   check(result, "main process");
+  // On Windows the worker and the browser run in a console of their own, which this gives its Ctrl+C: Bun runs it (src/main/client-console.ts).
+  const inConsole = await Bun.build({
+    entrypoints: [path.join(root, "src/main/client-console.ts")],
+    outdir: path.join(dist, "main"),
+    target: "bun",
+    format: "esm",
+    naming: "[name].mjs",
+    minify: false,
+    tsconfig: path.join(root, "tsconfig.json"),
+  });
+  check(inConsole, "clients' console");
 }
 
 async function buildPreload() {

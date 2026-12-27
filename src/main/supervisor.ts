@@ -29,7 +29,8 @@ import {
 } from "./this-computer";
 
 const KINDS: readonly LocalClientKind[] = ["worker", "browser", "connect"];
-/** How long a stop waits after SIGINT before SIGTERM, and after SIGTERM before SIGKILL. */
+/** How long a stop waits after SIGINT before SIGTERM, and after SIGTERM before SIGKILL. The worker and the browser on
+ * Windows, which get Ctrl+C, have as long altogether before the end by force. */
 const STOP_GRACE_MS = 10_000;
 /** How often a starting worker is looked up in the server's list of workers. */
 const SERVER_CHECK_MS = 10_000;
@@ -176,9 +177,10 @@ function serverKey(origin: string): string {
  * Runs this computer's clients for one server: installs the front doors (@octomerge/otti-worker
  * with @octomerge/otti, @octomerge/otti-browser, and Otti Connect) at the server's target release
  * into the app's own folder, and starts them with the app's executable acting as Node, as their
- * bins expect. The worker keeps its state in a root of its own (`appWorkerRoot`), apart from any
- * worker started with otti-worker; the browser uses its default state, so a later start by hand
- * finds the same browser. They keep updating themselves.
+ * bins expect; on Windows as a terminal does (`client-console.ts`). The worker keeps
+ * its state in a root of its own (`appWorkerRoot`), apart from any worker started with
+ * otti-worker; the browser uses its default state, so a later start by hand finds the same
+ * browser. They keep updating themselves.
  *
  * The app keeps one supervisor for each server it keeps, so each server's clients run whichever
  * server the window shows. Everything they keep is the server's own: the installs and logs, the
@@ -848,9 +850,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         return this.status(kind);
       }
       runtime = await ensureRuntime(progress);
-      // npm installs the verified packages; the worker's keeper opens terminals with Node.js, and Otti Connect's agents need it.
+      // npm installs the verified packages; the worker's keeper opens terminals with Node.js, Otti Connect's agents need
+      // it, and on Windows the browser's launcher runs on it (`spawnClient`).
       const nodeRuntime = await ensureNodeRuntime(progress);
-      node = kind === "browser" ? null : nodeRuntime;
+      node = kind === "browser" && process.platform !== "win32" ? null : nodeRuntime;
       if (release) {
         // One install at a time: a fresh client folder each, swapped in once it installed.
         const install = this.installing.then(() => this.install(kind, release, runtime, nodeRuntime));
@@ -926,9 +929,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return entry.child || entry.adoptedPid ? entry.folder : undefined;
   }
 
-  private clientHostPath(): string {
-    // client-host.cjs is unpacked from the app archive, so the executable acting as Node can read it as a plain file.
-    return appPath("dist", "main", "client-host.cjs").replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
+  /** A program of the app's that runs outside it, as the executable acting as Node or Bun reads it: a plain file, unpacked
+   * from the app archive. */
+  private unpackedPath(name: "client-host.cjs" | "client-console.mjs"): string {
+    return appPath("dist", "main", name).replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
   }
 
   private spawnClient(kind: LocalClientKind, bin: string, args: string[], runtime: BunRuntime, node: NodeRuntime | null, label: string | null, warning: string | null) {
@@ -936,17 +940,26 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     // Otti Connect is a Node program that starts copies of itself with its own executable: it runs on
     // Node.js itself. The worker's and the browser's launchers start Bun, so the app's executable acting
     // as Node runs them (client-host.cjs removes that setting before the launcher starts the client).
+    // On Windows they run as in a terminal instead: on Node.js, each in a console of its own, without
+    // a window, which gives it the Ctrl+C of its stop (client-console.ts).
+    const inConsole = kind !== "connect" && node !== null && process.platform === "win32";
     const onNode = kind === "connect" && node !== null;
-    const env = onNode ? this.clientEnvironment(runtime, node) : { ...this.clientEnvironment(runtime, node), ELECTRON_RUN_AS_NODE: "1" };
+    const [program, programArgs] = inConsole
+      ? [runtime.path, [this.unpackedPath("client-console.mjs"), node.node, bin, ...args]]
+      : onNode
+        ? [node.node, [bin, ...args]]
+        : [process.execPath, [this.unpackedPath("client-host.cjs"), bin, ...args]];
+    const env = inConsole || onNode ? this.clientEnvironment(runtime, node) : { ...this.clientEnvironment(runtime, node), ELECTRON_RUN_AS_NODE: "1" };
     process_.log.write(
       `\n${new Date().toISOString()} [otti-desktop] Starting ${path.basename(bin)} ${args.join(" ")} (Bun ${runtime.version}, ${runtime.source}${node ? `; Node.js ${node.version}, ${node.source}` : ""})\n`,
     );
     let child: ChildProcess;
     try {
-      child = spawn(onNode ? node!.node : process.execPath, onNode ? [bin, ...args] : [this.clientHostPath(), bin, ...args], {
+      child = spawn(program, programArgs, {
         env,
         cwd: os.homedir(),
-        stdio: ["ignore", "pipe", "pipe"],
+        // A client's console on Windows takes its stop on stdin; no client reads anything else there.
+        stdio: [inConsole ? "pipe" : "ignore", "pipe", "pipe"],
         // Its own process group, so a stop reaches the client and everything it started, as a terminal's Ctrl+C does.
         detached: process.platform !== "win32",
         windowsHide: true,
@@ -956,6 +969,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       return;
     }
     process_.child = child;
+    // A stop written as it exits: it is gone already.
+    child.stdin?.on("error", () => undefined);
     // It runs now: no start waits any more, and its exit never starts it again (`waitingToStart`).
     this.waitingToStart.delete(kind);
     if (child.pid !== undefined) {
@@ -1049,11 +1064,26 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       else if (waited && process_.state === "starting" && !process_.launching) this.set(kind, { state: process_.version ? "stopped" : "not-installed" });
       return this.status(kind);
     }
+    const browserStarting = kind === "browser" && process_.state === "starting";
     this.set(kind, { state: "stopping" });
     const pid = child.pid;
     if (process.platform === "win32") {
-      // Windows has no signals: end the client and every process it started.
-      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).once("error", (error) => log.warn("taskkill failed:", error.message));
+      // Windows has no signals. The end by force: of the client and every process it started, a browser's Chrome too.
+      const endAll = () => spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).once("error", (error) => log.warn("taskkill failed:", error.message));
+      const { stdin } = child;
+      // A browser that hasn't connected yet ends by force at once. Ctrl+C would end only its client, and a Chrome that the
+      // client had just started, which no record names yet, would keep its profile from the next start.
+      if (!stdin || browserStarting) endAll();
+      else {
+        // The client stops on Ctrl+C in its console, as in a terminal. The worker tells the commands and terminals it
+        // runs to end, waits up to 10 s for them, and ends what is left, also of commands from before it last started
+        // again (after a crash or an update), which are no longer among the processes it started. The browser finishes
+        // its current action and leaves its Chrome open for the next start.
+        stdin.write("stop\n");
+        // A client that hangs ends by force. The browser's Chrome stays open then too: ending the console's program ends
+        // the client's own processes, each with the one that started it, and Chrome was started apart from them.
+        process_.stopTimers.push(setTimeout(kind === "browser" ? () => child.kill() : endAll, STOP_GRACE_MS * 2));
+      }
     } else {
       const signalGroup = (signal: NodeJS.Signals) => {
         try {

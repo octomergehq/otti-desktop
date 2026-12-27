@@ -15,8 +15,10 @@ files:
   - package.json
   - LICENSE
 asarUnpack:
-  # The client launcher runs in the app's executable acting as Node, which reads it as a plain file.
+  # The client launcher runs in the app's executable acting as Node, and the clients' console on Windows in Bun: both
+  # read them as plain files.
   - dist/main/client-host.cjs
+  - dist/main/client-console.mjs
 extraMetadata:
   main: dist/main/main.cjs
 protocols:
