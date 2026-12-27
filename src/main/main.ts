@@ -18,6 +18,7 @@ import {
 } from "../shared/bridge";
 import { AccountService } from "./auth";
 import { APP_SCHEME, appPath, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
+import { ComputerAwake } from "./computer-awake";
 import { ChangeFeed, type NeedsYouSession } from "./feed";
 import { describeError, normalizeServerOrigin } from "./http";
 import { ABOUT_LINK, parseAppLink, sessionLink, SHOW_LINK } from "./links";
@@ -49,6 +50,7 @@ const CAPABILITIES: DesktopCapability[] = [
   "updates",
   "update-install",
   "editor",
+  "keep-awake",
   ...(macosVmSupported() ? (["macos-vms"] as const) : []),
   ...(isOfficial ? [] : (["ui-source"] as const)),
 ];
@@ -138,6 +140,11 @@ async function main() {
     installUpdate: () => void installUpdate().catch((error) => log.warn("Can't install the update:", describeError(error))),
     setUpMacosVm: () => showMacosVmSetup(),
     quit: () => app.quit(),
+  });
+  // Whether this computer is kept awake while agents work on it, for the page and the tray.
+  const computerAwake = new ComputerAwake((keepAwake) => {
+    send({ type: "keep-awake", keepAwake });
+    tray.update({ keptAwake: keepAwake.awakeSince !== null });
   });
 
   /** What the main window shows: the connected server's web app (official builds always), or a fork's UI from the
@@ -805,6 +812,8 @@ async function main() {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
       return shownRuntime().supervisor.clientLog(kind);
     },
+    keepAwake: () => computerAwake.view,
+    setKeepAwake: (on: boolean) => computerAwake.set(on === true),
     openExternal: async (url: string) => {
       const external = externalUrl(String(url));
       if (!external) throw new Error("Only http(s) links open in the browser.");
@@ -1212,6 +1221,7 @@ async function main() {
     if (mainWindow.showsShell("unreachable")) retryWhileUnreachable();
   };
   setInterval(keepRetrying, 5_000).unref();
+  void computerAwake.start();
   try {
     tray.create();
     log.info("The tray icon is shown.");

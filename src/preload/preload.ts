@@ -20,6 +20,8 @@ const METHODS = [
   "stopClient",
   "setClientAutoStart",
   "clientLog",
+  "keepAwake",
+  "setKeepAwake",
   "macosVms",
   "startMacosVm",
   "stopMacosVm",

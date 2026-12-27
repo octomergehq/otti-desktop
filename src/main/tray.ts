@@ -43,6 +43,8 @@ export interface TrayState {
   update: { version: string; ready: boolean } | null;
   /** Whether the icon shows the count (the app's badge setting). */
   badge: boolean;
+  /** Whether this computer is kept from going to sleep by itself now, because agents work on it. */
+  keptAwake: boolean;
   /** The macOS VM's setup item (what it says: Set Up a macOS VM…, or where a setup is); null where this computer
    * can't run macOS VMs. */
   macosVm: { label: string } | null;
@@ -84,7 +86,7 @@ function trayImage(badge: boolean): NativeImage {
  * window shows, then a submenu for each other server the app keeps, and the Server menu. */
 export class AppTray {
   private tray: Tray | null = null;
-  private state: TrayState = { shown: null, others: [], servers: [], update: null, badge: true, macosVm: null };
+  private state: TrayState = { shown: null, others: [], servers: [], update: null, badge: true, keptAwake: false, macosVm: null };
   private badge = false;
 
   constructor(private readonly actions: TrayActions) {}
@@ -173,13 +175,14 @@ export class AppTray {
   private render(): void {
     const tray = this.tray;
     if (!tray || tray.isDestroyed()) return;
-    const { shown, others, update, macosVm } = this.state;
+    const { shown, others, update, keptAwake, macosVm } = this.state;
     const host = shown ? hostOf(shown.origin) : null;
     const template: MenuItemConstructorOptions[] = [
       // With other servers below it, the first part names the server the window shows.
       ...(shown && others.length ? [{ label: serverLabel(shown), enabled: false }] : []),
       ...this.clientItems(shown, "worker", "Worker"),
       ...this.clientItems(shown, "browser", "Browser"),
+      ...(keptAwake ? [{ label: "Keeping this computer awake", enabled: false }] : []),
       { type: "separator" },
       this.needsYouItem(shown),
       ...(others.length ? [{ type: "separator" as const }, ...others.map((server) => this.otherServer(server))] : []),

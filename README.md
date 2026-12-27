@@ -19,7 +19,7 @@ you, so one download gets everything going.
   shows its chat, on the server it came from ([Notifications and links](#notifications-and-links)).
 - **This computer's clients:** the app installs and runs `otti-worker` and `otti-browser` for the
   servers you are signed in to, and keeps them updating themselves. Otti Connect can run the same
-  way.
+  way. While agents work on it, they keep the computer awake ([Staying awake](#staying-awake)).
 - **A macOS VM for your agents** on a Mac with Apple silicon: **Set Up a macOS VM…** creates one and
   connects its worker to your server, approving its sign-in for you, and Settings → **This
   computer** starts, stops and deletes it ([A macOS VM for your
@@ -208,6 +208,14 @@ Earlier versions of the app ran the worker in `otti-worker`'s default state fold
 worker under the new label and folder; the earlier worker stays in your list of workers,
 disconnected, until you remove it in Settings → Workers, and its state stays in
 `~/.local/share/r5d` until you delete it.
+
+### Staying awake
+
+While agents work on this computer, its worker, browser and Otti Connect keep it from going to sleep
+by itself, on battery too, whether the app or you started them. The screen may turn off, and closing
+a laptop's lid still puts most laptops to sleep. The tray's menu says **Keeping this computer
+awake** while they do. Turn it off with **Keep awake while agents work** in Settings → This
+computer: it is the same switch as in the worker's and the browser's own settings.
 
 ### Shut down from its settings
 
