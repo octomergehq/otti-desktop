@@ -18,6 +18,7 @@ import {
   browserResourceId,
   computerLabel,
   findWorkersOnThisComputer,
+  OWN_WORKER,
   readListedBrowsers,
   readListedWorkers,
   thisComputersBrowserLabel,
@@ -67,7 +68,13 @@ interface HeldWorker {
 /** Why the app doesn't start its worker while another process holds its state; `waiting`: the app starts its own
  * once that process stops (it is set to start with the app). */
 function heldReason(held: HeldWorker, waiting = false): string {
-  return `Another process (PID ${held.pid}) runs the app's worker with its state folder, so the app doesn't start a second copy. ${waiting ? "The app starts the worker once that process stops." : "Start worker comes back once that process stops."}`;
+  return `Another process (PID ${held.pid}) runs the app's ${OWN_WORKER} with its state folder, so the app doesn't start a second copy. ${waiting ? `The app starts the ${OWN_WORKER} once that process stops.` : `Start ${OWN_WORKER} comes back once that process stops.`}`;
+}
+
+/** Why `kind` can't run on this computer, whatever release the server offers; null for a client that can. Otti Connect
+ * refuses to start on Windows. */
+function unsupportedHere(kind: LocalClientKind): string | null {
+  return kind === "connect" && process.platform === "win32" ? "Otti Connect doesn't run on Windows yet. Run it in WSL." : null;
 }
 
 /** Output that says the client connected to the server, and that its start failed (its life
@@ -189,8 +196,11 @@ function serverKey(origin: string): string {
 export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }> {
   private readonly processes = new Map<LocalClientKind, ClientProcess>();
   private installing: Promise<void> = Promise.resolve();
-  /** Servers and clients the person declined in this run: a page can't ask again, the tray can. */
+  /** Servers and clients the person declined in this run: only a start of theirs (a click, the tray) asks again, never
+   * a page by itself. */
   private declined = new Set<string>();
+  /** The questions open now (`consent`): what asks about the same client meanwhile gets the same answer. */
+  private readonly asking = new Map<LocalClientKind, Promise<boolean>>();
   private release: { origin: string; value: ClientRelease | null; at: number } | null = null;
   /** The account's workers that run on this computer, as the last check found them: the web app's lists mark them
    * "this computer". */
@@ -240,13 +250,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     for (const kind of KINDS)
       this.processes.set(kind, {
         kind,
-        state: "not-installed",
+        state: unsupportedHere(kind) ? "unavailable" : "not-installed",
         child: null,
         adoptedPid: null,
         version: null,
         label: null,
         startedAt: null,
-        lastError: null,
+        lastError: unsupportedHere(kind),
         // A client its settings on the server stopped in an earlier run stays stopped, and says why.
         stoppedFromAccount: settings().stoppedFromAccount[server.origin]?.[kind]?.stop ?? null,
         stopRequested: false,
@@ -418,8 +428,17 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     this.emitStatuses();
   }
 
+  /** Whether the person let `kind` run here for the server: they allowed its package, or it was installed under a
+   * permission they gave (a server whose registry or packages changed since asks again when it starts). */
+  private letIn(kind: LocalClientKind): boolean {
+    const given = settings().clientConsent[this.origin];
+    const name = this.packageOf(kind, this.release?.value ?? null);
+    return !!given && ((name !== null && given.packages.includes(name)) || fs.existsSync(this.prefix(kind)));
+  }
+
+  /** Whether `kind` starts with the app: it is set to, and the person let it in here. */
   private autoStartOf(kind: LocalClientKind): boolean {
-    return settings().autoStart[this.origin]?.[kind] === true;
+    return settings().autoStart[this.origin]?.[kind] === true && this.letIn(kind);
   }
 
   /** Whether the app runs the client, or is about to: started, adopted from an earlier run, or starting. */
@@ -489,8 +508,18 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return this.processes.get(kind)?.log.tail() ?? "";
   }
 
-  setAutoStart(kind: LocalClientKind, autoStart: boolean): LocalClientStatus {
+  /** Sets whether `kind` starts with the app. Turned on for a client the person hasn't let in here yet, it asks them
+   * now, as the client's start would, and stays off when they cancel: the app never asks about it when it starts.
+   * `clicked`: a click of theirs turned it on, which asks again for what they declined before. */
+  async setAutoStart(kind: LocalClientKind, autoStart: boolean, clicked = false): Promise<LocalClientStatus> {
     const origin = this.origin;
+    if (autoStart && !this.letIn(kind)) {
+      if (unsupportedHere(kind)) return this.status(kind);
+      const release = await this.currentRelease(true);
+      if (!release) throw new Error(`${origin} didn't say which client release to install.`);
+      if (clicked) this.declined.delete(`${origin}\u0000${kind}`);
+      if ((await this.consent(kind, origin, release)) !== true) return this.status(kind);
+    }
     updateSettings((current) => {
       current.autoStart[origin] = { ...current.autoStart[origin], [kind]: autoStart };
     });
@@ -515,26 +544,37 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   /**
    * Whether the person allows `origin` to install and run `kind` here, from the release's registry:
    * asked in a native dialog the first time, and again when the registry or the packages change.
-   * The server's UI can't answer it: only the main process shows it.
+   * The server's UI can't answer it: only the main process shows it. Null: they declined before in
+   * this run, and no start of theirs asks again (`declined`), so they weren't asked.
    */
-  private async consent(kind: LocalClientKind, origin: string, release: ClientRelease): Promise<boolean> {
+  private async consent(kind: LocalClientKind, origin: string, release: ClientRelease): Promise<boolean | null> {
     const packages = this.wantedPackages(kind, release).map(({ name }) => name);
     if (consentCovers(origin, release.registry, packages)) return true;
-    if (this.declined.has(`${origin}\u0000${kind}`)) return false;
+    const open = this.asking.get(kind);
+    if (open) return open;
+    if (this.declined.has(`${origin}\u0000${kind}`)) return null;
     const names = { worker: "otti-worker", browser: "otti-browser", connect: "Otti Connect" } as const;
     const what = {
       worker: "It will run commands and open terminals for your agents on this computer.",
       browser: "It will run a Chrome that your agents control on this computer.",
       connect: "It will run your coding agents on this computer for that server.",
     } as const;
-    const allowed = await this.confirm(
+    const answer = this.confirm(
       // A short heading: Windows cuts a long one off, and a server's host name can be long. The details name the server.
       `Install ${names[kind]} on this computer?`,
       `${new URL(origin).host} asks to install and run ${names[kind]} here. ${what[kind]}\n\nServer: ${origin}\nPackages: ${packages.join(", ")}\nFrom: ${release.registry}\n\nYou can withdraw this in Settings.`,
-    );
-    if (!allowed) this.declined.add(`${origin}\u0000${kind}`);
-    if (allowed) rememberConsent(origin, release.registry, packages);
-    return allowed;
+    )
+      .then((allowed) => {
+        if (allowed) rememberConsent(origin, release.registry, packages);
+        else {
+          this.declined.add(`${origin}\u0000${kind}`);
+          log.info(`Not installing the ${kind} for ${origin}: the person cancelled.`);
+        }
+        return allowed;
+      })
+      .finally(() => this.asking.delete(kind));
+    this.asking.set(kind, answer);
+    return answer;
   }
 
   /** Withdraws what the server was allowed to install and run here; the clients started for it stop. */
@@ -600,8 +640,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return binIn(this.prefix(kind), name);
   }
 
-  /** Starts `kind` for the server. `checked`: the caller looked just now at what holds the app's worker's state
-   * (`refusal`), so the start goes ahead at once and answers "installing". */
+  /** Starts `kind` for the server. `fromPerson`: a click of theirs starts it (in the window, a menu or the tray), which
+   * asks again for what they declined before. `checked`: the caller looked just now at what holds the app's worker's
+   * state (`refusal`), so the start goes ahead at once and answers "installing". */
   async start(kind: LocalClientKind, options: ClientStartOptions = {}, fromPerson = false, checked = false): Promise<LocalClientStatus> {
     if (fromPerson) {
       this.declined.delete(`${this.origin}\u0000${kind}`);
@@ -610,7 +651,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     }
     const process_ = this.processes.get(kind);
     if (!process_) throw new Error("Unknown client.");
-    if (this.disposed) return this.status(kind);
+    if (this.disposed || unsupportedHere(kind)) return this.status(kind);
     if (process_.launching || process_.adoptedPid) return this.status(kind);
     if (process_.child) {
       // A client that runs but fails to start (its life vest restarting it) is stopped and started afresh.
@@ -821,7 +862,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       return this.status(kind);
     }
     if (kind === "worker" && !this.server.canRunWorker()) {
-      this.set(kind, { lastError: "This sign-in doesn't allow running a worker. Allow this computer to run a worker (Full access) first." });
+      this.set(kind, { lastError: `This sign-in doesn't allow running a ${OWN_WORKER}. Allow this computer to run a ${OWN_WORKER} (Full access) first.` });
       return this.status(kind);
     }
     if (kind === "browser" && !this.server.canRunWorker() && !this.server.canRunBrowser()) {
@@ -845,8 +886,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         process_.log.write(`${new Date().toISOString()} [otti-desktop] ${message}\n`);
       };
       // The person allows this server, with this registry and these packages, to run code here (asked once).
-      if (release && !(await this.consent(kind, origin, release))) {
-        this.set(kind, { state: installedBefore ? "stopped" : "not-installed", lastError: "Not allowed on this computer. Start it from the tray's menu to be asked again." });
+      const allowed = release ? await this.consent(kind, origin, release) : true;
+      if (!allowed) {
+        // Cancel is no failure: the client stays as it was, and Start asks again.
+        this.set(kind, { state: installedBefore ? "stopped" : "not-installed", lastError: allowed === null ? "Not allowed on this computer. Click Start to be asked again." : null });
         return this.status(kind);
       }
       runtime = await ensureRuntime(progress);
@@ -880,7 +923,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
 
     const label = kind === "worker" ? this.workerLabel(origin, options.label) : null;
     if (label && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(label)) {
-      this.set(kind, { state: "stopped", lastError: "A worker's label starts with a letter or digit, then letters, digits, _, . or -, at most 63 characters." });
+      this.set(kind, { state: "stopped", lastError: `A ${OWN_WORKER}'s label starts with a letter or digit, then letters, digits, _, . or -, at most 63 characters.` });
       return this.status(kind);
     }
     if (label && options.label)
@@ -965,7 +1008,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         windowsHide: true,
       });
     } catch (error) {
-      this.set(kind, { state: "failed", lastError: `Can't start the ${kind}: ${describeError(error)}` });
+      this.set(kind, { state: "failed", lastError: `Can't start ${{ worker: `the ${OWN_WORKER}`, browser: "the browser", connect: "Otti Connect" }[kind]}: ${describeError(error)}` });
       return;
     }
     process_.child = child;
@@ -1147,10 +1190,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return KINDS.filter((kind) => !!this.processes.get(kind)!.child || !!this.processes.get(kind)!.adoptedPid);
   }
 
-  /** Starts the clients set to start with the app for the server, except one that its settings on the server shut down
-   * or removed: it stays stopped until it is started here again. One that an earlier run of the app started and that
-   * still runs, or (the worker) whose state another process holds, is started as soon as that one stops
-   * (`waitingToStart`), never beside it. */
+  /** Starts the clients set to start with the app for the server, those the person let in here (`autoStartOf`), except one
+   * that its settings on the server shut down or removed: it stays stopped until it is started here again. One that an
+   * earlier run of the app started and that still runs, or (the worker) whose state another process holds, is started as
+   * soon as that one stops (`waitingToStart`), never beside it. */
   async autoStart(): Promise<void> {
     const origin = this.origin;
     if (this.disposed || !this.server.signedIn()) return;
@@ -1159,7 +1202,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     if (this.disposed || !this.server.signedIn()) return;
     for (const kind of KINDS) {
       const entry = this.processes.get(kind)!;
-      if (!settings().autoStart[origin]?.[kind] || !settings().clientConsent[origin] || entry.child) continue;
+      if (!this.autoStartOf(kind) || entry.child) continue;
       if (entry.stoppedFromAccount) {
         log.info(`Not starting the ${kind} for ${origin} with the app: its settings ${entry.stoppedFromAccount === "shutdown" ? "shut it down" : "removed it from the account"}, so it stays stopped until it is started here.`);
         continue;

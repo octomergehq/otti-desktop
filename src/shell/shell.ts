@@ -203,13 +203,15 @@ function render() {
         if (account.baseUrl) await useServer(account.baseUrl);
       });
       break;
-    default:
+    default: {
+      // What this computer's own worker is: a remote on Windows, as in the rest of the app.
+      const worker = navigator.userAgent.includes("Windows") ? "remote" : "worker";
       title.textContent = "Change server";
-      message.textContent =
-        "Otti Desktop shows a server's web app and runs this computer's worker and browser for it. Sign-ins are kept per server, and a server you're signed in to keeps its notifications, worker and browser while the window shows another.";
+      message.textContent = `Otti Desktop shows a server's web app and runs this computer's ${worker} and browser for it. Sign-ins are kept per server, and a server you're signed in to keeps its notifications, ${worker} and browser while the window shows another.`;
       // Back to the server's web app (a long host name would make a long button: it is in the list below).
       if (server) button("Cancel", () => useServer(server)).title = `Keep ${host}`;
       void showPicker(null);
+    }
   }
 }
 

@@ -70,12 +70,12 @@ const APP_WORDS: ReadonlyArray<{ pattern: RegExp; words: (match: RegExpExecArray
   {
     pattern: /Windows takes at most (\d+) bytes for the path of the keeper's socket, and neither place for it is that short/,
     words: (match) =>
-      `The worker can't run on this computer: Windows takes at most ${match[1]} bytes for the path of its socket, and both places for one have longer paths here, in your user folder and in %ProgramData% (its log names them). With %ProgramData% at its usual C:\\ProgramData it would fit.`,
+      `The remote can't run on this computer: Windows takes at most ${match[1]} bytes for the path of its socket, and both places for one have longer paths here, in your user folder and in %ProgramData% (its log names them). With %ProgramData% at its usual C:\\ProgramData it would fit.`,
   },
   {
     pattern: /The keeper's socket .+ is \d+ bytes long, and Windows takes at most (\d+): start the remote with a shorter --root/,
     words: (match) =>
-      `The worker can't start on this computer yet: Windows takes at most ${match[1]} bytes for the path of its socket, and its path in your user folder is longer. Later releases of the worker keep the socket elsewhere: it starts once your server offers one.`,
+      `The remote can't start on this computer yet: Windows takes at most ${match[1]} bytes for the path of its socket, and its path in your user folder is longer. Later releases of the remote keep the socket elsewhere: it starts once your server offers one.`,
   },
 ];
 

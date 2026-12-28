@@ -369,8 +369,13 @@ export interface OttiDesktopBridge {
 
   // Local clients
   clients(): Promise<LocalClientStatus[]>;
+  /** Starts a client. The app asks the person in its own dialog before a server's first install here. When they cancel,
+   * the client stays as it was, without a `lastError`, and from then on only a start that a click or key press asked for
+   * brings the dialog up again. */
   startClient(kind: LocalClientKind, options?: ClientStartOptions): Promise<LocalClientStatus>;
   stopClient(kind: LocalClientKind): Promise<LocalClientStatus>;
+  /** Turned on for a client the person hasn't allowed here yet, it asks them in the same dialog, and stays off when they
+   * cancel. */
   setClientAutoStart(kind: LocalClientKind, autoStart: boolean): Promise<LocalClientStatus>;
   /** The client's recent output (the last lines of its log). */
   clientLog(kind: LocalClientKind): Promise<string>;

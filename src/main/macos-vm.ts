@@ -461,7 +461,7 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
       purpose: "To set up the macOS VM",
       explains: "It downloads macOS from Apple, and creates and runs the VM on this Mac.",
       update: "always",
-      fromPage: false,
+      clicked: true,
       confirm: (message, detail) => this.deps.confirm(message, detail),
       progress: (message) => this.step(run, "cli", { message }),
       log: this.setupLog,

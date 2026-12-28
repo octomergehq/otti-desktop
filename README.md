@@ -155,9 +155,10 @@ browser; the worker keeps its state in a folder of its own (below).
 - The browser needs Google Chrome. Stopping the browser, with **Stop**, by quitting the app or by
   signing out, leaves the Chrome your agents use open, with its tabs, and the next start picks it up
   again. Quit that Chrome yourself when you don't need it.
-- On Windows, the computer connects as a remote: a worker with a workspace runs in WSL2. The app
-  runs its worker and browser there in a console without a window, and stops them as Ctrl+C does in
-  a terminal.
+- On Windows, the computer connects as a remote, and the app calls it one (**Start remote on this
+  computer**): agents run commands on it, and a worker with a workspace runs in WSL2. The app runs
+  its remote and browser there in a console without a window, and stops them as Ctrl+C does in a
+  terminal. Otti Connect doesn't run on Windows yet: run it in WSL.
 
 Each client's output is in the app's logs folder and in Settings → This computer. To make the app use
 its own Bun and Node.js even when the computer has them, start it with `OTTI_DESKTOP_OWN_RUNTIMES=1`.
@@ -329,6 +330,10 @@ If Bun skipped Electron's download during `bun install`, `bun run dev` downloads
 `node node_modules/electron/install.js`. `bun run icons` regenerates the icons in `assets/` from
 the mark (it needs `@napi-rs/canvas`).
 
+On Windows, a run from source has an app ID of its own, and Electron adds a Start menu shortcut named
+Electron for it, which you can delete. A Windows package you build has the releases' app ID: once it
+has run, the Start menu's Otti Desktop opens that copy, until the installed app starts again.
+
 A development build can set up and run macOS VMs with an `otti-macos-vm` other than the release, and away from this
 Mac's own VMs: `OTTI_DESKTOP_MACOS_VM_CLI` names a program that stands in for `otti-macos-vm` (a `.js`, `.cjs` or `.mjs` file runs
 with Node.js), `OTTI_DESKTOP_MACOS_VM_STATE_ROOT` a folder for the VMs (its `--state-root`), and
@@ -340,9 +345,8 @@ that `otti`, `otti-worker` and `otti-browser` use, so all of them share one sign
 package, installed from Octomerge's npm registry (`https://npm.octomerge.dev`, as `.npmrc` says), and
 its source is `packages/r5d-api` in [octomergehq/otti](https://github.com/octomergehq/otti).
 
-Packages land in `release/` as `otti-desktop-<version>-<os>-<arch>.<ext>`. Build each platform's
-packages on that platform: a Windows package built on macOS or Linux without Wine keeps
-Electron's icon and version information in its executable, and macOS packages need a Mac.
+Packages land in `release/` as `otti-desktop-<version>-<os>-<arch>.<ext>`. macOS packages need a Mac,
+and the Windows installer needs Windows or Wine; the Windows `.zip` builds anywhere.
 
 The layout:
 
@@ -442,17 +446,19 @@ source update from a feed on your own computer, for testing.
   Downloads folder.
 - A server can't start software on this computer by itself: the first time it starts a client, the
   app asks in a native dialog (again when its registry or packages change), and Settings can
-  withdraw it. Installs download each package from the registry's own origin, check its SHA-512
-  against what the server states (the working packages also against the release's source revision)
-  and run no package scripts, except a rebuild of the worker's terminal library when its prebuilt
-  binary doesn't load on the computer. The front doors' digests are what the server reads from its registry,
-  so they are as trustworthy as that registry, as with any npm install of them. `otti-macos-vm` installs the same way,
-  with the same permission; its digests are the registry's own.
+  withdraw it. When you cancel, nothing changes, and only a click of yours asks again: a page can't
+  bring the dialog up again by itself. Installs download each package from the registry's own
+  origin, check its SHA-512 against what the server states (the working packages also against the
+  release's source revision) and run no package scripts, except a rebuild of the worker's terminal
+  library when its prebuilt binary doesn't load on the computer. The front doors' digests are what
+  the server reads from its registry, so they are as trustworthy as that registry, as with any npm
+  install of them. `otti-macos-vm` installs the same way, with the same permission; its digests are
+  the registry's own.
 - The web app can't set up a macOS VM: it opens the app's setup window, and only you press Start there. It can ask to
   start and stop the VMs the app lists, and the app asks you in its own dialog before it deletes a VM, turns one off, or
   starts or stops one that is set up for another server. The web app learns that a VM belongs to another server, never
-  to which, and neither passwords nor the VMs' folders. A server's page can bring up the question whether it may install
-  `otti-macos-vm` three times; then your refusal stands until you open the app again.
+  to which, and neither passwords nor the VMs' folders. Once you cancel the question whether it may install
+  `otti-macos-vm`, only a click of yours asks again.
 - The macOS VM's setup window is the app's own page, in a session of its own that reaches no network. Its preload
   exposes only the setup's few calls (`src/preload/setup.ts`), never the bridge, and the main process answers them
   only for that window's page. The app asks for the VM worker's sign-in to be approved only after the server confirms

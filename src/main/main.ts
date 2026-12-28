@@ -17,7 +17,7 @@ import {
   type UpdateStatus,
 } from "../shared/bridge";
 import { AccountService } from "./auth";
-import { APP_SCHEME, appPath, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
+import { APP_SCHEME, appPath, appUserModelId, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
 import { ComputerAwake } from "./computer-awake";
 import { ChangeFeed, type NeedsYouSession } from "./feed";
 import { describeError, normalizeServerOrigin } from "./http";
@@ -35,6 +35,7 @@ import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./s
 import { hostOf, type ServerChoice } from "./server-menu";
 import { MAX_SERVERS, settings, updateSettings } from "./settings";
 import { Supervisor } from "./supervisor";
+import { OWN_WORKER } from "./this-computer";
 import { AppTray, assetsDirectory, type TrayServer } from "./tray";
 import { parseUiHostSource, UiHost } from "./ui-host";
 import { installUiSession } from "./ui-session";
@@ -115,7 +116,7 @@ async function main() {
     });
     notifications.show({
       title: "Otti Desktop is still running",
-      body: "It stays in the tray (menu bar on macOS) so your worker, browser and notifications keep going. Quit it from the tray's menu.",
+      body: `It stays in the tray (menu bar on macOS) so your ${OWN_WORKER}, browser and notifications keep going. Quit it from the tray's menu.`,
       click: { link: SHOW_LINK },
     });
   });
@@ -351,7 +352,7 @@ async function main() {
     const host = hostOf(origin);
     const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
     const detailFor = (setupStops: boolean) =>
-      `The app stops the worker, browser and Otti Connect it runs for ${host}, ${setupStops ? "the macOS VM setup it runs for it, " : ""}and its notifications. You stay signed in there: otti, otti-worker and otti-browser on this computer keep the sign-in. To use ${host} here again, choose Server → Other Server….`;
+      `The app stops the ${OWN_WORKER}, browser and Otti Connect it runs for ${host}, ${setupStops ? "the macOS VM setup it runs for it, " : ""}and its notifications. You stay signed in there: otti, otti-worker and otti-browser on this computer keep the sign-in. To use ${host} here again, choose Server → Other Server….`;
     const options = {
       type: "question" as const,
       buttons: ["Remove", "Cancel"],
@@ -769,9 +770,9 @@ async function main() {
           message: "Sign out on this computer?",
           detail: `${
             account.isApiKey(origin)
-              ? `This computer forgets its API key for ${new URL(origin).host}, and otti, otti-worker and otti-browser here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere. The worker and browser the app started for it stop.`
-              : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and otti, otti-worker and otti-browser on this computer, which share it, are signed out too. The worker and browser the app started for it stop.`
-          }${setupRunsFor(origin) ? " So does the macOS VM setup the app runs for it." : ""}`,
+              ? `This computer forgets its API key for ${new URL(origin).host}, and otti, otti-worker and otti-browser here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere. The app also stops the ${OWN_WORKER} and browser it runs for that server.`
+              : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and otti, otti-worker and otti-browser on this computer, which share it, are signed out too. The app also stops the ${OWN_WORKER} and browser it runs for that server.`
+          }${setupRunsFor(origin) ? " The macOS VM setup it runs for that server stops too." : ""}`,
         };
         const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
         if (answer.response !== 0) return visibleAccount(account.account());
@@ -789,7 +790,8 @@ async function main() {
     },
     // The shown server's clients. The statuses, and a new look at this computer's workers (an event follows).
     clients: () => shownRuntime().supervisor.statusesChecked(),
-    startClient: async (kind: LocalClientKind, options?: { label?: string }) => {
+    // `clicked` is the preload's word: a click or key press of the person's asked for it.
+    startClient: async (kind: LocalClientKind, options: { label?: string } | undefined, clicked: boolean) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
       const supervisor = shownRuntime().supervisor;
       const start = options && typeof options === "object" && typeof options.label === "string" ? { label: options.label } : {};
@@ -797,16 +799,16 @@ async function main() {
       const refused = await supervisor.refusal(kind, start);
       if (refused) return refused;
       // Answers at once ("installing", or why it can't start); "clients" events follow the rest.
-      supervisor.start(kind, start, false, kind === "worker").catch((error) => log.error(`Starting the ${kind} failed:`, error));
+      supervisor.start(kind, start, clicked === true, kind === "worker").catch((error) => log.error(`Starting the ${kind} failed:`, error));
       return supervisor.status(kind);
     },
     stopClient: (kind: LocalClientKind) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
       return shownRuntime().supervisor.stop(kind);
     },
-    setClientAutoStart: (kind: LocalClientKind, autoStart: boolean) => {
+    setClientAutoStart: (kind: LocalClientKind, autoStart: boolean, clicked: boolean) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
-      return shownRuntime().supervisor.setAutoStart(kind, autoStart === true);
+      return shownRuntime().supervisor.setAutoStart(kind, autoStart === true, clicked === true);
     },
     clientLog: (kind: LocalClientKind) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
@@ -831,19 +833,19 @@ async function main() {
     // This Mac's macOS VMs. A VM the page names is one the app listed (macos-vms.ts), and the page starts no setup: it
     // opens the app's own window, where the person does.
     macosVms: () => requireMacosVms().checked(),
-    startMacosVm: async (name: string) => {
+    startMacosVm: async (name: string, clicked: boolean) => {
       const vms = requireMacosVms();
-      await vms.start(String(name));
+      await vms.start(String(name), clicked === true);
       return vms.view();
     },
-    stopMacosVm: async (name: string, options?: { turnOff?: boolean }) => {
+    stopMacosVm: async (name: string, options: { turnOff?: boolean } | undefined, clicked: boolean) => {
       const vms = requireMacosVms();
-      await vms.stop(String(name), options?.turnOff === true);
+      await vms.stop(String(name), options?.turnOff === true, clicked === true);
       return vms.view();
     },
-    deleteMacosVm: async (name: string) => {
+    deleteMacosVm: async (name: string, clicked: boolean) => {
       const vms = requireMacosVms();
-      await vms.delete(String(name));
+      await vms.delete(String(name), clicked === true);
       return vms.view();
     },
     openMacosVmSetup: (name?: string) => {
@@ -1042,7 +1044,7 @@ async function main() {
     void openLink(url, "system");
   });
   if (app.isPackaged) app.setAsDefaultProtocolClient(APP_SCHEME);
-  if (process.platform === "win32") app.setAppUserModelId("dev.octomerge.desktop");
+  if (process.platform === "win32") app.setAppUserModelId(appUserModelId());
 
   /** Every server's clients that the app started stop (quitting, or restarting to update). */
   async function stopAllClients(): Promise<void> {

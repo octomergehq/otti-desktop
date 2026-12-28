@@ -1,9 +1,8 @@
 /**
  * `bun run dist:<platform>`: builds the app, then packages it with electron-builder into release/.
  *
- * Windows packages built on macOS or Linux without Wine skip editing the executable's icon and
- * version information (which needs Wine); build on Windows for a finished executable. macOS
- * packages need a Mac (dmg).
+ * On macOS or Linux without Wine, Windows gets its zip only: the installer needs Windows or Wine.
+ * macOS packages need a Mac (dmg).
  *
  * Official builds (OTTI_DESKTOP_BUILD=official) also lock Electron's fuses, name the stable update
  * channel (electron-builder then writes the update files: latest*.yml, and app-update.yml in the
@@ -54,7 +53,7 @@ const testFeed = official ? "" : (process.env.OTTI_DESKTOP_UPDATE_TEST_FEED?.tri
 
 const hasWine = spawnSync(process.platform === "win32" ? "where" : "which", ["wine"], { stdio: "ignore" }).status === 0;
 const crossWindows = platform === "win" && process.platform !== "win32" && !hasWine;
-if (crossWindows) console.warn("No Wine here: building the Windows zip only (the installer needs Windows or Wine), and its executable keeps Electron's icon and version information. Build on Windows for the finished packages.");
+if (crossWindows) console.warn("No Wine here: building the Windows zip only (the installer needs Windows or Wine).");
 
 run(process.execPath, [path.join(root, "build.ts")]);
 // electron-builder runs on Node; without Node, Bun runs it.
@@ -153,6 +152,5 @@ run(node, [
   // electron-builder uploads nothing: releases are published by the release process.
   "--publish",
   "never",
-  ...(crossWindows ? ["-c.win.signAndEditExecutable=false"] : []),
   ...options,
 ]);

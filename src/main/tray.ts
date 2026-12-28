@@ -4,6 +4,7 @@ import type { LocalClientKind, LocalClientStatus } from "../shared/bridge";
 import { appPath } from "./build-info";
 import type { NeedsYou } from "./feed";
 import { hostOf, serverLabel, serverMenuItems, type ServerChoice, type ServerMenuActions } from "./server-menu";
+import { OWN_WORKER } from "./this-computer";
 
 export interface TrayActions extends ServerMenuActions {
   startClient(origin: string, kind: LocalClientKind): void;
@@ -116,13 +117,15 @@ export class AppTray {
     this.render();
   }
 
-  private clientItems(server: TrayServer | null, kind: "worker" | "browser", title: string): MenuItemConstructorOptions[] {
+  private clientItems(server: TrayServer | null, kind: "worker" | "browser"): MenuItemConstructorOptions[] {
+    const name = kind === "worker" ? OWN_WORKER : "browser";
+    const title = name.charAt(0).toUpperCase() + name.slice(1);
     const status = server?.clients.find((client) => client.kind === kind);
     const state = status?.state ?? "not-installed";
     // Another process, started outside the app, holds the app's worker's state: the app neither starts a second copy
     // nor stops it.
     if (state === "external")
-      return [{ label: `${status?.label ? `${title} ${status.label}` : `A ${title.toLowerCase()}`} runs on this computer (started outside the app)`, enabled: false }];
+      return [{ label: `${status?.label ? `${title} ${status.label}` : `A ${name}`} runs on this computer (started outside the app)`, enabled: false }];
     // A client whose process is up can be stopped, also while its start fails and its life vest retries.
     const running = state === "running" || state === "starting" || state === "installing" || (status?.pid ?? null) !== null;
     const words = state === "stopped" && status?.stoppedFromAccount ? STOPPED_FROM_ACCOUNT_WORDS[status.stoppedFromAccount] : STATE_WORDS[state];
@@ -130,9 +133,9 @@ export class AppTray {
     return [
       { label, enabled: false },
       running
-        ? { label: `Stop ${title.toLowerCase()}`, click: () => server && this.actions.stopClient(server.origin, kind) }
+        ? { label: `Stop ${name}`, click: () => server && this.actions.stopClient(server.origin, kind) }
         : {
-            label: `Start ${title.toLowerCase()}`,
+            label: `Start ${name}`,
             enabled: !!server?.signedIn && state !== "stopping" && state !== "unavailable",
             click: () => server && this.actions.startClient(server.origin, kind),
           },
@@ -159,8 +162,8 @@ export class AppTray {
       submenu: [
         { label: `Show ${host}`, click: () => this.actions.switchServer(server.origin) },
         { type: "separator" },
-        ...this.clientItems(server, "worker", "Worker"),
-        ...this.clientItems(server, "browser", "Browser"),
+        ...this.clientItems(server, "worker"),
+        ...this.clientItems(server, "browser"),
         { type: "separator" },
         this.needsYouItem(server),
       ],
@@ -180,8 +183,8 @@ export class AppTray {
     const template: MenuItemConstructorOptions[] = [
       // With other servers below it, the first part names the server the window shows.
       ...(shown && others.length ? [{ label: serverLabel(shown), enabled: false }] : []),
-      ...this.clientItems(shown, "worker", "Worker"),
-      ...this.clientItems(shown, "browser", "Browser"),
+      ...this.clientItems(shown, "worker"),
+      ...this.clientItems(shown, "browser"),
       ...(keptAwake ? [{ label: "Keeping this computer awake", enabled: false }] : []),
       { type: "separator" },
       this.needsYouItem(shown),

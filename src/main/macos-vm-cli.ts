@@ -28,8 +28,6 @@ export const FIRST_CONTROL_RELEASE = "0.0.203";
 /** How often a VM's start looks for a newer release, and how long it waits for the answer. */
 const UPDATE_CHECK_MS = 6 * 60 * 60_000;
 const UPDATE_WAIT_MS = 5_000;
-/** How often a server's page may have the person asked, in one run of the app, before a refusal stands. */
-const PAGE_ASKS = 3;
 
 /** Whether this computer can run macOS VMs: a Mac with Apple silicon. */
 export function macosVmSupported(): boolean {
@@ -107,6 +105,14 @@ export interface RunHandlers {
   long?: boolean;
 }
 
+/** The person doesn't allow otti-macos-vm on this computer. `asked`: they said so just now, in the dialog. Otherwise they
+ * did before in this run of the app, and nothing they clicked asked again. */
+export class InstallDeclined extends Error {
+  constructor(readonly asked: boolean) {
+    super("Not allowed on this computer. Try again to be asked again.");
+  }
+}
+
 export interface GetOptions {
   /** The oldest release that can do it. */
   minimum: string;
@@ -117,9 +123,9 @@ export interface GetOptions {
   explains: string;
   /** Whether to look for a newer release first: always, at most every few hours, or only when none here will do. */
   update: "always" | "sometimes" | "never";
-  /** A server's page asked for it: after a few refusals the person isn't asked again until the app starts again, so that
-   * a page can't ask over and over. */
-  fromPage: boolean;
+  /** A click of the person's asked for it. Once they declined, only that asks again, so that a server's page can't ask
+   * over and over. */
+  clicked: boolean;
   confirm: (message: string, detail: string) => Promise<boolean>;
   progress: (message: string) => void;
   log: RotatingLog;
@@ -158,8 +164,8 @@ export class MacosVmCli {
   private readonly users = new Set<{ prefix: string; long: boolean; ended: Promise<unknown> }>();
   /** While a server's otti-macos-vm is replaced, its commands wait. */
   private readonly replacing = new Map<string, Promise<void>>();
-  /** How often the person refused each server in this run of the app. */
-  private readonly refusals = new Map<string, number>();
+  /** The servers the person declined in this run of the app. */
+  private readonly declined = new Set<string>();
   private readonly checkedAt = new Map<string, number>();
   private node: NodeRuntime | null = null;
 
@@ -254,7 +260,7 @@ export class MacosVmCli {
     if (setupRuns()) throw new Error("otti-macos-vm is setting up a macOS VM. Try again once it's done.");
     const allowed = await this.consent(origin, registry, options);
     if (options.stopped()) return null;
-    if (!allowed) throw new Error(`Not allowed on this computer. ${!options.fromPage ? "Try Again asks again." : this.asksPage(origin) ? "Try again to be asked again." : "Open Otti Desktop again to be asked again."}`);
+    if (allowed !== true) throw new InstallDeclined(allowed === false);
     const node = await ensureNodeRuntime(options.progress);
     if (options.stopped()) return null;
     options.progress(`Installing otti-macos-vm ${version}…`);
@@ -311,24 +317,20 @@ export class MacosVmCli {
   }
 
   /** Whether the person allows the server to install and run otti-macos-vm here from its registry: asked in a native
-   * dialog the first time, and again when the registry changes, as for the clients. Settings can withdraw it. */
-  private async consent(origin: string, registry: string, options: GetOptions): Promise<boolean> {
+   * dialog the first time, and again when the registry changes, as for the clients. Settings can withdraw it. Null: they
+   * declined before, and weren't asked again (`GetOptions.clicked`). */
+  private async consent(origin: string, registry: string, options: GetOptions): Promise<boolean | null> {
     if (consentCovers(origin, registry, [MACOS_VM_PACKAGE])) return true;
-    if (options.fromPage && !this.asksPage(origin)) return false;
+    if (!options.clicked && this.declined.has(origin)) return null;
     const allowed = await options.confirm(
       "Install otti-macos-vm on this computer?",
       `${options.purpose}, Otti Desktop installs otti-macos-vm from ${hostOf(origin)}'s registry and runs it here. ${options.explains}\n\nServer: ${origin}\nPackages: ${MACOS_VM_PACKAGE}\nFrom: ${registry}\n\nYou can withdraw this in Settings.`,
     );
     if (allowed) {
-      this.refusals.delete(origin);
+      this.declined.delete(origin);
       rememberConsent(origin, registry, [MACOS_VM_PACKAGE]);
-    } else if (!options.stopped()) this.refusals.set(origin, (this.refusals.get(origin) ?? 0) + 1);
+    } else if (!options.stopped()) this.declined.add(origin);
     return allowed;
-  }
-
-  /** Whether a request of the server's page may still bring up the dialog. */
-  private asksPage(origin: string): boolean {
-    return (this.refusals.get(origin) ?? 0) < PAGE_ASKS;
   }
 
   /** Runs otti-macos-vm with `args` in a process group of its own (a stop reaches what it starts), passing on each JSON

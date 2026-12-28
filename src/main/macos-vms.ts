@@ -5,7 +5,7 @@ import type { MacosVm, MacosVmAction, MacosVms as MacosVmsView } from "../shared
 import { describeError } from "./http";
 import { log, RotatingLog } from "./log";
 import type { MacosVmSetup } from "./macos-vm";
-import { FIRST_CONTROL_RELEASE, hostOf, lastWords, sameOrigin, type Cli, type CliEvent, type MacosVmCli } from "./macos-vm-cli";
+import { FIRST_CONTROL_RELEASE, hostOf, InstallDeclined, lastWords, sameOrigin, type Cli, type CliEvent, type MacosVmCli } from "./macos-vm-cli";
 import { vmsInFolder, type StoredVm } from "./macos-vm-storage";
 import { endVmSignIn, findVmAccount, removeVmWorker, type VmAccount } from "./macos-vm-worker";
 
@@ -218,18 +218,18 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
     await this.read();
   }
 
-  // What the page asks for
+  // What the page asks for. `clicked`: a click of the person's asked for it (`GetOptions.clicked`).
 
-  async start(name: string): Promise<void> {
+  async start(name: string, clicked: boolean): Promise<void> {
     const vm = this.pick(name);
     if (!(await this.allowedElsewhere(vm, "start"))) return;
     await this.act(vm, "start", async (origin, say) => {
-      const cli = await this.control(origin, vm, "start", say);
+      const cli = await this.control(origin, vm, "start", say, clicked);
       await this.command(cli, ["start", vm.name, "--detach"], say, 10 * 60_000);
     });
   }
 
-  async stop(name: string, turnOff: boolean): Promise<void> {
+  async stop(name: string, turnOff: boolean, clicked: boolean): Promise<void> {
     const vm = this.pick(name);
     if (turnOff) {
       const answer = await this.askOnce(vm, {
@@ -240,7 +240,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
       if (answer?.response !== 0) return;
     } else if (!(await this.allowedElsewhere(vm, "stop"))) return;
     await this.act(vm, "stop", async (origin, say) => {
-      const cli = await this.control(origin, vm, "stop", say);
+      const cli = await this.control(origin, vm, "stop", say, clicked);
       say(turnOff ? "Turning it off…" : "Shutting macOS down…");
       await this.shutDown(cli, vm, turnOff ? "force" : STOP_SECONDS, say);
     });
@@ -248,12 +248,12 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
 
   /** Asks how to delete the VM, then does: its worker leaves the account first, while it can still publish what it has,
    * then macOS shuts down, then the VM goes. */
-  async delete(name: string): Promise<void> {
+  async delete(name: string, clicked: boolean): Promise<void> {
     const vm = this.pick(name);
     const choice = await this.askDelete(vm);
     if (!choice) return;
     await this.act(vm, "delete", async (origin, say) => {
-      const cli = await this.control(origin, vm, "delete", say);
+      const cli = await this.control(origin, vm, "delete", say, clicked);
       // It may have started or stopped while the dialog was open.
       const runs = () => RUNNING_STATES.has(this.vms.find((item) => item.name === vm.name)?.state ?? "stopped");
       await this.refresh();
@@ -324,7 +324,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
       try {
         await run(origin, say);
       } catch (error) {
-        if (error instanceof Cancelled) return;
+        if (error instanceof Cancelled || (error instanceof InstallDeclined && error.asked)) return;
         const message = describeError(error);
         log.warn(`Can't ${action} the macOS VM ${vm.name}:`, message);
         this.vmsLog.write(`${new Date().toISOString()} [otti-desktop] ${action} ${vm.name} failed: ${message}\n`);
@@ -345,14 +345,14 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
   }
 
   /** otti-macos-vm for an action on `vm`, from the shown server: a start also looks for a newer one now and then. */
-  private async control(origin: string, vm: StoredVm, action: MacosVmAction, say: (message: string) => void): Promise<Cli> {
+  private async control(origin: string, vm: StoredVm, action: MacosVmAction, say: (message: string) => void, clicked: boolean): Promise<Cli> {
     const cli = await this.cli.get(origin, {
       minimum: FIRST_CONTROL_RELEASE,
       does: "starts and stops VMs for Otti Desktop",
       purpose: `To ${action} the macOS VM ${vm.name}`,
       explains: "It runs this Mac's macOS VMs.",
       update: action === "start" ? "sometimes" : "never",
-      fromPage: true,
+      clicked,
       confirm: async (message, detail) => (await this.ask({ type: "question", buttons: ["Allow", "Cancel"], message, detail })).response === 0,
       progress: say,
       log: this.vmsLog,

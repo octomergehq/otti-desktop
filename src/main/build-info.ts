@@ -48,6 +48,16 @@ export function appVersion(): string {
   return isDevelopment ? "0.0.0-development" : app.getVersion();
 }
 
+/**
+ * The app's ID on Windows (AppUserModelID). The taskbar, the Start menu and notifications show the name and icon of the
+ * Start menu shortcut that has it: the installer's (electron-builder.yml's appId). Electron makes one too, named after
+ * the program that runs: "Electron" for a run from source, which therefore has an ID of its own. With the installed
+ * app's, Windows would show the installed app as "Electron", with a blank icon once that Electron is deleted.
+ */
+export function appUserModelId(): string {
+  return app.isPackaged ? "dev.octomerge.desktop" : "dev.octomerge.desktop.source";
+}
+
 /** A path inside the app: the package folder when run from source, the app archive when packaged. */
 export function appPath(...segments: string[]): string {
   return path.join(app.getAppPath(), ...segments);

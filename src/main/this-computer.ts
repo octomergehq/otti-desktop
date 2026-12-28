@@ -52,6 +52,10 @@ export interface ThisComputersWorker {
 
 const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
 
+/** What the app calls its own worker, as the server's lists do: on Windows it is a remote, which holds no workspace (a
+ * worker with one runs in WSL there). */
+export const OWN_WORKER = process.platform === "win32" ? "remote" : "worker";
+
 /** A label the server accepts (letters, digits, `_`, `.` and `-`, at most 63 characters) for something of this
  * computer: its name followed by `-<suffix>`, such as `studio-mac-desktop` for the app's own worker and
  * `studio-mac-vm` for the worker of the macOS VM the app sets up; `fallback` when the computer has no usable name. */
