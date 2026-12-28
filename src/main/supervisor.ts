@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { app } from "electron";
+import { CONNECT_NAME } from "../shared/app-name";
 import type { ClientStartOptions, LocalClientKind, LocalClientState, LocalClientStatus, StoppedFromAccount } from "../shared/bridge";
 import { appPath } from "./build-info";
 import { clientEnd, failureText, failureWords, stoppedFromAccountIn } from "./client-exit";
@@ -71,10 +72,10 @@ function heldReason(held: HeldWorker, waiting = false): string {
   return `Another process (PID ${held.pid}) runs the app's ${OWN_WORKER} with its state folder, so the app doesn't start a second copy. ${waiting ? `The app starts the ${OWN_WORKER} once that process stops.` : `Start ${OWN_WORKER} comes back once that process stops.`}`;
 }
 
-/** Why `kind` can't run on this computer, whatever release the server offers; null for a client that can. Otti Connect
+/** Why `kind` can't run on this computer, whatever release the server offers; null for a client that can. Octomerge Connect
  * refuses to start on Windows. */
 function unsupportedHere(kind: LocalClientKind): string | null {
-  return kind === "connect" && process.platform === "win32" ? "Otti Connect doesn't run on Windows yet. Run it in WSL." : null;
+  return kind === "connect" && process.platform === "win32" ? `${CONNECT_NAME} doesn't run on Windows yet. Run it in WSL.` : null;
 }
 
 /** What the remote's card says while agents' commands run in PowerShell, for want of Git Bash. */
@@ -105,7 +106,7 @@ interface RunningRecord {
   pid: number;
   startedAt: string;
   label: string | null;
-  /** Otti Connect's: the folder it keeps its sign-in in (null or absent: Otti Connect's own). */
+  /** Octomerge Connect's: the folder it keeps its sign-in in (null or absent: its own). */
   folder?: string | null;
 }
 
@@ -166,7 +167,7 @@ interface ClientProcess {
   startedTimer: NodeJS.Timeout | null;
   stopTimers: NodeJS.Timeout[];
   exited: Promise<void> | null;
-  /** Otti Connect's: the folder it keeps its sign-in in while it runs (null: Otti Connect's own, `~/.otti-connect`). */
+  /** Octomerge Connect's: the folder it keeps its sign-in in while it runs (null: its own, `~/.otti-connect`). */
   folder: string | null;
 }
 
@@ -185,7 +186,7 @@ function serverKey(origin: string): string {
 
 /**
  * Runs this computer's clients for one server: installs the front doors (@octomerge/otti-worker
- * with @octomerge/otti, @octomerge/otti-browser, and Otti Connect) at the server's target release
+ * with @octomerge/otti, @octomerge/otti-browser, and Octomerge Connect) at the server's target release
  * into the app's own folder, and starts them with the app's executable acting as Node, as their
  * bins expect; on Windows as a terminal does (`client-console.ts`). The worker keeps
  * its state in a root of its own (`appWorkerRoot`), apart from any worker started with
@@ -194,7 +195,7 @@ function serverKey(origin: string): string {
  *
  * The app keeps one supervisor for each server it keeps, so each server's clients run whichever
  * server the window shows. Everything they keep is the server's own: the installs and logs, the
- * worker's and the browser's state, and Otti Connect's sign-in (`connectFolder`).
+ * worker's and the browser's state, and Octomerge Connect's sign-in (`connectFolder`).
  */
 export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }> {
   private readonly processes = new Map<LocalClientKind, ClientProcess>();
@@ -228,7 +229,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    * found the client an earlier run of the app started still running, or another process holding the worker's
    * state. Such a client from an earlier run stops by itself at its next line of output, which no longer reaches the
    * app; the app then starts its own (`startWhenFree`), never a second one beside it. A start or a stop of the
-   * person's, a sign-out and switching off "Start with Otti Desktop" forget it.
+   * person's, a sign-out and switching off "Start with the app" forget it.
    */
   private readonly waitingToStart = new Set<LocalClientKind>();
   /** The clients `startWhenFree` waits for now. */
@@ -245,7 +246,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     private readonly loadRelease: (origin: string, token: string) => Promise<ClientRelease | null>,
     /** Asks the person in a native dialog; resolves with their answer. */
     private readonly confirm: (message: string, detail: string) => Promise<boolean>,
-    /** Where another server's Otti Connect keeps its sign-in now, if one runs (`connectFolder`). */
+    /** Where another server's Octomerge Connect keeps its sign-in now, if one runs (`connectFolder`). */
     private readonly connectFoldersInUse: () => Array<string | null>,
   ) {
     super();
@@ -308,7 +309,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       child.once("error", () => resolve(""));
       child.once("exit", () => resolve(output));
     });
-    // The worker's and browser's launcher, or a client run from the app's own client folders (Otti Connect on Node.js).
+    // The worker's and browser's launcher, or a client run from the app's own client folders (Octomerge Connect on Node.js).
     return command.includes("client-host.cjs") || command.includes(path.join(app.getPath("userData"), "clients"));
   }
 
@@ -556,7 +557,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     const open = this.asking.get(kind);
     if (open) return open;
     if (this.declined.has(`${origin}\u0000${kind}`)) return null;
-    const names = { worker: "otti-worker", browser: "otti-browser", connect: "Otti Connect" } as const;
+    const names = { worker: `the ${OWN_WORKER}`, browser: "the browser client", connect: CONNECT_NAME };
     const what = {
       worker: "It will run commands and open terminals for your agents on this computer.",
       browser: "It will run a Chrome that your agents control on this computer.",
@@ -565,7 +566,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     const answer = this.confirm(
       // A short heading: Windows cuts a long one off, and a server's host name can be long. The details name the server.
       `Install ${names[kind]} on this computer?`,
-      `${new URL(origin).host} asks to install and run ${names[kind]} here. ${what[kind]}\n\nServer: ${origin}\nPackages: ${packages.join(", ")}\nFrom: ${release.registry}\n\nYou can withdraw this in Settings.`,
+      `${new URL(origin).host} asks to install and run it here. ${what[kind]}\n\nServer: ${origin}\nPackages: ${packages.join(", ")}\nFrom: ${release.registry}\n\nYou can withdraw this in Settings.`,
     )
       .then((allowed) => {
         if (allowed) rememberConsent(origin, release.registry, packages);
@@ -614,7 +615,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    */
   private async install(kind: LocalClientKind, release: ClientRelease, runtime: BunRuntime, systemOrOwnNode: NodeRuntime): Promise<void> {
     const wanted = this.wantedPackages(kind, release);
-    if (!wanted.length) throw new Error(kind === "connect" ? "This server offers no Otti Connect." : "This server names no client release.");
+    if (!wanted.length) throw new Error(kind === "connect" ? `This server offers no ${CONNECT_NAME}.` : "This server names no client release.");
     if (wanted.every(({ name, version }) => this.installedVersion(kind, name) === version)) return;
     const processLog = this.processes.get(kind)!.log;
     const log = (text: string) => processLog.write(text.endsWith("\n") ? text : `${text}\n`);
@@ -896,7 +897,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         return this.status(kind);
       }
       runtime = await ensureRuntime(progress);
-      // npm installs the verified packages; the worker's keeper opens terminals with Node.js, Otti Connect's agents need
+      // npm installs the verified packages; the worker's keeper opens terminals with Node.js, Octomerge Connect's agents need
       // it, and on Windows the browser's launcher runs on it (`spawnClient`).
       const nodeRuntime = await ensureNodeRuntime(progress);
       node = kind === "browser" && process.platform !== "win32" ? null : nodeRuntime;
@@ -907,7 +908,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         await install;
       } else progress(`${origin} is out of reach: starting the installed ${installedBefore}.`);
       const name = this.packageOf(kind, release);
-      if (!name) throw new Error("This server offers no Otti Connect.");
+      if (!name) throw new Error(`This server offers no ${CONNECT_NAME}.`);
       bin = this.binOf(kind, name);
       this.set(kind, { version: this.installedVersion(kind, name) });
     } catch (error) {
@@ -952,10 +953,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   /**
-   * Where the server's Otti Connect keeps its sign-in: Otti Connect's own folder (`~/.otti-connect`, null here), as
-   * when it is started by hand, unless that folder holds another server's sign-in or another server's Otti Connect
+   * Where the server's Octomerge Connect keeps its sign-in: its own folder (`~/.otti-connect`, null here), as
+   * when it is started by hand, unless that folder holds another server's sign-in or another server's Octomerge Connect
    * runs with it now. Then a folder of the app's own for this server (`~/.local/share/otti-desktop/connect/<host>`),
-   * with its agents in it: one Otti Connect runs per folder, and one that starts removes the agent versions its folder
+   * with its agents in it: one Octomerge Connect runs per folder, and one that starts removes the agent versions its folder
    * no longer needs. A server whose sign-in is in the app's folder already keeps it.
    */
   private connectFolder(): string | null {
@@ -975,7 +976,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return this.connectFoldersInUse().includes(null) ? own : null;
   }
 
-  /** The folder the server's Otti Connect runs with (null: Otti Connect's own), or undefined while it doesn't run. */
+  /** The folder the server's Octomerge Connect runs with (null: its own), or undefined while it doesn't run. */
   connectFolderInUse(): string | null | undefined {
     const entry = this.processes.get("connect")!;
     return entry.child || entry.adoptedPid ? entry.folder : undefined;
@@ -989,7 +990,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
 
   private spawnClient(kind: LocalClientKind, bin: string, args: string[], runtime: BunRuntime, node: NodeRuntime | null, label: string | null, warning: string | null) {
     const process_ = this.processes.get(kind)!;
-    // Otti Connect is a Node program that starts copies of itself with its own executable: it runs on
+    // Octomerge Connect is a Node program that starts copies of itself with its own executable: it runs on
     // Node.js itself. The worker's and the browser's launchers start Bun, so the app's executable acting
     // as Node runs them (client-host.cjs removes that setting before the launcher starts the client).
     // On Windows they run as in a terminal instead: on Node.js, each in a console of its own, without
@@ -1017,7 +1018,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         windowsHide: true,
       });
     } catch (error) {
-      this.set(kind, { state: "failed", lastError: `Can't start ${{ worker: `the ${OWN_WORKER}`, browser: "the browser", connect: "Otti Connect" }[kind]}: ${describeError(error)}` });
+      this.set(kind, { state: "failed", lastError: `Can't start ${{ worker: `the ${OWN_WORKER}`, browser: "the browser", connect: CONNECT_NAME }[kind]}: ${describeError(error)}` });
       return;
     }
     process_.child = child;

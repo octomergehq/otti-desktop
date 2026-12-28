@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { app } from "electron";
 import { AppImageUpdater, MacUpdater, NsisUpdater, type AppUpdater, type ProgressInfo, type UpdateInfo } from "electron-updater";
+import { APP_NAME } from "../shared/app-name";
 import type { UpdateStatus } from "../shared/bridge";
 import { compareVersions, isLoopbackHttp, isReleaseVersion, parseReleaseManifest, RELEASE_MANIFEST, RELEASES_BASE, releaseDownload, releaseFileUrl, type InstallKind } from "../shared/releases";
 import { appVersion, isOfficial, UPDATE_FEED, UPDATE_RELEASES_BASE } from "./build-info";
@@ -240,7 +241,7 @@ async function detectMode(): Promise<Mode> {
   if (process.platform === "darwin") {
     const bundle = path.resolve(process.execPath, "..", "..", "..");
     if (bundle.includes("/AppTranslocation/") || bundle.startsWith("/Volumes/"))
-      return manual("It runs from a disk image or a quarantined folder: move Otti Desktop to Applications, and it updates itself.", "dmg");
+      return manual(`It runs from a disk image or a quarantined folder: move ${APP_NAME} to Applications, and it updates itself.`, "dmg");
     return (await signingTeam(bundle)) ? automatic("dmg") : manual("This copy isn't signed, so it can't update itself.", "dmg");
   }
   if (process.platform === "win32") {

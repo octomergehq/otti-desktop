@@ -17,7 +17,7 @@ export interface DesktopBootstrap {
     release?: { revision: string; version: string; packages: Record<string, string> } | null;
   };
   desktop: {
-    /** The newest Otti Desktop release in the server's release channel, and its package for this computer. */
+    /** The app's newest release in the server's release channel, and its package for this computer. */
     latestAppVersion: string | null;
     downloadUrl: string | null;
   };
@@ -28,7 +28,7 @@ export interface ClientRelease {
   targetVersion: string;
   registry: string;
   packages: Record<LocalClientKind | "cli", string | null>;
-  /** The version to pin Otti Connect to (its releases follow the server's). */
+  /** The version to pin Octomerge Connect to (its releases follow the server's). */
   connectVersion: string | null;
   /** The SHA-512 integrity the server gives for each package (front doors and working packages). */
   integrity: Record<string, string>;

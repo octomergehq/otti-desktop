@@ -1,10 +1,14 @@
 import path from "node:path";
 import { app, Menu, nativeImage, Tray, type MenuItemConstructorOptions, type NativeImage } from "electron";
+import { APP_NAME } from "../shared/app-name";
 import type { LocalClientKind, LocalClientStatus } from "../shared/bridge";
 import { appPath } from "./build-info";
 import type { NeedsYou } from "./feed";
 import { hostOf, serverLabel, serverMenuItems, type ServerChoice, type ServerMenuActions } from "./server-menu";
 import { OWN_WORKER } from "./this-computer";
+
+/** Where the app's icon stays while its window is closed, as people on this system call it. */
+export const TRAY_NAME = process.platform === "darwin" ? "menu bar" : "tray";
 
 export interface TrayActions extends ServerMenuActions {
   startClient(origin: string, kind: LocalClientKind): void;
@@ -95,7 +99,7 @@ export class AppTray {
   create(): void {
     if (this.tray) return;
     this.tray = new Tray(trayImage(false));
-    this.tray.setToolTip("Otti Desktop");
+    this.tray.setToolTip(APP_NAME);
     // Windows and Linux: a click shows the window; the menu is on the right click (and on Linux, always).
     this.tray.on("click", () => {
       if (process.platform !== "darwin") this.actions.showWindow();
@@ -191,7 +195,7 @@ export class AppTray {
       ...(others.length ? [{ type: "separator" as const }, ...others.map((server) => this.otherServer(server))] : []),
       { type: "separator" },
       { label: "New Chat", enabled: !!shown?.signedIn, click: () => this.actions.newChat() },
-      { label: "Open Otti Desktop", click: () => this.actions.showWindow() },
+      { label: `Open ${APP_NAME}`, click: () => this.actions.showWindow() },
       ...(host ? [{ label: `Open ${host} in browser`, click: () => this.actions.openServerInBrowser() }] : []),
       ...(macosVm ? [{ label: macosVm.label, click: () => this.actions.setUpMacosVm() }] : []),
       { label: "Server", submenu: serverMenuItems(this.state.servers, this.actions) },
@@ -200,15 +204,15 @@ export class AppTray {
             { type: "separator" as const },
             update.ready
               ? { label: `Restart to Update (${update.version})`, click: () => this.actions.installUpdate() }
-              : { label: `Download Otti Desktop ${update.version}…`, click: () => this.actions.openUpdate() },
+              : { label: `Download ${APP_NAME} ${update.version}…`, click: () => this.actions.openUpdate() },
           ]
         : []),
       { type: "separator" },
-      { label: "Quit Otti Desktop", click: () => this.actions.quit() },
+      { label: `Quit ${APP_NAME}`, click: () => this.actions.quit() },
     ];
     tray.setContextMenu(Menu.buildFromTemplate(template));
     const count = this.count();
-    tray.setToolTip(count > 0 ? `Otti Desktop — ${count} need${count === 1 ? "s" : ""} you` : "Otti Desktop");
+    tray.setToolTip(count > 0 ? `${APP_NAME} — ${count} need${count === 1 ? "s" : ""} you` : APP_NAME);
     const counted = this.state.badge ? count : 0;
     if (process.platform === "darwin") tray.setTitle(counted > 0 ? String(counted) : "", { fontType: "monospacedDigit" });
     const badge = counted > 0;

@@ -167,7 +167,7 @@ export class UiHost {
   }
 
   private handle(request: IncomingMessage, response: ServerResponse) {
-    if (!this.allowed(request)) return this.refuse(response, 403, "This address answers only Otti Desktop's window.");
+    if (!this.allowed(request)) return this.refuse(response, 403, "This address answers only the app's window.");
     const source = this.source;
     const pathname = new URL(request.url ?? "/", "http://host").pathname;
     if (isApiPath(pathname)) {

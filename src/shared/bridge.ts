@@ -1,5 +1,5 @@
 /**
- * Otti Desktop's bridge: how the UI the window shows reaches the main process. The preload script
+ * The desktop app's bridge: how the UI the window shows reaches the main process. The preload script
  * exposes an object of this shape as `window.otti` with contextBridge, in the main frame only; the
  * page never gets Node, Electron or the account's token.
  *
@@ -243,7 +243,7 @@ export interface ClientStartOptions {
 }
 
 /** Whether this computer is kept awake while agents work on it: `on`, the computer's own setting, which its worker,
- * browser and Otti Connect share, whoever started them; `awakeSince`, since when one of them keeps it awake now (ISO
+ * browser and Octomerge Connect share, whoever started them; `awakeSince`, since when one of them keeps it awake now (ISO
  * 8601), null while none does. */
 export interface KeepAwake {
   on: boolean;

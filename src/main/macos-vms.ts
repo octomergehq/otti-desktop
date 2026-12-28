@@ -270,7 +270,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
         say("Ending its sign-in…");
         await endVmSignIn(choice.account, this.tokenFor(choice.account.server));
       }
-      if (this.quitting.signal.aborted) throw new Error("Otti Desktop quit before the VM was deleted.");
+      if (this.quitting.signal.aborted) throw new Error("The app quit before the VM was deleted.");
       if (runs()) {
         say("Shutting macOS down…");
         try {
@@ -300,7 +300,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
   private pick(name: string): StoredVm {
     const vm = this.vms.find((item) => item.name === name);
     if (!vm) throw new Error("This Mac has no such macOS VM.");
-    if (vm.state === "not moved") throw new Error(`An earlier version of otti-macos-vm runs ${vm.name}: close its window first.`);
+    if (vm.state === "not moved") throw new Error(`An earlier version of the macOS VM tool runs ${vm.name}: close its window first.`);
     if (this.setup.runningVm() === name) throw new Error(`${vm.name} is being set up: the setup window shows how far it is.`);
     return vm;
   }
@@ -348,7 +348,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
   private async control(origin: string, vm: StoredVm, action: MacosVmAction, say: (message: string) => void, clicked: boolean): Promise<Cli> {
     const cli = await this.cli.get(origin, {
       minimum: FIRST_CONTROL_RELEASE,
-      does: "starts and stops VMs for Otti Desktop",
+      does: "starts and stops VMs for the desktop app",
       purpose: `To ${action} the macOS VM ${vm.name}`,
       explains: "It runs this Mac's macOS VMs.",
       update: action === "start" ? "sometimes" : "never",
@@ -358,7 +358,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
       log: this.vmsLog,
       stopped: () => this.quitting.signal.aborted,
     });
-    if (!cli) throw new Error("Otti Desktop quit meanwhile.");
+    if (!cli) throw new Error("The app quit meanwhile.");
     return cli;
   }
 
@@ -387,7 +387,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
     const timedOut = said?.code === STOP_TIMED_OUT;
     // Its message also says what to do about it in a terminal; here Turn Off… does.
     const words = timedOut && text(said?.reason) ? `It didn't shut down in time. ${text(said?.reason)}` : text(said?.message) || lastWords(stderr);
-    throw new CommandFailure(words || `otti-macos-vm ${args[0]} ended (${code ?? "stopped"}) without saying why.`, timedOut);
+    throw new CommandFailure(words || `The macOS VM tool's ${args[0]} ended (${code ?? "stopped"}) without saying why.`, timedOut);
   }
 
   /** Shuts macOS in the VM down, waiting at most `seconds` for it, or turns the VM off (`force`). */
@@ -398,7 +398,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
 
   private tokenFor(server: string): string {
     const token = this.deps.fullAccessToken(server);
-    if (!token) throw new Error(`Otti Desktop isn't signed in to ${hostOf(server)} with Full access any more, so it can't remove the VM's worker there.`);
+    if (!token) throw new Error(`The app isn't signed in to ${hostOf(server)} with Full access any more, so it can't remove the VM's worker there.`);
     return token;
   }
 
@@ -436,7 +436,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
     if (!vm.setup || !origin || sameOrigin(vm.setup.server, origin)) return true;
     const answer = await this.askOnce(vm, {
       message: `${action === "start" ? "Start" : "Stop"} the macOS VM ${vm.name}?`,
-      detail: `It is set up for another server than the one that asks.${action === "stop" ? " Agents working in it are stopped." : ""}\n\nSet up for: ${vm.setup.server ? hostOf(vm.setup.server) : "a server Otti Desktop can't tell"}\nAsked by: ${hostOf(origin)}`,
+      detail: `It is set up for another server than the one that asks.${action === "stop" ? " Agents working in it are stopped." : ""}\n\nSet up for: ${vm.setup.server ? hostOf(vm.setup.server) : "a server the app can't tell"}\nAsked by: ${hostOf(origin)}`,
       buttons: [action === "start" ? "Start" : "Stop", "Cancel"],
     });
     return answer?.response === 0;
@@ -445,9 +445,9 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
   /** The worker and sign-in the VM holds, on the server it is set up for, or for one made by hand, the shown one. */
   private async accountOf(vm: StoredVm): Promise<VmAccount> {
     const server = vm.setup ? vm.setup.server : this.deps.shownServer();
-    if (!server) return { kind: "unknown", server: null, why: "Otti Desktop can't tell which server it is set up for" };
+    if (!server) return { kind: "unknown", server: null, why: "The app can't tell which server it is set up for" };
     const token = this.deps.fullAccessToken(server);
-    if (!token) return vm.setup ? { kind: "unknown", server, why: `Otti Desktop isn't signed in to ${hostOf(server)} with Full access` } : { kind: "none" };
+    if (!token) return vm.setup ? { kind: "unknown", server, why: `The app isn't signed in to ${hostOf(server)} with Full access` } : { kind: "none" };
     return await findVmAccount(vm, server, token);
   }
 

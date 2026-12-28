@@ -8,7 +8,7 @@ const ASK_AGAIN_MS = 60_000;
 
 /**
  * Whether this computer is kept awake while agents work on it, and whether it is now (keep-awake.ts). The app keeps
- * nothing awake itself: the worker, browser and Otti Connect that run here do, whoever started them. It shows the one
+ * nothing awake itself: the worker, browser and Octomerge Connect that run here do, whoever started them. It shows the one
  * setting they share, and changes it.
  */
 export class ComputerAwake {

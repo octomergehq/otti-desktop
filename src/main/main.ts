@@ -16,6 +16,7 @@ import {
   type UiSource,
   type UpdateStatus,
 } from "../shared/bridge";
+import { APP_NAME, CONNECT_NAME } from "../shared/app-name";
 import { AccountService } from "./auth";
 import { APP_SCHEME, appPath, appUserModelId, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
 import { ComputerAwake } from "./computer-awake";
@@ -36,7 +37,7 @@ import { hostOf, type ServerChoice } from "./server-menu";
 import { MAX_SERVERS, settings, updateSettings } from "./settings";
 import { Supervisor } from "./supervisor";
 import { OWN_WORKER } from "./this-computer";
-import { AppTray, assetsDirectory, type TrayServer } from "./tray";
+import { AppTray, assetsDirectory, TRAY_NAME, type TrayServer } from "./tray";
 import { parseUiHostSource, UiHost } from "./ui-host";
 import { installUiSession } from "./ui-session";
 import { acceptedDownloadUrl, Updates } from "./updates";
@@ -59,8 +60,11 @@ const CLIENT_KINDS = new Set<LocalClientKind>(["worker", "browser", "connect"]);
 
 registerAppScheme();
 
-// Development runs keep their own profile, so they never share state with an installed app.
-if (isDevelopment) app.setPath("userData", path.join(app.getPath("appData"), "Otti Desktop (development)"));
+// The app's data folder has a fixed name, not the app's own: a version with another name finds the settings, clients and
+// logs of the one before it, and on macOS the `Octomerge` folder holds the macOS VMs. Development runs keep a folder of
+// their own, so they never share state with an installed app.
+if (isDevelopment || !app.commandLine.hasSwitch("user-data-dir"))
+  app.setPath("userData", path.join(app.getPath("appData"), isDevelopment ? "Otti Desktop (development)" : "Otti Desktop"));
 
 /** Started at login: only the tray, no window. */
 const startHidden = () => process.argv.includes("--hidden") || (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin === true);
@@ -115,8 +119,8 @@ async function main() {
       current.trayHintShown = true;
     });
     notifications.show({
-      title: "Otti Desktop is still running",
-      body: `It stays in the tray (menu bar on macOS) so your ${OWN_WORKER}, browser and notifications keep going. Quit it from the tray's menu.`,
+      title: `${APP_NAME} is still running`,
+      body: `It stays in the ${TRAY_NAME}, so your ${OWN_WORKER}, browser and notifications keep going. Quit it from its menu there.`,
       click: { link: SHOW_LINK },
     });
   });
@@ -206,7 +210,7 @@ async function main() {
 
   /** Asks the person in a native dialog (a server's request to install and run a client here). */
   async function askPerson(message: string, detail: string): Promise<boolean> {
-    const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: "Otti Desktop", message, detail };
+    const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: APP_NAME, message, detail };
     const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
     if (window) mainWindow.show();
     const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
@@ -236,7 +240,7 @@ async function main() {
           return resolveClientRelease(releaseOrigin, token, fresh ?? runtime.bootstrap);
         },
         askPerson,
-        // Where the other servers' Otti Connect runs: one Otti Connect per folder.
+        // Where the other servers' Octomerge Connect runs: one per folder.
         () =>
           [...runtimes.values()]
             .filter((other) => other.origin !== origin)
@@ -295,7 +299,7 @@ async function main() {
     const kept = settings().servers;
     if (kept.includes(origin)) return;
     if (kept.length >= MAX_SERVERS) {
-      log.warn(`Otti Desktop keeps ${MAX_SERVERS} servers at most: ${origin} stays only while the window shows it.`);
+      log.warn(`The app keeps ${MAX_SERVERS} servers at most: ${origin} stays only while the window shows it.`);
       return;
     }
     updateSettings((current) => {
@@ -352,15 +356,15 @@ async function main() {
     const host = hostOf(origin);
     const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
     const detailFor = (setupStops: boolean) =>
-      `The app stops the ${OWN_WORKER}, browser and Otti Connect it runs for ${host}, ${setupStops ? "the macOS VM setup it runs for it, " : ""}and its notifications. You stay signed in there: otti, otti-worker and otti-browser on this computer keep the sign-in. To use ${host} here again, choose Server → Other Server….`;
+      `The app stops the ${OWN_WORKER}, browser and ${CONNECT_NAME} it runs for ${host}, ${setupStops ? "the macOS VM setup it runs for it, " : ""}and its notifications. You stay signed in there: the command-line tools on this computer keep the sign-in. To use ${host} here again, choose Server → Other Server….`;
     const options = {
       type: "question" as const,
       buttons: ["Remove", "Cancel"],
       defaultId: 1,
       cancelId: 1,
       noLink: true,
-      title: "Otti Desktop",
-      message: `Remove ${host} from Otti Desktop?`,
+      title: APP_NAME,
+      message: `Remove ${host} from ${APP_NAME}?`,
       detail: detailFor(setupRunsFor(origin)),
     };
     const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
@@ -373,7 +377,7 @@ async function main() {
     });
     log.info(`Removed ${origin}.`);
     closeNotificationsOf(origin);
-    await Promise.all([syncRuntimes(), macosVm?.stopFor(origin, `${host} was removed from Otti Desktop.`)]);
+    await Promise.all([syncRuntimes(), macosVm?.stopFor(origin, `${host} was removed from the app.`)]);
     account.forget(origin);
     renderMenus();
   }
@@ -668,8 +672,8 @@ async function main() {
     });
     notifications.show({
       ...(ready
-        ? { title: `Otti Desktop ${version} is ready`, body: "Restart to update: from the tray's menu, or in Settings → This computer." }
-        : { title: `Otti Desktop ${version} is available`, body: "Download it from Settings → This computer, or from the tray's menu." }),
+        ? { title: `${APP_NAME} ${version} is ready`, body: `Restart to update: from its menu in the ${TRAY_NAME}, or in Settings → This computer.` }
+        : { title: `${APP_NAME} ${version} is available`, body: `Download it from Settings → This computer, or from its menu in the ${TRAY_NAME}.` }),
       click: { link: ABOUT_LINK },
     });
   };
@@ -765,19 +769,19 @@ async function main() {
           defaultId: 1,
           cancelId: 1,
           noLink: true,
-          title: "Otti Desktop",
+          title: APP_NAME,
           // A short heading (Windows cuts a long one off); the details name the server.
           message: "Sign out on this computer?",
           detail: `${
             account.isApiKey(origin)
-              ? `This computer forgets its API key for ${new URL(origin).host}, and otti, otti-worker and otti-browser here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere. The app also stops the ${OWN_WORKER} and browser it runs for that server.`
-              : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and otti, otti-worker and otti-browser on this computer, which share it, are signed out too. The app also stops the ${OWN_WORKER} and browser it runs for that server.`
+              ? `This computer forgets its API key for ${new URL(origin).host}, and the command-line tools here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere. The app also stops the ${OWN_WORKER} and browser it runs for that server.`
+              : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and the command-line tools on this computer, which share it, are signed out too. The app also stops the ${OWN_WORKER} and browser it runs for that server.`
           }${setupRunsFor(origin) ? " The macOS VM setup it runs for that server stops too." : ""}`,
         };
         const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
         if (answer.response !== 0) return visibleAccount(account.account());
       }
-      if (origin) await Promise.all([runtimeOf(origin).supervisor.stopAll(), macosVm?.stopFor(origin, `You signed out of ${new URL(origin).host} in Otti Desktop.`)]);
+      if (origin) await Promise.all([runtimeOf(origin).supervisor.stopAll(), macosVm?.stopFor(origin, `You signed out of ${new URL(origin).host} in the app.`)]);
       const value = await account.signOut(origin);
       // Signed out in the app, the app no longer keeps the server (signing in again keeps it again).
       if (origin && settings().servers.includes(origin))
@@ -963,7 +967,7 @@ async function main() {
   ipcMain.handle("otti:invoke", async (event, method: unknown, args: unknown) => {
     if (!mainWindow.isTrustedFrame(event.senderFrame)) {
       log.warn(`Refused a bridge call from ${event.senderFrame?.url ?? "an unknown frame"}`);
-      throw new Error("This page may not use Otti Desktop's bridge.");
+      throw new Error("This page may not use the app's bridge.");
     }
     if (typeof method !== "string" || !Object.hasOwn(methods, method)) throw new Error("Unknown bridge call.");
     if (event.sender === mainWindow.window?.webContents) mainWindow.markAlive();
@@ -1027,7 +1031,7 @@ async function main() {
       if (enabled) {
         const executable = process.env.APPIMAGE || process.execPath;
         fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=Otti Desktop\nExec="${desktopEntryQuoted(executable)}" --hidden\nX-GNOME-Autostart-enabled=true\n`);
+        fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=${APP_NAME}\nExec="${desktopEntryQuoted(executable)}" --hidden\nX-GNOME-Autostart-enabled=true\n`);
       } else fs.rmSync(file, { force: true });
       return;
     }
@@ -1070,9 +1074,9 @@ async function main() {
         defaultId: 1,
         cancelId: 1,
         noLink: true,
-        title: "Otti Desktop",
+        title: APP_NAME,
         message: action === "quit" ? "Quit while setting up the macOS VM?" : "Restart while setting up the macOS VM?",
-        detail: `The setup of ${vm} stops when Otti Desktop ${action === "quit" ? "quits" : "restarts"}. What it has done stays done: choose Set Up a macOS VM… again later, and it goes on where it stopped.`,
+        detail: `The setup of ${vm} stops when the app ${action === "quit" ? "quits" : "restarts"}. What it has done stays done: choose Set Up a macOS VM… again later, and it goes on where it stopped.`,
       };
       const shown = mainWindow.window && !mainWindow.window.isDestroyed() && mainWindow.window.isVisible() ? mainWindow.window : null;
       const window = setupWindow?.openWindow() ?? shown;
@@ -1091,7 +1095,7 @@ async function main() {
     }
     await updates.install(async () => {
       log.info("Stopping the clients before restarting to update…");
-      await Promise.race([Promise.all([stopAllClients(), macosVm?.stop("Otti Desktop restarted to update."), macosVms?.settle()]), new Promise((resolve) => setTimeout(resolve, 25_000))]);
+      await Promise.race([Promise.all([stopAllClients(), macosVm?.stop("The app restarted to update."), macosVms?.settle()]), new Promise((resolve) => setTimeout(resolve, 25_000))]);
       stoppedClients = true;
       // The window closes for real now, instead of hiding in the tray.
       mainWindow.quitting = true;
@@ -1104,7 +1108,7 @@ async function main() {
       void agreeToStopSetup("quit").then(async (quit) => {
         if (!quit) return;
         setupStopAgreed = true;
-        await Promise.race([macosVm?.stop("Otti Desktop quit."), new Promise((resolve) => setTimeout(resolve, 25_000))]);
+        await Promise.race([macosVm?.stop("The app quit."), new Promise((resolve) => setTimeout(resolve, 25_000))]);
         app.quit();
       });
       return;
@@ -1127,7 +1131,7 @@ async function main() {
   process.on("unhandledRejection", (error) => log.error("Unhandled rejection:", error));
 
   await app.whenReady();
-  log.info(`Otti Desktop ${appVersion()} (${BUILD}) on ${process.platform} ${process.arch}, Electron ${process.versions.electron}`);
+  log.info(`${APP_NAME} ${appVersion()} (${BUILD}) on ${process.platform} ${process.arch}, Electron ${process.versions.electron}`);
   void loadLoginShellPath();
 
   // The default session shows nothing: every permission it might be asked for is refused.
@@ -1164,7 +1168,7 @@ async function main() {
         release,
         webOrigin: (origin) => runtimes.get(origin)?.bootstrap?.server.webOrigin ?? null,
         confirm: async (message, detail) => {
-          const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: "Otti Desktop", message, detail };
+          const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: APP_NAME, message, detail };
           const window = setupWindow?.openWindow() ?? null;
           const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
           return answer.response === 0;
@@ -1183,7 +1187,7 @@ async function main() {
         // A server the app keeps, or the one shown: the sign-in as the app last checked it.
         fullAccessToken: (origin) => (runtimes.has(origin) && account.account(origin).signedIn && account.account(origin).canRunWorker ? account.token(origin) : null),
         ask: async (options) => {
-          const shown = { noLink: true, title: "Otti Desktop", ...options };
+          const shown = { noLink: true, title: APP_NAME, ...options };
           mainWindow.show();
           const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
           return window ? await dialog.showMessageBox(window, shown) : await dialog.showMessageBox(shown);

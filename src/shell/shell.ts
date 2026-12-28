@@ -8,6 +8,7 @@
  * (a pointer, a finger, or Enter or Space on the focused logo) shows it on every state of this page.
  */
 import type { OttiDesktopBridge } from "../shared/bridge";
+import { APP_NAME } from "../shared/app-name";
 import { DEFAULT_SERVER } from "../shared/servers";
 
 const params = new URLSearchParams(location.search);
@@ -162,8 +163,8 @@ async function showPicker(introText: string | null) {
 
 function render() {
   if (!otti) {
-    title.textContent = "Otti Desktop";
-    message.textContent = "This page is part of Otti Desktop.";
+    title.textContent = APP_NAME;
+    message.textContent = "This page is part of the desktop app.";
     return;
   }
   const host = hostOf(server);
@@ -175,7 +176,7 @@ function render() {
   switch (state) {
     case "unreachable":
       title.textContent = `Can't reach ${host}`;
-      message.textContent = "Otti Desktop shows the server's web app, and the server doesn't answer right now. The app tries again by itself.";
+      message.textContent = "The app shows the server's web app, and the server doesn't answer right now. It tries again by itself.";
       showDetail(params.get("detail"));
       button("Try again", () => useServer(server), true);
       button("Open in browser", () => otti.openExternal(server));
@@ -189,7 +190,7 @@ function render() {
     }
     case "unsupported":
       title.textContent = `${host}'s web app didn't start here`;
-      message.textContent = "The server may be older than this version of Otti Desktop, or it is being updated.";
+      message.textContent = "The server may be older than this version of the app, or it is being updated.";
       button("Try again", () => useServer(server), true);
       button("Open in browser", () => otti.openExternal(server));
       break;
@@ -207,7 +208,7 @@ function render() {
       // What this computer's own worker is: a remote on Windows, as in the rest of the app.
       const worker = navigator.userAgent.includes("Windows") ? "remote" : "worker";
       title.textContent = "Change server";
-      message.textContent = `Otti Desktop shows a server's web app and runs this computer's ${worker} and browser for it. Sign-ins are kept per server, and a server you're signed in to keeps its notifications, ${worker} and browser while the window shows another.`;
+      message.textContent = `The app shows a server's web app and runs this computer's ${worker} and browser for it. Sign-ins are kept per server, and a server you're signed in to keeps its notifications, ${worker} and browser while the window shows another.`;
       // Back to the server's web app (a long host name would make a long button: it is in the list below).
       if (server) button("Cancel", () => useServer(server)).title = `Keep ${host}`;
       void showPicker(null);
@@ -215,4 +216,5 @@ function render() {
   }
 }
 
+document.title = APP_NAME;
 render();

@@ -149,7 +149,7 @@ export async function ensureRuntime(onProgress?: (message: string) => void): Pro
   });
 }
 
-/** Node.js, which the worker's keeper (its terminals), its automatic updates (npm) and Otti Connect's
+/** Node.js, which the worker's keeper (its terminals), its automatic updates (npm) and Octomerge Connect's
  * agents need. A Node.js on this computer from this major version on is used as it is. */
 const MINIMUM_NODE_MAJOR = 20;
 

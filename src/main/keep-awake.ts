@@ -1,7 +1,7 @@
 /**
  * Keeps this computer awake while agents work on it.
  *
- * otti-worker, otti-browser and Otti Connect each run a `KeepAwake`: while the program has work, it holds the system's
+ * The worker, the browser client and Octomerge Connect each run a `KeepAwake`: while the program has work, it holds the system's
  * own means against going to sleep by itself, and lets go once the work has ended. The screen may turn off as the
  * person set it, and what the person does (closing a laptop's lid, choosing Sleep) still puts the computer to sleep.
  *
@@ -17,7 +17,7 @@
  * `awake/` a note of each program that keeps the computer awake now. Every program reads both, so they never disagree
  * about the setting, and each can tell whether the computer is kept awake.
  *
- * This file is the same in @ricsam/r5d-api, Otti Connect and Otti Desktop, which are built apart from each other. It
+ * This file is the same in @ricsam/r5d-api, Octomerge Connect and the desktop app, which are built apart from each other. It
  * imports nothing but Node.js's own modules. Change the copies together.
  */
 import { type ChildProcess, spawn } from "node:child_process";

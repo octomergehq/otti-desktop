@@ -67,7 +67,7 @@ export async function findVmAccount(vm: { name: string; workerLabel: string | nu
   try {
     const [devices, workers] = await Promise.all([requestJson(`${server}/api/auth/devices`, { headers: bearer(token), timeoutMs: 8_000 }), listWorkers(server, token)]);
     const signIns = devices.ok ? entriesOf(devices.body, "devices", readDevice) : null;
-    if (!signIns || !workers) return { kind: "unknown", server, why: `${host} didn't list your sign-ins to Otti Desktop` };
+    if (!signIns || !workers) return { kind: "unknown", server, why: `${host} didn't list your sign-ins to the app` };
     const own = signIns.filter((device) => device.deviceName === deviceName(vm.name));
     const used = vm.workerLabel ? own.find((device) => device.usedBy.some((use) => use.kind === "worker" && use.label === vm.workerLabel)) : undefined;
     if (used) {
@@ -80,7 +80,7 @@ export async function findVmAccount(vm: { name: string; workerLabel: string | nu
     const unused = own.filter((device) => device.usedBy.length === 0 && Date.parse(device.createdAt) >= made);
     return unused.length === 1 ? { kind: "sign-in", server, id: unused[0]!.id } : { kind: "none" };
   } catch (error) {
-    return { kind: "unknown", server, why: `Otti Desktop can't reach ${host} (${describeError(error)})` };
+    return { kind: "unknown", server, why: `The app can't reach ${host} (${describeError(error)})` };
   }
 }
 
@@ -154,7 +154,7 @@ export async function removeVmWorker(
       // The server's words name the worker.
       if (removal.message) say(`${removal.message}…`);
       await sleep(REMOVAL_POLL_MS, signal);
-      if (signal.aborted) throw failed("Otti Desktop quit. The removal goes on by itself; the VM wasn't deleted.");
+      if (signal.aborted) throw failed("The app quit. The removal goes on by itself; the VM wasn't deleted.");
       const read: JsonResult | null = await requestJson(`${server}/api/user/worker-removals/${encodeURIComponent(removal.id)}`, { headers: bearer(token), timeoutMs: 15_000 }).catch(() => null);
       const next: Removal | null = read?.ok ? readRemoval(read.body) : null;
       if (next) {

@@ -1,4 +1,5 @@
 import { app, BrowserWindow, nativeTheme, screen, shell, type WebContents, type WebFrameMain } from "electron";
+import { APP_NAME } from "../shared/app-name";
 import type { DesktopEvent, DesktopUiKind } from "../shared/bridge";
 import { isDevelopment, isOfficial, SHELL_ORIGIN, UI_PARTITION } from "./build-info";
 import { log } from "./log";
@@ -108,7 +109,7 @@ export class MainWindow {
 
   /** The page's title, and the server's host after it while the app keeps several servers. */
   private applyTitle(window: BrowserWindow, title: string): void {
-    const page = title.trim() || "Otti Desktop";
+    const page = title.trim() || APP_NAME;
     window.setTitle(this.titleSuffix ? `${page} — ${this.titleSuffix}` : page);
   }
 
@@ -251,7 +252,7 @@ export class MainWindow {
       minWidth: 720,
       minHeight: 480,
       show: false,
-      title: "Otti Desktop",
+      title: APP_NAME,
       ...this.titleBar(),
       webPreferences: this.webPreferences(),
     });
@@ -317,7 +318,7 @@ export class MainWindow {
   /** Opens one of the UI's own pages (a tab's takeover, a file in a window of its own) in another app window, with
    * the bridge and the sign-in like the main one. It closes when the server changes. */
   openAppWindow(url: string): void {
-    const window = new BrowserWindow({ width: 1100, height: 760, minWidth: 480, minHeight: 360, show: false, title: "Otti Desktop", ...this.titleBar(), webPreferences: this.webPreferences() });
+    const window = new BrowserWindow({ width: 1100, height: 760, minWidth: 480, minHeight: 360, show: false, title: APP_NAME, ...this.titleBar(), webPreferences: this.webPreferences() });
     this.extras.add(window);
     this.followTitle(window);
     this.secure(window.webContents, false);

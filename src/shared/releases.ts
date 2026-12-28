@@ -1,5 +1,5 @@
 /**
- * Otti Desktop's official releases: where they are published, what a release's manifest
+ * The desktop app's official releases: where they are published, what a release's manifest
  * (`release.json`) holds, and which of its files fits a computer. Plain TypeScript without imports:
  * the desktop reads it to update itself and to offer downloads, the release process writes
  * manifests with it, and a server reads its channel's manifest to tell signed-in desktops the

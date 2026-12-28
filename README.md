@@ -1,9 +1,9 @@
-# Otti Desktop
+# Octomerge for macOS, Windows and Linux
 
-Otti Desktop is a desktop app for Octomerge on macOS, Windows and Linux. It shows your server's
-web app in a window of its own, keeps an icon in the tray (the menu bar on macOS) with what needs
-you, notifies you when a chat asks you something, and runs this computer's worker and browser for
-you, so one download gets everything going.
+The desktop app of [Octomerge](https://octomerge.dev). It shows your server's web app in a window of
+its own, keeps an icon in the tray (the menu bar on macOS) with what needs you, notifies you when a
+chat asks you something, and runs this computer's worker and browser for you, so one download gets
+everything going.
 
 - **The web app** of the server you sign in to, in the app's own window: the same chats, New Chat,
   Settings and everything else, always at the server's own version. Inside the app it adds what
@@ -17,9 +17,9 @@ you, so one download gets everything going.
   ([Several servers at once](#several-servers-at-once)).
 - **Notifications** when a chat asks you something, even while the window is closed. Clicking one
   shows its chat, on the server it came from ([Notifications and links](#notifications-and-links)).
-- **This computer's clients:** the app installs and runs `otti-worker` and `otti-browser` for the
-  servers you are signed in to, and keeps them updating themselves. Otti Connect can run the same
-  way. While agents work on it, they keep the computer awake ([Staying awake](#staying-awake)).
+- **This computer's clients:** the app installs and runs the worker and the browser client
+  (`otti-worker` and `otti-browser`) for the servers you are signed in to, and keeps them updating
+  themselves. Octomerge Connect can run the same way. While agents work on it, they keep the computer awake ([Staying awake](#staying-awake)).
 - **A macOS VM for your agents** on a Mac with Apple silicon: **Set Up a macOS VM…** creates one and
   connects its worker to your server, approving its sign-in for you, and Settings → **This
   computer** starts, stops and deletes it ([A macOS VM for your
@@ -78,7 +78,7 @@ installation or a test deployment. To choose one:
 
 - choose **Server → Other Server…** in the app menu on macOS, in the File menu on Windows and Linux
   (press Alt to show the menu bar), or in the tray's menu;
-- or, on the sign-in screen or on the app's own page when a server can't be shown, hold the Otti
+- or, on the sign-in screen or on the app's own page when a server can't be shown, hold the
   logo for a moment (click and hold, touch and hold, or focus it with Tab and hold Enter or Space);
 - or, signed in, choose **Change server…** next to the server in Settings → This computer.
 
@@ -94,21 +94,21 @@ each, the one the window shows checked: choose another to show it. The servers y
 stay active while the window shows another one:
 
 - their notifications go on, and the chats that need you there count in the badge;
-- the worker, browser and Otti Connect the app started for each keep running;
+- the worker, browser and Octomerge Connect the app started for each keep running;
 - the tray's menu has a submenu for each other server: **Show** it, its worker and browser with
   Start and Stop, and the chats that need you there.
 
 With several servers, notifications and the window's title name the server; a notification opens its
 chat on its server ([Notifications and links](#notifications-and-links)). **Server → Remove Server**
-takes a server out of the app: the worker, browser and Otti Connect the app runs for it stop, its
+takes a server out of the app: the worker, browser and Octomerge Connect the app runs for it stop, its
 notifications end, and its permission to install and run them here is withdrawn. You stay signed in
 there for `otti`, `otti-worker` and `otti-browser` on the computer; choose the server with Other
 Server… to use it in the app again. Signing out in the app takes the server out too.
 
 Each server's worker keeps a workspace of its own, and each server's browser a Chrome profile of its
-own: a worker and a browser for a second server take what a second worker and browser take. Otti
-Connect keeps its sign-in in `~/.otti-connect`, one server's at a time, so the app runs another
-server's Otti Connect with its sign-in and agents in a folder of its own.
+own: a worker and a browser for a second server take what a second worker and browser take.
+Octomerge Connect keeps its sign-in in `~/.otti-connect`, one server's at a time, so the app runs
+another server's with its sign-in and agents in a folder of its own.
 
 Closing the window keeps the app running in the tray. Quit it from the tray's menu; quitting stops
 the worker and browser the app started, for every server. Signing out asks first: it signs out `otti`, `otti-worker`
@@ -148,7 +148,7 @@ aren't signed in to, only shows the app's window.
 The app gets what the clients run on. If the computer has no [Bun](https://bun.sh) 1.4 or newer,
 it downloads Bun's official release for your platform from Bun's GitHub releases; if it has no
 [Node.js](https://nodejs.org) 20 or newer, which the worker's terminals, its automatic updates
-(npm) and Otti Connect's agents use, it downloads the official Node.js LTS release from
+(npm) and Octomerge Connect's agents use, it downloads the official Node.js LTS release from
 nodejs.org. It checks each download against the checksum the app pins and the one the project
 publishes, and keeps it in the app's own data folder. It installs the clients at the version your
 server expects, from the server's package registry, into the app's data folder too. The browser
@@ -164,14 +164,14 @@ browser; the worker keeps its state in a folder of its own (below).
 - On Windows, the computer connects as a remote, and the app calls it one (**Start remote on this
   computer**): agents run commands on it, and a worker with a workspace runs in WSL2. The app runs
   its remote and browser there in a console without a window, and stops them as Ctrl+C does in a
-  terminal. Otti Connect doesn't run on Windows yet: run it in WSL.
+  terminal. Octomerge Connect doesn't run on Windows yet: run it in WSL.
 
 Each client's output is in the app's logs folder and in Settings → This computer. To make the app use
 its own Bun and Node.js even when the computer has them, start it with `OTTI_DESKTOP_OWN_RUNTIMES=1`.
 
 ### The app's worker and your other workers
 
-Otti Desktop runs one worker of its own: the one **Start worker** starts. It keeps its state in a
+The app runs one worker of its own: the one **Start worker** starts. It keeps its state in a
 folder of its own, `~/.local/share/otti-desktop/worker`, and its label is this computer's name
 followed by `-desktop` (such as `studio-mac-desktop`), so it is never the same worker as one you
 start with `otti-worker`.
@@ -218,7 +218,7 @@ disconnected, until you remove it in Settings → Workers, and its state stays i
 
 ### Staying awake
 
-While agents work on this computer, its worker, browser and Otti Connect keep it from going to sleep
+While agents work on this computer, its worker, browser and Octomerge Connect keep it from going to sleep
 by itself, on battery too, whether the app or you started them. The screen may turn off, and closing
 a laptop's lid still puts most laptops to sleep. The tray's menu says **Keeping this computer
 awake** while they do. Turn it off with **Keep awake while agents work** in Settings → This
@@ -230,7 +230,7 @@ When you shut down or remove the app's worker or browser in its settings on the 
 Workers, Settings → Browser, or `otti account workers shutdown` for a worker), it stops by itself.
 The app shows it as stopped, not failed, and says why: in Settings → This computer, in the worker
 and browser menus and in the tray. It stays stopped, also when the app starts again (after an
-update, say), until you start it in the app. From then on **Start with Otti Desktop** starts it with
+update, say), until you start it in the app. From then on **Start with the app** starts it with
 the app again. Starting a worker you removed adds it to your account again. A worker or browser that
 stops for any other reason, such as a sign-in the server refuses, shows as failed, in its own words.
 
@@ -338,7 +338,7 @@ the mark (it needs `@napi-rs/canvas`).
 
 On Windows, a run from source has an app ID of its own, and Electron adds a Start menu shortcut named
 Electron for it, which you can delete. A Windows package you build has the releases' app ID: once it
-has run, the Start menu's Otti Desktop opens that copy, until the installed app starts again.
+has run, the Start menu's Octomerge opens that copy, until the installed app starts again.
 
 A development build can set up and run macOS VMs with an `otti-macos-vm` other than the release, and away from this
 Mac's own VMs: `OTTI_DESKTOP_MACOS_VM_CLI` names a program that stands in for `otti-macos-vm` (a `.js`, `.cjs` or `.mjs` file runs
@@ -351,7 +351,7 @@ that `otti`, `otti-worker` and `otti-browser` use, so all of them share one sign
 package, installed from Octomerge's npm registry (`https://npm.octomerge.dev`, as `.npmrc` says), and
 its source is `packages/r5d-api` in [octomergehq/otti](https://github.com/octomergehq/otti).
 
-Packages land in `release/` as `otti-desktop-<version>-<os>-<arch>.<ext>`. macOS packages need a Mac,
+Packages land in `release/` as `octomerge-<version>-<os>-<arch>.<ext>`. macOS packages need a Mac,
 and the Windows installer needs Windows or Wine; the Windows `.zip` builds anywhere.
 
 The layout:
@@ -395,7 +395,7 @@ its size and SHA-256, and each platform's signing. A published release never cha
 `https://downloads.octomerge.dev/otti-desktop/stable/release.json` names the newest one.
 
 `https://octomerge.dev/download/otti-desktop/<name>` always leads to the newest release's file, so
-a link to it never goes stale: `<name>` is a package's file name without `otti-desktop-<version>-`
+a link to it never goes stale: `<name>` is a package's file name after `octomerge-<version>-`
 (`mac-arm64.dmg`, `mac-x64.dmg`, `setup-x64.exe`, `win-x64.zip`, `linux-x86_64.AppImage`,
 `linux-amd64.deb`, `linux-arm64.tar.gz`, …), or `SHA256SUMS` or `release.json` for the release's own.
 The download keeps its versioned file name.
@@ -480,7 +480,8 @@ source update from a feed on your own computer, for testing.
 ## License
 
 MIT License: see [LICENSE](LICENSE). The Octomerge and Otti names and logos are trademarks that the
-license doesn't grant.
+license doesn't grant: a build that you distribute needs names and icons of its own (`productName` in
+`package.json` and in `electron-builder.yml`, and `assets/icons`).
 
-Otti Desktop's packaged builds include Electron (MIT License) and Chromium, whose licenses ship with
-them, and the open-source libraries its build bundles, under their own licenses.
+The app's packaged builds include Electron (MIT License) and Chromium, whose licenses ship with them,
+and the open-source libraries its build bundles, under their own licenses.

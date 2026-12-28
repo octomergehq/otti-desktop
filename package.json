@@ -1,13 +1,14 @@
 {
   "name": "@ricsam/r5d-desktop",
-  "productName": "Otti Desktop",
-  "version": "0.1.14",
+  "productName": "Octomerge",
+  "desktopName": "otti-desktop.desktop",
+  "version": "0.1.15",
   "private": true,
-  "description": "Otti Desktop: your server's web app, a tray, notifications, and this computer's worker and browser in one app.",
+  "description": "Octomerge's desktop app: your server's web app, a tray, notifications, and this computer's worker and browser in one app.",
   "homepage": "https://octomerge.dev",
   "license": "MIT",
   "author": {
-    "name": "The Otti Desktop Authors"
+    "name": "The Octomerge Authors"
   },
   "main": "dist/main/main.cjs",
   "scripts": {

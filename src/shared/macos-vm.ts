@@ -26,7 +26,7 @@ export type MacosVmStepId = (typeof MACOS_VM_STEPS)[number];
 
 /** What each row is called until setup names it itself (its step events carry their titles). */
 export const MACOS_VM_STEP_TITLES: Record<MacosVmStepId, string> = {
-  cli: "Get otti-macos-vm",
+  cli: "Get the macOS VM tool",
   check: "Check this Mac",
   download: "Download macOS",
   install: "Install macOS",

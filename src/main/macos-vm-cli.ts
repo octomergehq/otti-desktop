@@ -257,13 +257,13 @@ export class MacosVmCli {
       this.checkedAt.set(origin, Date.now());
       return here;
     }
-    if (setupRuns()) throw new Error("otti-macos-vm is setting up a macOS VM. Try again once it's done.");
+    if (setupRuns()) throw new Error("A macOS VM is being set up. Try again once it's done.");
     const allowed = await this.consent(origin, registry, options);
     if (options.stopped()) return null;
     if (allowed !== true) throw new InstallDeclined(allowed === false);
     const node = await ensureNodeRuntime(options.progress);
     if (options.stopped()) return null;
-    options.progress(`Installing otti-macos-vm ${version}…`);
+    options.progress(`Installing the macOS VM tool ${version}…`);
     this.node = await this.replace(prefix, async () => {
       const installer = await installVerifiedPackages({
         prefix,
@@ -275,7 +275,7 @@ export class MacosVmCli {
         env: (runtime) => clientEnvironment([runtime.binDirectory]),
         log: (line) => options.log.write(line.endsWith("\n") ? line : `${line}\n`),
       });
-      if (installedVersionIn(prefix, MACOS_VM_PACKAGE) !== version) throw new Error(`otti-macos-vm ${version} didn't install.`);
+      if (installedVersionIn(prefix, MACOS_VM_PACKAGE) !== version) throw new Error(`The macOS VM tool ${version} didn't install.`);
       return installer;
     });
     this.checkedAt.set(origin, Date.now());
@@ -300,16 +300,16 @@ export class MacosVmCli {
   private async newestRelease(registry: string, host: string, { minimum, does }: Pick<GetOptions, "minimum" | "does">): Promise<string> {
     const url = new URL(MACOS_VM_PACKAGE.replace("/", "%2f"), registry.endsWith("/") ? registry : `${registry}/`).href;
     const response = await fetch(url, { headers: { accept: "application/json", ...clientHeaders() }, redirect: "error", signal: AbortSignal.timeout(30_000) });
-    const missing = `${host}'s registry has no otti-macos-vm that ${does} yet`;
+    const missing = `${host}'s registry has no macOS VM tool that ${does} yet`;
     if (response.status === 404) throw new Error(`${missing}.`);
-    if (!response.ok) throw new Error(`${registry} didn't answer for otti-macos-vm (${response.status}).`);
+    if (!response.ok) throw new Error(`${registry} didn't answer for the macOS VM tool (${response.status}).`);
     const body = await response.text();
-    if (body.length > 20 * 1024 * 1024) throw new Error(`${registry} answered for otti-macos-vm with too much.`);
+    if (body.length > 20 * 1024 * 1024) throw new Error(`${registry} answered for the macOS VM tool with too much.`);
     let latest: unknown;
     try {
       latest = (JSON.parse(body) as { "dist-tags"?: { latest?: unknown } })["dist-tags"]?.latest;
     } catch {
-      throw new Error(`${registry} didn't answer for otti-macos-vm with its metadata.`);
+      throw new Error(`${registry} didn't answer for the macOS VM tool with its metadata.`);
     }
     if (typeof latest !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(latest)) throw new Error(`${missing}.`);
     if (compareVersions(latest, minimum) < 0) throw new Error(`${missing}: its newest is ${latest}, and that takes ${minimum} or newer.`);
@@ -323,8 +323,8 @@ export class MacosVmCli {
     if (consentCovers(origin, registry, [MACOS_VM_PACKAGE])) return true;
     if (!options.clicked && this.declined.has(origin)) return null;
     const allowed = await options.confirm(
-      "Install otti-macos-vm on this computer?",
-      `${options.purpose}, Otti Desktop installs otti-macos-vm from ${hostOf(origin)}'s registry and runs it here. ${options.explains}\n\nServer: ${origin}\nPackages: ${MACOS_VM_PACKAGE}\nFrom: ${registry}\n\nYou can withdraw this in Settings.`,
+      "Install the macOS VM tool on this computer?",
+      `${options.purpose}, the app installs its macOS VM tool from ${hostOf(origin)}'s registry and runs it here. ${options.explains}\n\nServer: ${origin}\nPackages: ${MACOS_VM_PACKAGE}\nFrom: ${registry}\n\nYou can withdraw this in Settings.`,
     );
     if (allowed) {
       this.declined.delete(origin);
@@ -407,7 +407,7 @@ export class MacosVmCli {
     const result = events.find((event) => event.event === "result");
     if (code !== 0 || !result) {
       const message = typeof failure?.message === "string" ? failure.message : lastWords(stderr);
-      throw new Error(`otti-macos-vm couldn't list this Mac's VMs${message ? `: ${message}` : ` (${code ?? "stopped"})`}`);
+      throw new Error(`The macOS VM tool couldn't list this Mac's VMs${message ? `: ${message}` : ` (${code ?? "stopped"})`}`);
     }
     const listed = await Promise.all((Array.isArray(result.vms) ? result.vms : []).map((vm) => vmFromListing(vm)));
     return listed.filter((vm): vm is StoredVm => vm !== null);

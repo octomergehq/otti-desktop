@@ -7,7 +7,7 @@ import { lockProcessRunning, type LockProcess } from "@ricsam/r5d-api/client-upd
 import { runningWslDistributions, wslBootId, wslLockRuns, wslPath, type WslDistribution } from "./wsl";
 
 /**
- * This computer's workers. Otti Desktop runs one worker of its own, with a state folder of its own (`appWorkerRoot`)
+ * This computer's workers. The app runs one worker of its own, with a state folder of its own (`appWorkerRoot`)
  * and, unless the person chooses another, the label `<computer name>-desktop`: no worker started outside the app
  * is the app's. A worker started with otti-worker, on this computer, in its WSL or anywhere else, is a separate
  * worker, and never keeps the app from starting its own.

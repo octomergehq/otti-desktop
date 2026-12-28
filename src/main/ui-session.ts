@@ -107,7 +107,7 @@ function freePath(folder: string, name: string): string {
 export function installUiSession(options: UiSessionOptions): Session {
   const ses = uiSession();
   const { trust } = options;
-  // The server serves the web app, not the landing page, to Otti Desktop's window (its document requests carry no
+  // The server serves the web app, not the landing page, to the app's window (its document requests carry no
   // sign-in): it knows the window by this product token.
   ses.setUserAgent(`${ses.getUserAgent()} OttiDesktop/${appVersion()}`);
 

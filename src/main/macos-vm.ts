@@ -305,7 +305,7 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
     const host = hostOf(origin);
     if (!macosVmSupported()) return "Setting up a macOS VM takes a Mac with Apple silicon.";
     if (new URL(origin).protocol !== "https:") return `The VM's worker connects only to a server at an https:// address, and ${origin} isn't one.`;
-    if (!this.deps.signedIn(origin)) return `Sign in to ${host} in Otti Desktop first: the VM's worker signs in there.`;
+    if (!this.deps.signedIn(origin)) return `Sign in to ${host} in the app first: the VM's worker signs in there.`;
     return null;
   }
 
@@ -454,7 +454,7 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
    */
   private async prepare(run: Run): Promise<{ cli: Cli; environment: string[] } | null> {
     run.current = "cli";
-    this.step(run, "cli", { state: "running", message: "Getting otti-macos-vm…" });
+    this.step(run, "cli", { state: "running", message: "Getting the macOS VM tool…" });
     const cli = await this.cli.get(run.origin, {
       minimum: FIRST_SETUP_RELEASE,
       does: "sets up VMs",
@@ -489,7 +489,7 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
       run.account = choice.account ?? run.account;
       run.firstStart = false;
     }
-    this.step(run, "cli", { state: "done", message: run.cliVersion === "development" ? "A development otti-macos-vm" : `otti-macos-vm ${run.cliVersion}` });
+    this.step(run, "cli", { state: "done", message: run.cliVersion === "development" ? "A development build" : `Version ${run.cliVersion}` });
     run.current = null;
     return { cli, environment };
   }
@@ -537,7 +537,7 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
       .finally(() => this.ran(run));
     if (run.result || run.error || run.stopRequested) return;
     // It ended without saying how (an error before setup began, such as an argument it refused, goes to stderr).
-    this.fail(run, run.steps.filter((step) => step.state === "running").pop()?.id ?? null, lastWords(stderr) || `otti-macos-vm stopped (${code ?? "signal"}) without saying why.`);
+    this.fail(run, run.steps.filter((step) => step.state === "running").pop()?.id ?? null, lastWords(stderr) || `The macOS VM tool stopped (${code ?? "signal"}) without saying why.`);
   }
 
   /** The server setup names for a VM whose worker serves a server other than the CLI's default (the CLI's own
@@ -635,30 +635,30 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
       this.changed();
     };
     const token = this.deps.token(run.origin);
-    if (!token) return manual(`Otti Desktop isn't signed in to ${host} any more, so it can't approve the sign-in.`);
+    if (!token) return manual(`The app isn't signed in to ${host} any more, so it can't approve the sign-in.`);
     try {
       const headers = { authorization: `Bearer ${token}` };
       const verified = await requestJson(`${run.origin}/api/auth/device/verify`, { method: "POST", body: { userCode: request.userCode }, headers, timeoutMs: 20_000 });
-      if (!verified.ok) return manual(`${host} didn't confirm the code to Otti Desktop: ${errorOf(verified).message}`);
+      if (!verified.ok) return manual(`${host} didn't confirm the code to the app: ${errorOf(verified).message}`);
       const body = (verified.body ?? {}) as { deviceName?: unknown; requestedScopes?: unknown };
       const scopes = Array.isArray(body.requestedScopes) ? body.requestedScopes : null;
       if (body.deviceName !== deviceName(run.vm) || scopes?.length !== 1 || scopes[0] !== "full")
         return manual(
-          `The code belongs to another sign-in than the one setup started (${JSON.stringify(String(body.deviceName ?? ""))}, asking for ${scopes?.length ? scopes.join(", ") : "unknown access"}), so Otti Desktop didn't approve it.`,
+          `The code belongs to another sign-in than the one setup started (${JSON.stringify(String(body.deviceName ?? ""))}, asking for ${scopes?.length ? scopes.join(", ") : "unknown access"}), so the app didn't approve it.`,
         );
       if (run.signIn !== signIn || run.state !== "running") return;
       const approved = await requestJson(`${run.origin}/api/auth/device/approve`, { method: "POST", body: { userCode: request.userCode, scopes: ["full"] }, headers, timeoutMs: 20_000 });
       if (!approved.ok) {
         const refusal = errorOf(approved);
         // A new computer waits for the person themselves, whichever program asks for it.
-        return manual(refusal.code === "approval_required" ? "A new computer needs your own approval." : `${host} didn't take Otti Desktop's approval: ${refusal.message}`);
+        return manual(refusal.code === "approval_required" ? "A new computer needs your own approval." : `${host} didn't take the app's approval: ${refusal.message}`);
       }
       log.info(`Approved the sign-in of the macOS VM ${run.vm}'s worker on ${run.origin}.`);
       if (run.signIn !== signIn) return;
       signIn.approval = "approved";
       this.changed();
     } catch (error) {
-      manual(`Otti Desktop couldn't reach ${host} to approve the sign-in: ${describeError(error)}`);
+      manual(`The app couldn't reach ${host} to approve the sign-in: ${describeError(error)}`);
     }
   }
 

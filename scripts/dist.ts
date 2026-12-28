@@ -75,7 +75,7 @@ if (official) {
   config.electronFuses = {
     runAsNode: true,
     // Off: the windows hold no cookies by design (the app drops the server's Set-Cookie and sends none), so there is
-    // nothing to encrypt, and on macOS cookie encryption reads the "Otti Desktop Safe Storage" item from the keychain
+    // nothing to encrypt, and on macOS cookie encryption reads the "Octomerge Safe Storage" item from the keychain
     // when a window's first request opens the cookie store. Where macOS asks about that item (a build signed
     // differently than the one that made it, a locked keychain, or none at all), its dialog holds every request of the
     // window until someone answers it: the server's web app never loaded.

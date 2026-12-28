@@ -1,5 +1,5 @@
 /**
- * Builds Otti Desktop into dist/:
+ * Builds the desktop app into dist/:
  * - dist/main/main.cjs and dist/main/client-host.cjs: the main process (Node, CommonJS), and dist/main/client-console.mjs,
  *   which runs the worker and the browser on Windows (Bun);
  * - dist/preload/preload.cjs: the preload script (sandboxed, CommonJS), and dist/preload/setup.cjs, the macOS VM setup
@@ -110,4 +110,4 @@ if (!only) fs.rmSync(path.join(dist, "renderer"), { recursive: true, force: true
 if (!only || only === "main") await buildMain();
 if (!only || only === "preload") await buildPreload();
 if (!only || only === "shell") await buildShell();
-console.log(`Built Otti Desktop (${build}${only ? `, ${only} only` : ""}${testFeed ? `, test update feed ${testFeed}` : ""}) in ${Math.round(performance.now() - started)} ms`);
+console.log(`Built the desktop app (${build}${only ? `, ${only} only` : ""}${testFeed ? `, test update feed ${testFeed}` : ""}) in ${Math.round(performance.now() - started)} ms`);

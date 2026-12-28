@@ -1,3 +1,4 @@
+import { APP_NAME } from "../shared/app-name";
 import { APP_SCHEME } from "./build-info";
 import { normalizeServerOrigin } from "./http";
 
@@ -83,6 +84,6 @@ function xmlText(value: string): string {
  */
 export function protocolToastXml(title: string, body: string, link: string): string {
   const lines = [title, body].filter((line) => line.length > 0);
-  const texts = (lines.length ? lines : ["Otti Desktop"]).map((line) => `<text>${xmlText(line)}</text>`).join("");
+  const texts = (lines.length ? lines : [APP_NAME]).map((line) => `<text>${xmlText(line)}</text>`).join("");
   return `<toast activationType="protocol" launch="${xmlText(link)}"><visual><binding template="ToastGeneric">${texts}</binding></visual></toast>`;
 }

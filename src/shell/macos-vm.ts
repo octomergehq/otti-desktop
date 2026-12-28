@@ -3,6 +3,7 @@
  * sign-in, and how setup ended. The main process runs the setup (src/main/macos-vm.ts); this page only shows it, and
  * reaches the app through `window.ottiSetup` (src/preload/setup.ts).
  */
+import { APP_NAME } from "../shared/app-name";
 import { MACOS_VM_STEPS, type MacosVmPlan, type MacosVmRun, type MacosVmSetupView, type MacosVmSignIn, type MacosVmStep, type MacosVmStepId } from "../shared/macos-vm";
 
 const setup = window.ottiSetup;
@@ -147,7 +148,7 @@ function stepWords(step: MacosVmStep, run: MacosVmRun): string | null {
 
 function approvalWords(signIn: MacosVmSignIn): string {
   if (signIn.approval === "approving") return `Asking for code ${signIn.userCode} to be approved…`;
-  if (signIn.approval === "approved") return `Otti Desktop approved code ${signIn.userCode}: the worker is signing in…`;
+  if (signIn.approval === "approved") return `The app approved code ${signIn.userCode}: the worker is signing in…`;
   return `Waiting for you to approve code ${signIn.userCode}`;
 }
 
@@ -259,7 +260,7 @@ function renderPlan(plan: MacosVmPlan): void {
   title.textContent = !plan.resume ? "Set up a macOS VM" : plan.finished ? `Check ${plan.vm}` : `Continue setting up ${plan.vm}`;
   subtitle.textContent = `On this Mac, for ${plan.host}`;
   planLead.textContent = !plan.resume
-    ? `Otti Desktop creates a macOS virtual machine on this Mac for your agents, and connects it to ${plan.host} as a worker.`
+    ? `The app creates a macOS virtual machine on this Mac for your agents, and connects it to ${plan.host} as a worker.`
     : `${plan.vm} is a macOS virtual machine on this Mac for your agents, a worker of ${plan.host}${plan.finished ? "." : " once its setup is done."}`;
   fill(planNote, plan.note);
   factVmTitle.textContent = plan.resume ? "The macOS VM" : "A new macOS VM";
@@ -292,15 +293,15 @@ function render(view: MacosVmSetupView): void {
     runSection.hidden = true;
     title.textContent = "Set up a macOS VM";
     subtitle.textContent = "";
-    showError(view.supported ? "Choose a server in Otti Desktop first." : "Setting up a macOS VM takes a Mac with Apple silicon.");
+    showError(view.supported ? "Choose a server in the app first." : "Setting up a macOS VM takes a Mac with Apple silicon.");
     button(primary, null, null);
     button(secondary, "Close", close);
   }
 }
 
 if (!setup) {
-  title.textContent = "Otti Desktop";
-  subtitle.textContent = "This page is part of Otti Desktop.";
+  title.textContent = APP_NAME;
+  subtitle.textContent = "This page is part of the desktop app.";
   button(primary, null, null);
   button(secondary, null, null);
 } else {
