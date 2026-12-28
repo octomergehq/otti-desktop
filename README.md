@@ -5,11 +5,12 @@ its own, keeps an icon in the tray (the menu bar on macOS) with what needs you, 
 chat asks you something, and runs this computer's worker and browser for you, so one download gets
 everything going.
 
-- **The web app** of the server you sign in to, in the app's own window: the same chats, New Chat,
-  Settings and everything else, always at the server's own version. Inside the app it adds what
-  only the app can do: **Start worker on this computer** and **Start browser on this computer** in
-  the worker and browser menus, **Open in VS Code**, **Reveal in Finder** and **Copy path** in a
-  branch's menu, and Settings → **This computer**.
+- **The web app** of the server you sign in to, in the app's own window: the same chats, New
+  Chat, Settings and everything else, always at the server's own version. Inside the app it adds
+  what only the app can do: this computer's worker at the top of the worker menus, with
+  **Start** and **Stop**, **Start browser on this computer** in the browser menu, **Open in VS
+  Code**, **Reveal in Finder** and **Copy path** in a branch's menu, and Settings → **This
+  computer**.
 - **A tray icon** with the count of chats that need you, a menu of them, and your worker's and
   browser's status with Start and Stop.
 - **Several servers:** sign in to more than one, such as octomerge.dev and your own installation,
@@ -168,17 +169,20 @@ computer** shows what each server may install, and **Revoke** there stops its cl
 - The browser needs Google Chrome. Stopping the browser, with **Stop**, by quitting the app or by
   signing out, leaves the Chrome your agents use open, with its tabs, and the next start picks it up
   again. Quit that Chrome yourself when you don't need it.
-- On Windows, the computer connects as a remote, and the app calls it one (**Start remote on this
-  computer**): agents run commands on it, and a worker with a workspace runs in WSL2. The app runs
-  its remote and browser there in a console without a window, and stops them as Ctrl+C does in a
-  terminal. Octomerge Connect doesn't run on Windows yet: run it in WSL.
+- On Windows, the computer connects as a remote, and the app calls it one: agents run commands
+  on it, and a worker with a workspace runs in WSL2. The app runs its remote and browser there
+  in a console without a window, and stops them as Ctrl+C does in a terminal. Octomerge Connect
+  doesn't run on Windows yet: run it in WSL.
 
 Each client's output is in the app's logs folder and in Settings → This computer. To make the app use
 its own Bun and Node.js even when the computer has them, start it with `OTTI_DESKTOP_OWN_RUNTIMES=1`.
 
 ### The app's worker and your other workers
 
-The app runs one worker of its own: the one **Start worker** starts. It keeps its state in a
+The app runs one worker of its own. The worker menus have it at the top, under **This
+computer**, whether it runs or not, with its state, or why it didn't start, and **Start** or
+**Stop**; so do Settings → This computer and the tray. **Stop** in the window asks first while
+your agents work on this computer, or commands or terminals run. The worker keeps its state in a
 folder of its own, `~/.local/share/otti-desktop/worker`, and its label is this computer's name
 followed by `-desktop` (such as `studio-mac-desktop`), so it is never the same worker as one you
 start with `otti-worker`.
@@ -189,9 +193,8 @@ are told to end and get up to 10 seconds to clean up, so stopping can take that 
 
 Workers you start yourself with `otti-worker`, on this computer, in WSL on Windows or anywhere
 else, are separate workers. They never stop the app from starting its own, and quitting the app
-leaves them running: the app stops only what it started. The worker menus mark the ones that run
-on this computer "this computer", as they mark the app's own, among the workers of the server
-you're signed in to:
+leaves them running: the app stops only what it started. The worker menus list them with your other
+workers and mark the ones that run on this computer "this computer":
 
 - a connected worker or remote with this computer's name and platform, whose state folder is on
   this computer and whose locks there say it runs;
@@ -207,7 +210,7 @@ Only a process that holds the app's worker's own state folder keeps the app from
 worker, since two copies of one worker can't run: an earlier run's worker the app couldn't take
 back, or a worker started by hand with that folder as its `--root`. While it runs, the app shows
 it as running ("started outside the app") in the worker menus, Settings → This computer and the
-tray, and Start worker comes back once it stops. When the worker is set to start with the app,
+tray, and **Start** comes back once it stops. When the worker is set to start with the app,
 the app starts it by itself once that process stops.
 
 If the app ends without stopping its worker (it crashed, or was force quit) and you open it again
