@@ -155,7 +155,9 @@ server expects, from the server's package registry, into the app's data folder t
 uses your computer's default state folder, so starting `otti-browser` by hand later finds the same
 browser; the worker keeps its state in a folder of its own (below).
 
-- The worker uses Git 2.42 or newer: install Git if your computer doesn't have it.
+- On macOS and Linux, the worker uses Git 2.42 or newer: install Git if your computer doesn't have it.
+  On Windows, agents' commands run in Git Bash, or in PowerShell while
+  [Git for Windows](https://git-scm.com/download/win) isn't installed.
 - The browser needs Google Chrome. Stopping the browser, with **Stop**, by quitting the app or by
   signing out, leaves the Chrome your agents use open, with its tabs, and the next start picks it up
   again. Quit that Chrome yourself when you don't need it.

@@ -216,7 +216,7 @@ export interface LocalClientStatus {
   /** The worker's label, or the browser's, as the server knows it. */
   label: string | null;
   startedAt: string | null;
-  /** Why it failed or can't run, in words. */
+  /** Why it failed or can't run, in words; while it runs, what its card says beside that. */
   lastError: string | null;
   /** While it is "stopped" because its settings on the server shut it down or removed it from the account; null
    * otherwise (`lastError` is then null too: it didn't fail). The app keeps it stopped, also across its own restarts,

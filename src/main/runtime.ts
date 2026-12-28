@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { app } from "electron";
-import { findBun } from "@ricsam/r5d-api/client-launch";
+import { findBun, findExecutable, searchPathOf } from "@ricsam/r5d-api/client-launch";
 import { clientHeaders, describeError } from "./http";
 import { log } from "./log";
 import { extractZip } from "./zip";
@@ -283,4 +283,28 @@ export async function ensureNodeRuntime(onProgress?: (message: string) => void, 
   return pendingNode.catch((error) => {
     throw new Error(`Can't get Node.js: ${describeError(error)}`);
   });
+}
+
+/**
+ * Whether this Windows computer has Git Bash, which a remote runs agents' commands in: without it, the remote only starts
+ * when it is told which shell to use. Looks where otti-worker does: on PATH, beside the git.exe on PATH, and where Git
+ * for Windows installs itself, for everyone or for this user (the app's PATH may be from before that). WSL's bash.exe,
+ * in System32 or from the Store in WindowsApps, starts a Linux instead.
+ */
+export function hasGitBash(): boolean {
+  const searchPath = (searchPathOf(process.env) ?? "")
+    .split(path.delimiter)
+    .filter((directory) => !/\\(?:system32|sysnative|windowsapps)\\?"?$/i.test(directory))
+    .join(path.delimiter);
+  if (findExecutable("bash.exe", searchPath)) return true;
+  const git = findExecutable("git.exe", searchPath);
+  const { ProgramW6432, ProgramFiles, "ProgramFiles(x86)": ProgramFilesX86, LOCALAPPDATA } = process.env;
+  const folders = [
+    // <Git>\cmd\git.exe, or <Git>\mingw64\bin\git.exe.
+    git && path.resolve(git, "..", ".."),
+    git && path.resolve(git, "..", "..", ".."),
+    ...[ProgramW6432, ProgramFiles, ProgramFilesX86].map((folder) => folder && path.join(folder, "Git")),
+    LOCALAPPDATA && path.join(LOCALAPPDATA, "Programs", "Git"),
+  ];
+  return folders.some((folder) => !!folder && fs.existsSync(path.join(folder, "bin", "bash.exe")));
 }

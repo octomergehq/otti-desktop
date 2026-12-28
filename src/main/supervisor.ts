@@ -10,7 +10,7 @@ import { clientEnd, failureText, failureWords, stoppedFromAccountIn } from "./cl
 import { describeError, requestJson } from "./http";
 import { log, RotatingLog } from "./log";
 import { binIn, clientEnvironment, installedVersionIn, installVerifiedPackages } from "./install";
-import { ensureNodeRuntime, ensureRuntime, type BunRuntime, type NodeRuntime } from "./runtime";
+import { ensureNodeRuntime, ensureRuntime, hasGitBash, type BunRuntime, type NodeRuntime } from "./runtime";
 import type { ClientRelease } from "./server-info";
 import { consentCovers, rememberConsent, settings, updateSettings } from "./settings";
 import {
@@ -76,6 +76,9 @@ function heldReason(held: HeldWorker, waiting = false): string {
 function unsupportedHere(kind: LocalClientKind): string | null {
   return kind === "connect" && process.platform === "win32" ? "Otti Connect doesn't run on Windows yet. Run it in WSL." : null;
 }
+
+/** What the remote's card says while agents' commands run in PowerShell, for want of Git Bash. */
+const POWERSHELL_NOTE = "Agents' commands run in PowerShell. To run them in Git Bash, install Git for Windows and start the remote again.";
 
 /** Output that says the client connected to the server, and that its start failed (its life
  * vest may restart it, so the process stays up while it fails). */
@@ -931,14 +934,20 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         current.workerLabels[origin] = label;
       });
     const args = ["start", "--base-url", origin];
+    let warning: string | null = null;
     // The app's worker keeps its state in a root of its own. On Windows a worker with a workspace runs in WSL2; this
     // computer itself connects as a remote.
     if (kind === "worker") args.push(...(process.platform === "win32" ? ["--remote"] : []), "--root", appWorkerRoot(), "--label", label!);
+    // Without Git Bash a remote doesn't start by itself. Every Windows has PowerShell.
+    if (kind === "worker" && process.platform === "win32" && !hasGitBash()) {
+      args.push("--shell", "powershell");
+      warning = POWERSHELL_NOTE;
+    }
     if (kind === "connect") {
       process_.folder = this.connectFolder();
       if (process_.folder) args.push("--config-dir", process_.folder);
     }
-    this.spawnClient(kind, bin, args, runtime, node, label, null);
+    this.spawnClient(kind, bin, args, runtime, node, label, warning);
     return this.status(kind);
   }
 
