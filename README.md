@@ -155,6 +155,13 @@ server expects, from the server's package registry, into the app's data folder t
 uses your computer's default state folder, so starting `otti-browser` by hand later finds the same
 browser; the worker keeps its state in a folder of its own (below).
 
+The app asks you before your server installs or runs anything here. When you approve the app together with your coding
+agents for a new account, it asks once: "Let your agents work on this computer?" **Allow** covers two programs from that
+server's package registry: Octomerge Connect, which runs the coding agents you have, and the worker, which runs their
+commands and keeps your projects. Your agents can then run commands on the computer and use its files, as you can.
+**Not Now** installs nothing, and each can still be started on its own, with a question of its own. Settings → **This
+computer** shows what each server may install, and **Revoke** there stops its clients and withdraws the permission.
+
 - On macOS and Linux, the worker uses Git 2.42 or newer: install Git if your computer doesn't have it.
   On Windows, agents' commands run in Git Bash, or in PowerShell while
   [Git for Windows](https://git-scm.com/download/win) isn't installed.

@@ -16,6 +16,7 @@ import {
 } from "@ricsam/r5d-api/client-login";
 import { clientConfigSignIn, clientCredentialKind, defaultClientConfigPath, type ClientCredential } from "@ricsam/r5d-api/client-connection";
 import { credentialAllows, normalizeCredentialScopes } from "@ricsam/r5d-api/credential-scopes";
+import { CONNECT_NAME } from "../shared/app-name";
 import type { ServerAccount, SignInState } from "../shared/bridge";
 import { describeError, errorOf, requestJson, sleep, clientHeaders, type JsonResult } from "./http";
 import { log } from "./log";
@@ -26,9 +27,16 @@ import { waitForSignInAnswer, type SignInCallback } from "./sign-in-callback";
  * so that the same sign-in also runs this computer's worker and browser. */
 export const DESKTOP_CLIENT_ID = "otti-desktop";
 const REQUESTED_SCOPES = ["full"] as const;
+/** Octomerge Connect as the server knows it, and what it asks for: to run this computer's coding agents for the
+ * person's chats, nothing else. */
+const CONNECT_CLIENT_ID = "otti-connect";
+const CONNECT_SCOPES = ["agents"] as const;
 /** How long the browser waits at the app's address for the app to be signed in, before it goes on to the page that says
  * so: usually far less. */
 const BROWSER_HOLD_MS = 5_000;
+/** How long the app looks for Octomerge Connect's sign-in once its own is approved: the page approves both, one right
+ * after the other. A server whose page doesn't know the second never answers it. */
+const CONNECT_SIGN_IN_WAIT_MS = 12_000;
 
 /** How long the app waits before it asks a server again to swap a sign-in of the earlier format, by why the last
  * request didn't: the server still issues the earlier format or predates the swap (it may switch while the app runs,
@@ -57,7 +65,10 @@ type SignInRequest = Pick<DeviceStart, "requestId" | "deviceCode"> & { intervalM
 
 /** A sign-in that the server started, for the person to decide in their browser. */
 interface StartedSignIn {
-  request: SignInRequest;
+  /** The app's own. */
+  app: SignInRequest;
+  /** Octomerge Connect's, which is decided along with it; null where it can't use one. */
+  connect: SignInRequest | null;
   /** The page that asks the person. */
   page: string;
   /** The code that the page shows too, for the person to compare; null where it asks without one. */
@@ -75,6 +86,22 @@ class SignInFailure extends Error {
   ) {
     super(message);
   }
+}
+
+/**
+ * Octomerge Connect's own sign-in, which the app asks for together with its own, so that the person approves both on one
+ * page instead of two. They stay two sign-ins: each allows only its own, and can be ended on its own. Signing out in the
+ * app ends both.
+ */
+export interface ConnectSignIn {
+  /** Whether Octomerge Connect can use one at `origin`: it runs on this system, and isn't signed in there yet. */
+  wanted(origin: string): boolean;
+  /** Keeps the approved one where Octomerge Connect reads it when it starts. Throws when it can't. */
+  save(origin: string, token: string): void;
+  /** The person left it out, and approved the app alone. */
+  leftOut(origin: string): void;
+  /** Forgets the one the app keeps, once Octomerge Connect stopped, and answers its token; null when there is none. */
+  end(origin: string): string | null;
 }
 
 /** What the app knows of one server's sign-in. */
@@ -119,6 +146,18 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
    * the entry it read before its request, so one that started then would save the earlier sign-in's new secret over
    * the sign-in just saved. */
   private readonly signingIn = new Map<string, AbortSignal>();
+  /** Per server, Octomerge Connect's sign-in that was asked for with the app's, until it is saved or won't come. */
+  private readonly connectSignIns = new Map<string, Promise<void>>();
+
+  constructor(private readonly connect: ConnectSignIn) {
+    super();
+  }
+
+  /** Waits for `origin`'s sign-in of Octomerge Connect while one that was asked for with the app's is under way: started
+   * meanwhile, it would ask for another. */
+  async connectSignedIn(origin: string): Promise<void> {
+    await this.connectSignIns.get(origin);
+  }
 
   /** The server the window shows. */
   get server(): string | null {
@@ -388,6 +427,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
    * page shows its approval page instead, with a code to compare, and the app polls for the decision.
    * A device sign-in already saved for the server that allows less than Full access is upgraded in place (sent as the
    * start's bearer), so the other clients on this computer keep working with the same credential.
+   * Where Octomerge Connect isn't signed in yet, its sign-in is asked for as well (`ConnectSignIn`).
    */
   async signIn(): Promise<SignInState> {
     const origin = this.server;
@@ -441,11 +481,13 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
         verificationUri: started.page,
         verificationUriComplete: started.page,
         expiresAt: started.expiresAt,
+        agents: started.connect !== null,
       };
       this.setSignIn(waiting);
       await openInBrowser(started.page);
       finishing = true;
-      void this.finish(origin, started, upgradeToken, beforeScopes, abort.signal);
+      const approved = this.finish(origin, started, upgradeToken, beforeScopes, abort.signal);
+      if (started.connect) this.collectConnectSignIn(origin, started.connect, approved, abort.signal);
       return waiting;
     } catch (error) {
       if (abort.signal.aborted) return this.signInState;
@@ -480,7 +522,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     try {
       const started = await requestJson(`${origin}/api/auth/device/desktop`, {
         method: "POST",
-        body: { deviceName, callback: callback.url },
+        body: { deviceName, callback: callback.url, agents: this.connect.wanted(origin) },
         headers: upgradeToken ? { authorization: `Bearer ${upgradeToken}` } : {},
         timeoutMs: 20_000,
         signal,
@@ -490,8 +532,8 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
         callback.close();
         return null;
       }
-      const { url, expiresAt, ...request } = startOf<SignInRequest & { url: string; expiresAt: string }>(origin, started);
-      return { request, page: ownPage(origin, url), userCode: null, expiresAt, callback };
+      const { url, agents, expiresAt, ...app } = startOf<SignInRequest & { url: string; expiresAt: string; agents?: SignInRequest }>(origin, started);
+      return { app, connect: agents ?? null, page: ownPage(origin, url).toString(), userCode: null, expiresAt, callback };
     } catch (error) {
       callback.close();
       throw error;
@@ -507,22 +549,25 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       timeoutMs: 20_000,
       signal,
     });
-    const request = startOf<DeviceStart>(origin, started);
-    return { request, page: ownPage(origin, request.verificationUriComplete), userCode: request.userCode, expiresAt: request.expiresAt, callback: null };
+    const app = startOf<DeviceStart>(origin, started);
+    // After the app's own: a server that takes only so many sign-ins from one address takes that one first.
+    const connect = await this.startConnectSignIn(origin, deviceName, signal);
+    return { app, connect, page: approvalPage(origin, app, connect), userCode: app.userCode, expiresAt: app.expiresAt, callback: null };
   }
 
   /** What the person decided about a sign-in; null once it ran out, or `signal` stopped it. */
-  private async decided(origin: string, { request, page, expiresAt, callback }: StartedSignIn, signal: AbortSignal): Promise<Exclude<DevicePoll, { status: "pending" }> | null> {
+  private async decided(origin: string, { app, connect, page, expiresAt, callback }: StartedSignIn, signal: AbortSignal): Promise<Exclude<DevicePoll, { status: "pending" }> | null> {
     const endsAtMs = new Date(expiresAt).getTime();
-    if (!callback) return this.decision(origin, request, endsAtMs, signal);
+    if (!callback) return this.decision(origin, app, endsAtMs, signal);
     const waiting = new AbortController();
     const answer = await Promise.race([callback.answer, sleep(Math.max(0, endsAtMs - Date.now()), AbortSignal.any([signal, waiting.signal]))]);
     waiting.abort();
     if (!answer) return null;
     if (answer.code === null) return { status: "denied" };
     void sleep(BROWSER_HOLD_MS, signal).then(() => callback.goOn(page));
-    // The app has had one half of the device code since the start, and the browser brought the other.
-    return this.decision(origin, { ...request, deviceCode: `${request.deviceCode}.${answer.code}` }, endsAtMs, signal, 0);
+    // The app has had one half of each device code since the start, and the browser brought the other.
+    for (const request of [app, connect]) if (request) request.deviceCode += `.${answer.code}`;
+    return this.decision(origin, app, endsAtMs, signal, 0);
   }
 
   /** What became of a device sign-in: polls until the person decided it, or until `endsAtMs` (null then, and once
@@ -571,11 +616,11 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     return null;
   }
 
-  /** Finishes the sign-in once the person decided it. */
-  private async finish(origin: string, started: StartedSignIn, upgradeToken: string | null, beforeScopes: string[], signal: AbortSignal): Promise<void> {
+  /** Finishes the app's sign-in once the person decided it. Resolves with whether it was approved. */
+  private async finish(origin: string, started: StartedSignIn, upgradeToken: string | null, beforeScopes: string[], signal: AbortSignal): Promise<boolean> {
     try {
       const state = await this.decided(origin, started, signal);
-      if (signal.aborted) return;
+      if (signal.aborted) return false;
       if (state?.status === "approved") {
         if (typeof state.token === "string" && state.token) {
           const token = state.token;
@@ -594,15 +639,15 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
           throw new SignInFailure(`${origin} approved the sign-in but sent no credential. Try again.`, "error");
         }
         await this.refresh(origin);
-        if (signal.aborted) return;
+        if (signal.aborted) return false;
         this.setSignIn({ state: "approved", account: this.account(origin) });
-        return;
+        return true;
       }
       if (!state || state.status === "expired") throw new SignInFailure("The sign-in expired before it was approved. Try again.", "expired");
       // The person's own Cancel in the browser is an answer, not a failure: the window offers to sign in, as before.
       if (state.status === "denied" && started.callback) {
         this.setSignIn({ state: "idle" });
-        return;
+        return false;
       }
       if (state.status === "denied") throw new SignInFailure("The sign-in was denied.", "denied");
       if (upgradeToken) {
@@ -611,19 +656,19 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
         const after = normalizeCredentialScopes(status?.scopes ?? []);
         if (status && after.join(",") !== normalizeCredentialScopes(beforeScopes).join(",")) {
           this.setSignIn({ state: "approved", account: this.account(origin) });
-          return;
+          return true;
         }
       }
       throw new SignInFailure("This sign-in was already used. Try again.", "error");
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted) return false;
       log.warn("Sign-in failed:", describeError(error));
       this.setSignIn({
         state: "failed",
         reason: error instanceof SignInFailure ? error.reason : "error",
         message: error instanceof Error ? error.message : String(error),
       });
-      return;
+      return false;
     } finally {
       started.callback?.goOn(started.page);
       started.callback?.close();
@@ -631,6 +676,54 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       // Saved, or ended: a swap may start for this server again.
       this.endSigningIn(origin, signal);
     }
+  }
+
+  /** Starts Octomerge Connect's sign-in, where it can use one. Null where it can't, or when the server starts none: it
+   * then asks for its own when it starts. */
+  private async startConnectSignIn(origin: string, deviceName: string, signal: AbortSignal): Promise<DeviceStart | null> {
+    if (!this.connect.wanted(origin)) return null;
+    try {
+      const started = await requestJson(`${origin}/api/auth/device/start`, {
+        method: "POST",
+        body: { deviceName, client: CONNECT_CLIENT_ID, scopes: [...CONNECT_SCOPES] },
+        timeoutMs: 5_000,
+        signal,
+      });
+      if (started.status === 201 && started.body && typeof started.body === "object") return started.body as DeviceStart;
+      log.info(`${origin} started no sign-in for ${CONNECT_NAME}: ${started.status} ${errorOf(started).message}`);
+    } catch (error) {
+      if (!signal.aborted) log.info(`${CONNECT_NAME}'s sign-in wasn't started:`, describeError(error));
+    }
+    return null;
+  }
+
+  /**
+   * Takes Octomerge Connect's sign-in once the app's own is `approved`, and saves it. Whatever goes wrong with it changes
+   * nothing about the app's: Octomerge Connect asks for its own when it starts.
+   */
+  private collectConnectSignIn(origin: string, start: SignInRequest, approved: Promise<boolean>, signal: AbortSignal): void {
+    const collected = (async () => {
+      if (!(await approved)) return;
+      const state = await this.decision(origin, start, Date.now() + CONNECT_SIGN_IN_WAIT_MS, signal, 0);
+      if (state?.status === "denied") this.connect.leftOut(origin);
+      if (state?.status !== "approved" || !state.token) {
+        log.info(`${CONNECT_NAME} wasn't signed in with the app (${state?.status ?? "not answered"}).`);
+        return;
+      }
+      try {
+        this.connect.save(origin, state.token);
+        log.info(`${CONNECT_NAME} was signed in to ${origin} with the app.`);
+      } catch (error) {
+        // Nothing keeps it: it is revoked again rather than left behind.
+        log.warn(`${CONNECT_NAME}'s sign-in can't be saved:`, describeError(error));
+        void revoke(origin, state.token);
+      }
+    })()
+      .catch((error: unknown) => log.warn(`${CONNECT_NAME}'s sign-in failed:`, describeError(error)))
+      .finally(() => {
+        if (this.connectSignIns.get(origin) === collected) this.connectSignIns.delete(origin);
+      });
+    this.connectSignIns.set(origin, collected);
   }
 
   /** Whether the sign-in saved for `origin` is an API key: the configuration keeps it as `apiKey`, or the server
@@ -666,6 +759,8 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     const token = this.token(origin);
     const apiKey = this.isApiKey(origin);
     if (origin === this.server) this.cancelSignIn();
+    const connectToken = origin ? this.connect.end(origin) : null;
+    if (origin && connectToken) await revoke(origin, connectToken);
     if (origin && token) {
       if (!apiKey) {
         try {
@@ -721,7 +816,7 @@ function startOf<T>(origin: string, started: JsonResult): T {
 }
 
 /** A page that the server sent for the person's decision: only an http(s) page of the server itself is opened. */
-function ownPage(origin: string, url: string): string {
+function ownPage(origin: string, url: string): URL {
   let page: URL;
   try {
     page = new URL(url, origin);
@@ -730,6 +825,15 @@ function ownPage(origin: string, url: string): string {
   }
   if ((page.protocol !== "https:" && page.protocol !== "http:") || page.origin !== origin)
     throw new SignInFailure("The server sent an approval link for another site; the sign-in was not opened.", "error");
+  return page;
+}
+
+/** The address of the approval page with the app's own code, and with the code of Octomerge Connect's sign-in
+ * (`agents`), which the page shows beside it. The page leads back to the app (`from`). */
+function approvalPage(origin: string, start: DeviceStart, connectStart: DeviceStart | null): string {
+  const page = ownPage(origin, start.verificationUriComplete);
+  if (connectStart) page.searchParams.set("agents", connectStart.userCode);
+  page.searchParams.set("from", "app");
   return page.toString();
 }
 

@@ -53,6 +53,7 @@ const CAPABILITIES: DesktopCapability[] = [
   "update-install",
   "editor",
   "keep-awake",
+  ...(process.platform === "win32" ? [] : (["start-together"] as const)),
   ...(macosVmSupported() ? (["macos-vms"] as const) : []),
   ...(isOfficial ? [] : (["ui-source"] as const)),
 ];
@@ -88,9 +89,15 @@ interface ServerRuntime {
 }
 
 async function main() {
-  const account = new AccountService();
   /** Each server the app keeps, and the one the window shows. */
   const runtimes = new Map<string, ServerRuntime>();
+  // A sign-in in the app asks for Octomerge Connect's as well, for the person to approve both on one page.
+  const account = new AccountService({
+    wanted: (origin) => runtimeOf(origin).supervisor.wantsConnectSignIn(),
+    save: (origin, token) => runtimeOf(origin).supervisor.saveConnectSignIn(token),
+    leftOut: (origin) => runtimeOf(origin).supervisor.leaveConnectOut(),
+    end: (origin) => runtimeOf(origin).supervisor.endConnectSignIn(),
+  });
   const updates = new Updates();
   let pendingNavigation: DesktopEvent | null = null;
   // A fork's UI (builds from source): served on this computer, its API requests passed to the connected server.
@@ -209,8 +216,8 @@ async function main() {
   }
 
   /** Asks the person in a native dialog (a server's request to install and run a client here). */
-  async function askPerson(message: string, detail: string): Promise<boolean> {
-    const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: APP_NAME, message, detail };
+  async function askPerson(message: string, detail: string, decline = "Cancel"): Promise<boolean> {
+    const options = { type: "question" as const, buttons: ["Allow", decline], defaultId: 1, cancelId: 1, noLink: true, title: APP_NAME, message, detail };
     const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
     if (window) mainWindow.show();
     const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
@@ -232,6 +239,7 @@ async function main() {
           signedIn: () => account.account(origin).signedIn,
           canRunWorker: () => account.account(origin).canRunWorker,
           canRunBrowser: () => account.canRunBrowser(origin),
+          connectSignedIn: () => account.connectSignedIn(origin),
         },
         async (releaseOrigin, token) => {
           // The release moves with the server's deploys: read it anew, and keep the last answer when it is out of reach.
@@ -774,9 +782,9 @@ async function main() {
           message: "Sign out on this computer?",
           detail: `${
             account.isApiKey(origin)
-              ? `This computer forgets its API key for ${new URL(origin).host}, and the command-line tools here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere. The app also stops the ${OWN_WORKER} and browser it runs for that server.`
-              : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and the command-line tools on this computer, which share it, are signed out too. The app also stops the ${OWN_WORKER} and browser it runs for that server.`
-          }${setupRunsFor(origin) ? " The macOS VM setup it runs for that server stops too." : ""}`,
+              ? `This computer forgets its API key for ${new URL(origin).host}, and the command-line tools here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere.`
+              : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and the command-line tools on this computer, which share it, are signed out too.`
+          } The app also stops the ${OWN_WORKER} and browser it runs for that server${runtimeOf(origin).supervisor.ownsConnectSignIn ? ", and disconnects your coding agents here" : ""}.${setupRunsFor(origin) ? " The macOS VM setup it runs for that server stops too." : ""}`,
         };
         const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
         if (answer.response !== 0) return visibleAccount(account.account());
@@ -806,6 +814,7 @@ async function main() {
       supervisor.start(kind, start, clicked === true, kind === "worker").catch((error) => log.error(`Starting the ${kind} failed:`, error));
       return supervisor.status(kind);
     },
+    startTogether: (clicked: boolean) => shownRuntime().supervisor.startTogether(clicked === true),
     stopClient: (kind: LocalClientKind) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
       return shownRuntime().supervisor.stop(kind);

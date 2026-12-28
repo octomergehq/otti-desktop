@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -31,6 +32,8 @@ import {
 } from "./this-computer";
 
 const KINDS: readonly LocalClientKind[] = ["worker", "browser", "connect"];
+/** What `startTogether` starts: the person's coding agents, and what runs their commands. */
+const TOGETHER: readonly LocalClientKind[] = ["connect", "worker"];
 /** How long a stop waits after SIGINT before SIGTERM, and after SIGTERM before SIGKILL. The worker and the browser on
  * Windows, which get Ctrl+C, have as long altogether before the end by force. */
 const STOP_GRACE_MS = 10_000;
@@ -120,6 +123,22 @@ export interface ClientServer {
   canRunWorker(): boolean;
   /** Whether the sign-in may connect a browser. */
   canRunBrowser(): boolean;
+  /** Waits for a sign-in of Octomerge Connect that was asked for with the app's, while it is under way. */
+  connectSignedIn(): Promise<void>;
+}
+
+/** Octomerge Connect's own folder, where it keeps its sign-in unless it is told another, and its settings in a folder. */
+const SHARED_CONNECT_FOLDER = path.join(os.homedir(), ".otti-connect");
+const CONNECT_SETTINGS = "connect.json";
+
+/** What Octomerge Connect saved in a folder; nothing where there is none, or it can't be read. */
+function readConnectSettings(folder: string): { baseUrl?: unknown; token?: unknown } {
+  try {
+    const saved: unknown = JSON.parse(fs.readFileSync(path.join(folder, CONNECT_SETTINGS), "utf8"));
+    return saved && typeof saved === "object" ? saved : {};
+  } catch {
+    return {};
+  }
 }
 
 /** The clients every server's supervisor started, in one file of the app's: a later run finds them there. */
@@ -244,8 +263,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   constructor(
     private readonly server: ClientServer,
     private readonly loadRelease: (origin: string, token: string) => Promise<ClientRelease | null>,
-    /** Asks the person in a native dialog; resolves with their answer. */
-    private readonly confirm: (message: string, detail: string) => Promise<boolean>,
+    /** Asks the person in a native dialog, with Allow and `decline` (Cancel unless told otherwise); resolves with their
+     * answer. */
+    private readonly confirm: (message: string, detail: string, decline?: string) => Promise<boolean>,
     /** Where another server's Octomerge Connect keeps its sign-in now, if one runs (`connectFolder`). */
     private readonly connectFoldersInUse: () => Array<string | null>,
   ) {
@@ -552,33 +572,84 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    * this run, and no start of theirs asks again (`declined`), so they weren't asked.
    */
   private async consent(kind: LocalClientKind, origin: string, release: ClientRelease): Promise<boolean | null> {
-    const packages = this.wantedPackages(kind, release).map(({ name }) => name);
-    if (consentCovers(origin, release.registry, packages)) return true;
+    if (this.allowed(kind, release)) return true;
     const open = this.asking.get(kind);
-    if (open) return open;
+    // An answer about two clients counts for this one with the packages it was about.
+    if (open) return (await open) && this.allowed(kind, release);
     if (this.declined.has(`${origin}\u0000${kind}`)) return null;
+    return this.ask([kind], release);
+  }
+
+  /** Whether the person allowed everything `kind` installs at the release, from its registry. */
+  private allowed(kind: LocalClientKind, release: ClientRelease): boolean {
+    return consentCovers(this.origin, release.registry, this.packageNames(kind, release));
+  }
+
+  /** Asks the person about `kinds` in one question, and keeps the answer for each of them: allowed, with the packages it
+   * installs, as if it had been asked alone, or declined. What asks about one of them meanwhile waits for it. */
+  private ask(kinds: LocalClientKind[], release: ClientRelease): Promise<boolean> {
+    const origin = this.origin;
+    const answer = this.confirm(...this.question(kinds, release))
+      .then((allowed) => {
+        for (const kind of kinds) {
+          if (allowed) rememberConsent(origin, release.registry, this.packageNames(kind, release));
+          else this.declined.add(`${origin}\u0000${kind}`);
+        }
+        if (!allowed) log.info(`Not installing the ${kinds.join(" and the ")} for ${origin}: the person cancelled.`);
+        return allowed;
+      })
+      .finally(() => {
+        for (const kind of kinds) this.asking.delete(kind);
+      });
+    for (const kind of kinds) this.asking.set(kind, answer);
+    return answer;
+  }
+
+  /** The question: a short heading (Windows cuts a long one off, and a server's host name can be long), the details, and
+   * the button that declines. */
+  private question(kinds: LocalClientKind[], release: ClientRelease): [message: string, detail: string, decline?: string] {
+    const host = new URL(this.origin).host;
+    // Only `startTogether` asks about more than one. What follows from it comes first: a native dialog can't set it in
+    // bold. The packages are in Settings: a newcomer, who meets this question first, can do nothing with their names.
+    if (kinds.length > 1)
+      return [
+        "Let your agents work on this computer?",
+        `They can then run commands on this computer and use its files, as you can.\n\n${host} asks to install two programs for that: ${CONNECT_NAME}, which runs the coding agents you have on this computer, and one that runs their commands and keeps your projects.\n\nFrom: ${release.registry}\nYou can withdraw this in Settings.`,
+        "Not Now",
+      ];
+    const kind = kinds[0]!;
     const names = { worker: `the ${OWN_WORKER}`, browser: "the browser client", connect: CONNECT_NAME };
     const what = {
       worker: "It will run commands and open terminals for your agents on this computer.",
       browser: "It will run a Chrome that your agents control on this computer.",
       connect: "It will run your coding agents on this computer for that server.",
     } as const;
-    const answer = this.confirm(
-      // A short heading: Windows cuts a long one off, and a server's host name can be long. The details name the server.
+    return [
       `Install ${names[kind]} on this computer?`,
-      `${new URL(origin).host} asks to install and run it here. ${what[kind]}\n\nServer: ${origin}\nPackages: ${packages.join(", ")}\nFrom: ${release.registry}\n\nYou can withdraw this in Settings.`,
-    )
-      .then((allowed) => {
-        if (allowed) rememberConsent(origin, release.registry, packages);
-        else {
-          this.declined.add(`${origin}\u0000${kind}`);
-          log.info(`Not installing the ${kind} for ${origin}: the person cancelled.`);
-        }
-        return allowed;
-      })
-      .finally(() => this.asking.delete(kind));
-    this.asking.set(kind, answer);
-    return answer;
+      `${host} asks to install and run it here. ${what[kind]}\n\nServer: ${this.origin}\nPackages: ${this.packageNames(kind, release).join(", ")}\nFrom: ${release.registry}\n\nYou can withdraw this in Settings.`,
+    ];
+  }
+
+  /**
+   * Starts Octomerge Connect and the worker, which together let the person's coding agents work on this computer. Where
+   * the person allowed neither here yet, one question asks for both. From then on each is on its own, as if it had been
+   * asked alone: what it installs is asked again when that changes, and one that was declined when the person starts it.
+   * `fromPerson` as in `start`.
+   */
+  async startTogether(fromPerson = false): Promise<LocalClientStatus[]> {
+    const release = await this.currentRelease(true).catch(() => null);
+    const kinds: LocalClientKind[] = [];
+    for (const kind of TOGETHER) {
+      // One that can't run here isn't asked about: a server that offers none, a worker without Full access, or whose
+      // state another process holds.
+      if (unsupportedHere(kind) || (release && !this.packageNames(kind, release).length) || (kind === "worker" && !this.server.canRunWorker()) || (await this.refusal(kind))) continue;
+      kinds.push(kind);
+    }
+    const toAsk = release ? kinds.filter((kind) => !this.allowed(kind, release) && !this.asking.has(kind) && (fromPerson || !this.declined.has(`${this.origin}\u0000${kind}`))) : [];
+    // Asked before they start: each start finds the question about its own client open, and waits for it.
+    if (release && toAsk.length > 1) this.ask(toAsk, release).catch((error: unknown) => log.warn("Can't ask about the agents and the worker:", describeError(error)));
+    for (const kind of kinds) this.start(kind, {}, fromPerson).catch((error: unknown) => log.error(`Starting the ${kind} failed:`, error));
+    return TOGETHER.map((kind) => this.status(kind));
   }
 
   /** Withdraws what the server was allowed to install and run here; the clients started for it stop. */
@@ -591,6 +662,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       if (current.stoppedFromAccount[origin]) delete current.stoppedFromAccount[origin];
     });
     this.emitStatuses();
+  }
+
+  /** The packages `kind` installs at the server's release: what the person allows. */
+  private packageNames(kind: LocalClientKind, release: ClientRelease): string[] {
+    return this.wantedPackages(kind, release).map(({ name }) => name);
   }
 
   /** What `kind` installs at the server's release: the front doors and their versions. */
@@ -920,6 +996,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       this.set(kind, { state: "failed", lastError: describeError(error) });
       return this.status(kind);
     }
+    // A sign-in that was approved with the app's a moment ago is saved first, or it would ask for another.
+    if (kind === "connect") await this.server.connectSignedIn();
     if (process_.stopRequested || this.disposed) {
       this.set(kind, { state: "stopped" });
       return this.status(kind);
@@ -960,20 +1038,73 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    * no longer needs. A server whose sign-in is in the app's folder already keeps it.
    */
   private connectFolder(): string | null {
-    // Beside the app's worker root, without spaces: the agents run from the folder.
-    const own = path.join(path.dirname(appWorkerRoot()), "connect", serverKey(this.origin));
-    const signedInHere = (folder: string) => {
-      try {
-        const saved = JSON.parse(fs.readFileSync(path.join(folder, "connect.json"), "utf8")) as { baseUrl?: unknown; token?: unknown };
-        return typeof saved.token === "string" && saved.token ? (saved.baseUrl === this.origin ? "this" : "another") : "none";
-      } catch {
-        return "none";
-      }
-    };
-    const shared = signedInHere(path.join(os.homedir(), ".otti-connect"));
+    const own = this.ownConnectFolder();
+    const shared = this.connectSignInIn(SHARED_CONNECT_FOLDER);
     if (shared === "this") return null;
-    if (shared === "another" || signedInHere(own) === "this") return own;
+    if (shared === "another" || this.connectSignInIn(own) === "this") return own;
     return this.connectFoldersInUse().includes(null) ? own : null;
+  }
+
+  /** The folder of the app's own, for this server, of `connectFolder`. */
+  private ownConnectFolder(): string {
+    // Beside the app's worker root, without spaces: the agents run from the folder.
+    return path.join(path.dirname(appWorkerRoot()), "connect", serverKey(this.origin));
+  }
+
+  /** Whose sign-in a folder of Octomerge Connect's holds. */
+  private connectSignInIn(folder: string): "this" | "another" | "none" {
+    const saved = readConnectSettings(folder);
+    return typeof saved.token === "string" && saved.token ? (saved.baseUrl === this.origin ? "this" : "another") : "none";
+  }
+
+  /** Whether Octomerge Connect can use a sign-in for the server: it runs on this system, has none there yet, and doesn't
+   * ask for one itself just now. */
+  wantsConnectSignIn(): boolean {
+    if (this.disposed || unsupportedHere("connect") || this.connectFolderInUse() !== undefined) return false;
+    return this.connectSignInIn(SHARED_CONNECT_FOLDER) !== "this" && this.connectSignInIn(this.ownConnectFolder()) !== "this";
+  }
+
+  /**
+   * Keeps a sign-in of Octomerge Connect's that the person approved with the app's, in the app's own folder, where
+   * `connectFolder` finds it: signing out in the app ends it too (`endConnectSignIn`), and a folder somebody signed in by
+   * hand stays theirs. As Octomerge Connect writes it: a file only the person can read, renamed into place. Throws when it
+   * can't be kept, or when Octomerge Connect has a sign-in there by now.
+   */
+  saveConnectSignIn(token: string): void {
+    if (!this.wantsConnectSignIn()) throw new Error(`${CONNECT_NAME} doesn't need it any more`);
+    const folder = this.ownConnectFolder();
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const file = path.join(folder, CONNECT_SETTINGS);
+    const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(temporary, `${JSON.stringify({ baseUrl: this.origin, token }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+      fs.renameSync(temporary, file);
+    } catch (error) {
+      fs.rmSync(temporary, { force: true });
+      throw error;
+    }
+  }
+
+  /** The person approved the app without Octomerge Connect: it doesn't start by itself, as it may have been set to before,
+   * and ask for the approval that they just didn't give. A start of theirs asks. */
+  leaveConnectOut(): void {
+    void this.setAutoStart("connect", false);
+    void this.stop("connect");
+  }
+
+  /** Forgets Octomerge Connect's sign-in in the app's own folder, once it stopped: the person signed out in the app.
+   * Answers its token, for the caller to revoke; null when there is none. */
+  endConnectSignIn(): string | null {
+    const folder = this.ownConnectFolder();
+    if (this.connectSignInIn(folder) !== "this") return null;
+    const { token } = readConnectSettings(folder);
+    fs.rmSync(path.join(folder, CONNECT_SETTINGS), { force: true });
+    return typeof token === "string" ? token : null;
+  }
+
+  /** Whether signing out in the app ends Octomerge Connect's sign-in too. */
+  get ownsConnectSignIn(): boolean {
+    return this.connectSignInIn(this.ownConnectFolder()) === "this";
   }
 
   /** The folder the server's Octomerge Connect runs with (null: its own), or undefined while it doesn't run. */

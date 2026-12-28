@@ -45,12 +45,15 @@
  * - 8: whether this computer is kept awake while agents work on it (capability "keep-awake": `keepAwake`,
  *   `setKeepAwake` and the "keep-awake" event).
  * - 9: a sign-in without a code (`SignInState`'s `userCode` is null then).
+ * - 10: one question for Octomerge Connect and the worker together (capability "start-together", on macOS and Linux:
+ *   `startTogether`), and whether a sign-in signs in this computer's coding agents too (`SignInState`'s `agents`). With an
+ *   app without the capability a UI starts each, and the app asks for each.
  *
  * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
  * app, the shell page). Change it only together.
  */
 
-export const BRIDGE_VERSION = 9;
+export const BRIDGE_VERSION = 10;
 
 /** The capabilities this app offers; UIs feature-check against them. */
 export type DesktopCapability =
@@ -72,7 +75,9 @@ export type DesktopCapability =
    * Mac with Apple silicon. */
   | "macos-vms"
   /** `keepAwake` and `setKeepAwake`: whether this computer is kept awake while agents work on it. */
-  | "keep-awake";
+  | "keep-awake"
+  /** `startTogether`. Not on Windows, where Octomerge Connect doesn't run and the app's worker keeps no projects. */
+  | "start-together";
 
 export type DesktopPlatform = "darwin" | "win32" | "linux";
 
@@ -184,6 +189,9 @@ export type SignInState =
       /** The page that asks the person, which the app opened. */
       verificationUriComplete: string;
       expiresAt: string;
+      /** Whether this computer's coding agents get their sign-in along with the app. Absent from apps before bridge 10,
+       * whose page's address says it (`agents`). */
+      agents?: boolean;
     }
   | { state: "approved"; account: ServerAccount }
   | { state: "failed"; reason: "denied" | "expired" | "error"; message: string };
@@ -377,6 +385,10 @@ export interface OttiDesktopBridge {
    * the client stays as it was, without a `lastError`, and from then on only a start that a click or key press asked for
    * brings the dialog up again. */
   startClient(kind: LocalClientKind, options?: ClientStartOptions): Promise<LocalClientStatus>;
+  /** Starts Octomerge Connect and the worker, so that the person's coding agents can work on this computer (capability
+   * "start-together"). Where neither was allowed here yet, the app asks the person once, for both; its answer counts for
+   * each as if it had been asked alone. Answers at once with their statuses, as `startClient` does. */
+  startTogether(): Promise<LocalClientStatus[]>;
   stopClient(kind: LocalClientKind): Promise<LocalClientStatus>;
   /** Turned on for a client the person hasn't allowed here yet, it asks them in the same dialog, and stays off when they
    * cancel. */

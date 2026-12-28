@@ -17,6 +17,7 @@ const METHODS = [
   "chooseServer",
   "clients",
   "startClient",
+  "startTogether",
   "stopClient",
   "setClientAutoStart",
   "clientLog",
@@ -56,7 +57,7 @@ for (const method of METHODS) bridge[method] = (...args: unknown[]) => ipcRender
 /** Calls that may bring up the app's dialog about installing software, with how many arguments each takes. After them the
  * main process gets whether a click or key press of the person's asked for it: once they declined, only that asks
  * again. The page can't make it up: this script reads the frame's own activation, and drops what the page adds. */
-const MAY_ASK = { startClient: 2, setClientAutoStart: 2, startMacosVm: 1, stopMacosVm: 2, deleteMacosVm: 1 } as const satisfies Partial<Record<(typeof METHODS)[number], number>>;
+const MAY_ASK = { startClient: 2, startTogether: 0, setClientAutoStart: 2, startMacosVm: 1, stopMacosVm: 2, deleteMacosVm: 1 } as const satisfies Partial<Record<(typeof METHODS)[number], number>>;
 for (const [method, count] of Object.entries(MAY_ASK))
   bridge[method] = (...args: unknown[]) => ipcRenderer.invoke("otti:invoke", method, [...Array.from({ length: count }, (_, index) => args[index]), navigator.userActivation.isActive]);
 bridge.on = (listener: (event: DesktopEvent) => void) => {
