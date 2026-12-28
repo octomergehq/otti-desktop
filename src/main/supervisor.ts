@@ -614,7 +614,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     if (kinds.length > 1)
       return [
         "Let your agents work on this computer?",
-        `They can then run commands on this computer and use its files, as you can.\n\n${host} asks to install two programs for that: ${CONNECT_NAME}, which runs the coding agents you have on this computer, and one that runs their commands and keeps your projects.\n\nFrom: ${release.registry}\nYou can withdraw this in Settings.`,
+        `They can then run commands on this computer and use its files, as you can.\n\n${host} asks to install two programs for that: ${CONNECT_NAME}, which runs the coding agents you have on this computer, and a worker, which runs their commands and keeps your projects.\n\nFrom: ${release.registry}\nYou can withdraw this in Settings.`,
         "Not Now",
       ];
     const kind = kinds[0]!;
