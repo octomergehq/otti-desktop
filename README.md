@@ -264,7 +264,7 @@ starts:
   prints it);
 - full access for agents: sudo without a password, automatic login and no screen lock, so keep the VM for them;
 - its worker, named after this computer (`<computer name>-vm`, such as `studio-mac-vm`), signs in to the server the
-  window shows, and the app approves that sign-in itself.
+  window shows. You approve that sign-in, as for any new computer: the window shows its code and opens the approval page.
 
 **Start** installs `otti-macos-vm` from the server's package registry, at the newest release there, as the app
 installs the clients: the first time, the app asks you to allow it in the same dialog. It then runs `otti-macos-vm
@@ -278,10 +278,8 @@ give, shows above the steps.
 - **When a step fails**, the window says why, and **Try Again** goes on where setup stopped: what it did stays done.
 - **Setup stops** when you quit the app (it asks first), sign out of the server, remove the server from the app or
   withdraw its permission to install and run software here. Set Up a macOS VM… then goes on where it stopped.
-- **The worker's sign-in.** The app approves it with its own sign-in on that server, and only once the server confirms
-  that the code belongs to the sign-in setup started: named `macOS VM (<VM name>)`, asking for Full access. When the
-  app can't approve it (its sign-in has less than Full access, say), the window shows the code and opens the approval
-  page for you.
+- **The worker's sign-in.** You approve it, as for any new computer: the window shows the code and opens the approval
+  page, and the request shows in the web app and on your phone too. Setup waits meanwhile, for as long as the code works.
 - **A VM named `otti-macos` that setup didn't make** is never taken over: setup makes `otti-macos-2` (or the next free
   name) instead, and the window says so before you start. A VM setup made for another server is left alone the same
   way, and one it made for this server goes on where it stopped.
@@ -457,8 +455,8 @@ source update from a feed on your own computer, for testing.
   `otti-macos-vm` three times; then your refusal stands until you open the app again.
 - The macOS VM's setup window is the app's own page, in a session of its own that reaches no network. Its preload
   exposes only the setup's few calls (`src/preload/setup.ts`), never the bridge, and the main process answers them
-  only for that window's page. The app approves the VM worker's sign-in only after the server confirms that the code
-  belongs to the sign-in setup started (named for the VM, asking for Full access).
+  only for that window's page. The app asks for the VM worker's sign-in to be approved only after the server confirms
+  that the code belongs to the sign-in setup started (named for the VM, asking for Full access).
 - Servers must be https (plain http only for localhost).
 - Any program or web page can hand the app a link of its scheme (`otti-desktop://`), so a link never
   makes it load an address: a chat link opens a chat only on a server the app keeps and you are

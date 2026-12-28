@@ -1158,7 +1158,6 @@ async function main() {
       {
         shownServer: () => account.server,
         signedIn: (origin) => account.account(origin).signedIn,
-        canApprove: (origin) => account.account(origin).canRunWorker,
         token: (origin) => account.token(origin),
         release,
         webOrigin: (origin) => runtimes.get(origin)?.bootstrap?.server.webOrigin ?? null,

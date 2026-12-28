@@ -132,8 +132,6 @@ export interface MacosVmSetupDeps {
   /** The server the app's window shows: a first start sets the VM up for it. */
   shownServer(): string | null;
   signedIn(origin: string): boolean;
-  /** Whether the app's sign-in there has Full access, which approving the VM's sign-in takes. */
-  canApprove(origin: string): boolean;
   token(origin: string): string | null;
   /** The server's client release (where its npm registry is), read anew. */
   release(origin: string): Promise<ClientRelease | null>;
@@ -282,7 +280,6 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
       note: choiceNote(choice, origin),
       workerLabel: choice.label ?? this.workerLabel,
       account: choice.account ?? ACCOUNT,
-      approval: this.deps.canApprove(origin) ? "automatic" : "manual",
     };
   }
 
@@ -620,10 +617,10 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
   }
 
   /**
-   * Approves the VM's sign-in with the app's own sign-in on the run's server: only after the server confirms that the
-   * code belongs to the sign-in setup started (named for the VM, asking for Full access). If that isn't so, or the
-   * server refuses (the app's sign-in can't approve Full access, say), the window shows the code and the approval page
-   * for the person to approve.
+   * Asks to approve the VM's sign-in with the app's own sign-in on the run's server: only after the server confirms that
+   * the code belongs to the sign-in setup started (named for the VM, asking for Full access). The server leaves a new
+   * computer to the person, so the window shows the code and the approval page, where they approve it. A server from
+   * before that approves it at once.
    */
   private async approve(run: Run, request: { userCode: string; verificationUriComplete: string; expiresAt: string | null }): Promise<void> {
     const signIn: MacosVmSignIn = { ...request, approval: "approving", reason: null };
@@ -651,7 +648,11 @@ export class MacosVmSetup extends EventEmitter<{ view: [MacosVmSetupView] }> {
         );
       if (run.signIn !== signIn || run.state !== "running") return;
       const approved = await requestJson(`${run.origin}/api/auth/device/approve`, { method: "POST", body: { userCode: request.userCode, scopes: ["full"] }, headers, timeoutMs: 20_000 });
-      if (!approved.ok) return manual(`${host} didn't take Otti Desktop's approval: ${errorOf(approved).message}`);
+      if (!approved.ok) {
+        const refusal = errorOf(approved);
+        // A new computer waits for the person themselves, whichever program asks for it.
+        return manual(refusal.code === "approval_required" ? "A new computer needs your own approval." : `${host} didn't take Otti Desktop's approval: ${refusal.message}`);
+      }
       log.info(`Approved the sign-in of the macOS VM ${run.vm}'s worker on ${run.origin}.`);
       if (run.signIn !== signIn) return;
       signIn.approval = "approved";

@@ -80,9 +80,6 @@ export interface MacosVmPlan {
   note: string | null;
   workerLabel: string;
   account: string;
-  /** Whether the app approves the worker's sign-in itself, or the person does in the browser (the app's sign-in can't
-   * approve Full access). */
-  approval: "automatic" | "manual";
 }
 
 /** A setup the app started (in this run of the app): under way, or how it ended. */

@@ -146,7 +146,7 @@ function stepWords(step: MacosVmStep, run: MacosVmRun): string | null {
 }
 
 function approvalWords(signIn: MacosVmSignIn): string {
-  if (signIn.approval === "approving") return `Approving code ${signIn.userCode} with this app's sign-in…`;
+  if (signIn.approval === "approving") return `Asking for code ${signIn.userCode} to be approved…`;
   if (signIn.approval === "approved") return `Otti Desktop approved code ${signIn.userCode}: the worker is signing in…`;
   return `Waiting for you to approve code ${signIn.userCode}`;
 }
@@ -267,10 +267,7 @@ function renderPlan(plan: MacosVmPlan): void {
   factDisk.hidden = plan.resume;
   factTime.textContent = !plan.resume ? "About 20 minutes." : plan.finished ? "A minute or two." : "Up to 10 minutes.";
   factWorkerTitle.replaceChildren(...words([["", "Its worker, "], ["code", plan.workerLabel], ["", ","]]));
-  factWorker.textContent =
-    plan.approval === "automatic"
-      ? `signs in to ${plan.host} by itself: Otti Desktop approves its sign-in with yours.`
-      : `signs in to ${plan.host}: approve its sign-in in your browser when setup asks, since this app's sign-in can't approve Full access.`;
+  factWorker.textContent = `signs in to ${plan.host}. Approve its sign-in in your browser when setup asks.`;
   fill(planBlocked, plan.blocked);
   fill(footerNote, null);
   button(primary, plan.resume ? (plan.finished ? "Check" : "Continue") : "Start", start, !plan.blocked);
