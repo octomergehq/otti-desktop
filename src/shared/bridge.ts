@@ -44,12 +44,13 @@
  *   `startMacosVm`, `stopMacosVm`, `deleteMacosVm`, `openMacosVmSetup` and the "macos-vms" event).
  * - 8: whether this computer is kept awake while agents work on it (capability "keep-awake": `keepAwake`,
  *   `setKeepAwake` and the "keep-awake" event).
+ * - 9: a sign-in without a code (`SignInState`'s `userCode` is null then).
  *
  * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
  * app, the shell page). Change it only together.
  */
 
-export const BRIDGE_VERSION = 8;
+export const BRIDGE_VERSION = 9;
 
 /** The capabilities this app offers; UIs feature-check against them. */
 export type DesktopCapability =
@@ -176,8 +177,11 @@ export type SignInState =
   | { state: "idle" }
   | {
       state: "waiting";
-      userCode: string;
+      /** The code that the page in the browser shows too, for the person to compare. Null where the page asks without
+       * one (from bridge 9, with a server that has that page) and brings the answer back to the app by itself. */
+      userCode: string | null;
       verificationUri: string;
+      /** The page that asks the person, which the app opened. */
       verificationUriComplete: string;
       expiresAt: string;
     }
@@ -359,7 +363,7 @@ export interface OttiDesktopBridge {
    * a server's own web app doesn't learn); keeping the server shows the page's server again. A new install uses the
    * default server, so the picker is for people who mean to use another one. */
   chooseServer(): Promise<void>;
-  /** Starts the device sign-in: opens the approval page in the system browser and reports
+  /** Signs in through the system browser: opens the server's page there, which asks the person, and reports
    * progress as "sign-in" events. Never signs in inside the app. */
   signIn(): Promise<SignInState>;
   cancelSignIn(): Promise<void>;

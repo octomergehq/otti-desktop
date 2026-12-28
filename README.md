@@ -52,8 +52,9 @@ and open it:
   itself when it must).
 
 Open the app and choose **Sign in with your browser**: it signs in to Octomerge
-(`https://octomerge.dev`). Your browser opens the approval page, where you approve the sign-in; the
-app never asks for your password itself, and its window never holds a web session. The sign-in is
+(`https://octomerge.dev`). Your browser asks whether to authorize the app. Choose **Authorize**, and
+the app is signed in, with full access to your account. It never asks for your password itself, and
+its window never holds a web session. The sign-in is
 saved in the computer's shared otti configuration
 (`~/.config/otti/config.json`), which `otti`, `otti-worker` and `otti-browser` on the same
 computer use too: if one of them is signed in already, the app uses that sign-in. A sign-in saved
@@ -63,9 +64,12 @@ same sign-in, with the same access, so nothing on the computer has to sign in ag
 
 If that sign-in can't show your chats, such as the sign-in of a computer that `otti-worker`
 connected as a remote or that only `otti-browser` uses, the app says so and asks you to sign in,
-which adds access to that same sign-in. The approval page asks for Full access, which also lets the
-app run this computer's worker and gives a remote on this computer what a worker gets, your secrets
-included: to keep the remote as it is, choose otti there instead.
+which gives that same sign-in full access. A remote on this computer then gets what a worker gets,
+your secrets included. You can take access away again in your server's Settings → CLI & API.
+
+The browser brings the answer to the app at an address on your own computer (`127.0.0.1`), so a
+sign-in page that somebody else sends you can't sign their app in. With a server from before this
+page, the browser and the app both show a code to compare instead.
 
 ### Other servers
 

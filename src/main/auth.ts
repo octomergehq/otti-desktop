@@ -17,14 +17,18 @@ import {
 import { clientConfigSignIn, clientCredentialKind, defaultClientConfigPath, type ClientCredential } from "@ricsam/r5d-api/client-connection";
 import { credentialAllows, normalizeCredentialScopes } from "@ricsam/r5d-api/credential-scopes";
 import type { ServerAccount, SignInState } from "../shared/bridge";
-import { describeError, errorOf, requestJson, sleep, clientHeaders } from "./http";
+import { describeError, errorOf, requestJson, sleep, clientHeaders, type JsonResult } from "./http";
 import { log } from "./log";
 import { settings, updateSettings } from "./settings";
+import { waitForSignInAnswer, type SignInCallback } from "./sign-in-callback";
 
 /** The credential client the server knows this app as, and what it asks for: Full access,
  * so that the same sign-in also runs this computer's worker and browser. */
 export const DESKTOP_CLIENT_ID = "otti-desktop";
 const REQUESTED_SCOPES = ["full"] as const;
+/** How long the browser waits at the app's address for the app to be signed in, before it goes on to the page that says
+ * so: usually far less. */
+const BROWSER_HOLD_MS = 5_000;
 
 /** How long the app waits before it asks a server again to swap a sign-in of the earlier format, by why the last
  * request didn't: the server still issues the earlier format or predates the swap (it may switch while the app runs,
@@ -47,6 +51,22 @@ type DevicePoll =
   | { status: "pending"; expiresAt: string; intervalMs: number }
   | { status: "approved"; credentialId: string; scopes?: string[]; token?: string; upgraded?: true }
   | { status: "denied" | "expired" | "consumed" };
+
+/** A sign-in as the app asks the server for the decision on it. */
+type SignInRequest = Pick<DeviceStart, "requestId" | "deviceCode"> & { intervalMs?: number };
+
+/** A sign-in that the server started, for the person to decide in their browser. */
+interface StartedSignIn {
+  request: SignInRequest;
+  /** The page that asks the person. */
+  page: string;
+  /** The code that the page shows too, for the person to compare; null where it asks without one. */
+  userCode: string | null;
+  expiresAt: string;
+  /** Where the browser brings the answer, on this computer; null for one with a code, whose decision the app asks the
+   * server for. */
+  callback: SignInCallback | null;
+}
 
 class SignInFailure extends Error {
   constructor(
@@ -363,10 +383,11 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
   }
 
   /**
-   * The device sign-in: asks the server for a code, opens the approval page in the system
-   * browser and polls until the person approves it there. A device sign-in already saved for
-   * the server that allows less than Full access is upgraded in place (sent as the start's
-   * bearer), so the other clients on this computer keep working with the same credential.
+   * Signs in through the person's browser: opens the server's page there, which asks whether to authorize the app, and
+   * takes the answer that the browser brings back to this computer (`waitForSignInAnswer`). A server from before that
+   * page shows its approval page instead, with a code to compare, and the app polls for the decision.
+   * A device sign-in already saved for the server that allows less than Full access is upgraded in place (sent as the
+   * start's bearer), so the other clients on this computer keep working with the same credential.
    */
   async signIn(): Promise<SignInState> {
     const origin = this.server;
@@ -378,8 +399,8 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     this.cancelSignIn();
     const abort = new AbortController();
     this.signInAbort = abort;
-    /** Whether the poll took over the sign-in (and with it `signingIn`). */
-    let polling = false;
+    /** Whether `finish` took over the sign-in (and with it `signingIn`). */
+    let finishing = false;
     try {
       assertClientConfigWritable(this.configPath, "No sign-in was started.");
       // The machine's sign-in for the server, in either format (`otti_…`, or `r5d_…` before the swap).
@@ -410,34 +431,21 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       if (abort.signal.aborted) return this.signInState;
       this.signingIn.set(origin, abort.signal);
       await this.swapped(origin);
-      const started = await requestJson(`${origin}/api/auth/device/start`, {
-        method: "POST",
-        body: { deviceName: defaultClientDeviceName(), client: DESKTOP_CLIENT_ID, scopes: [...REQUESTED_SCOPES] },
-        headers: upgradeToken ? { authorization: `Bearer ${upgradeToken}` } : {},
-        timeoutMs: 20_000,
-        signal: abort.signal,
-      });
-      if (started.status !== 201 || !started.body || typeof started.body !== "object") {
-        const reason = errorOf(started).message;
-        throw new SignInFailure(
-          started.status === 400 && /client/i.test(reason)
-            ? `${origin} doesn't offer sign-in for this app yet (${reason}).`
-            : `${origin} did not start the sign-in: ${started.status} ${reason}`,
-          "error",
-        );
-      }
-      const start = started.body as DeviceStart;
+      const deviceName = defaultClientDeviceName();
+      const started =
+        (await this.startInBrowser(origin, deviceName, upgradeToken, abort.signal)) ?? (await this.startWithCode(origin, deviceName, upgradeToken, abort.signal));
+      if (abort.signal.aborted) return this.signInState;
       const waiting: SignInState = {
         state: "waiting",
-        userCode: start.userCode,
-        verificationUri: start.verificationUri,
-        verificationUriComplete: start.verificationUriComplete,
-        expiresAt: start.expiresAt,
+        userCode: started.userCode,
+        verificationUri: started.page,
+        verificationUriComplete: started.page,
+        expiresAt: started.expiresAt,
       };
       this.setSignIn(waiting);
-      await openApprovalPage(origin, start.verificationUriComplete);
-      polling = true;
-      void this.poll(origin, start, upgradeToken, beforeScopes, abort.signal);
+      await openInBrowser(started.page);
+      finishing = true;
+      void this.finish(origin, started, upgradeToken, beforeScopes, abort.signal);
       return waiting;
     } catch (error) {
       if (abort.signal.aborted) return this.signInState;
@@ -449,8 +457,8 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       this.setSignIn(failed);
       return failed;
     } finally {
-      // The poll ends it once it has saved what the approval issued; any other way out of here ends it now.
-      if (!polling) this.endSigningIn(origin, abort.signal);
+      // `finish` ends it once it has saved what the approval issued; any other way out of here ends it now.
+      if (!finishing) this.endSigningIn(origin, abort.signal);
     }
   }
 
@@ -458,86 +466,155 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     if (this.signingIn.get(origin) === signal) this.signingIn.delete(origin);
   }
 
-  private async poll(origin: string, start: DeviceStart, upgradeToken: string | null, beforeScopes: string[], signal: AbortSignal) {
-    const expiresAtMs = new Date(start.expiresAt).getTime();
-    let intervalMs = start.intervalMs || 5_000;
-    let nextDelayMs = intervalMs;
-    let transientBackoffMs = 1_000;
+  /** Starts a sign-in that the person authorizes with one click, in the browser on this computer. Null where that
+   * doesn't work: with a server from before it, or where the app can't wait for the answer here. */
+  private async startInBrowser(origin: string, deviceName: string, upgradeToken: string | null, signal: AbortSignal): Promise<StartedSignIn | null> {
+    let callback: SignInCallback;
     try {
-      while (Date.now() < expiresAtMs) {
-        await sleep(Math.min(nextDelayMs, Math.max(0, expiresAtMs - Date.now())), signal);
-        if (signal.aborted) return;
-        let polled;
-        try {
-          polled = await requestJson(`${origin}/api/auth/device/poll/${encodeURIComponent(start.requestId)}`, {
-            method: "POST",
-            body: { deviceCode: start.deviceCode },
-            timeoutMs: 20_000,
-            signal,
+      callback = await waitForSignInAnswer();
+    } catch (error) {
+      log.warn("The app can't wait for the browser's answer on this computer, so the sign-in takes a code:", describeError(error));
+      return null;
+    }
+    signal.addEventListener("abort", () => callback.close(), { once: true });
+    try {
+      const started = await requestJson(`${origin}/api/auth/device/desktop`, {
+        method: "POST",
+        body: { deviceName, callback: callback.url },
+        headers: upgradeToken ? { authorization: `Bearer ${upgradeToken}` } : {},
+        timeoutMs: 20_000,
+        signal,
+      });
+      // A server that doesn't know this route takes it for one that needs a sign-in.
+      if ([401, 403, 404].includes(started.status)) {
+        callback.close();
+        return null;
+      }
+      const { url, expiresAt, ...request } = startOf<SignInRequest & { url: string; expiresAt: string }>(origin, started);
+      return { request, page: ownPage(origin, url), userCode: null, expiresAt, callback };
+    } catch (error) {
+      callback.close();
+      throw error;
+    }
+  }
+
+  /** Starts one whose approval page shows a code, for the person to compare with the app's. */
+  private async startWithCode(origin: string, deviceName: string, upgradeToken: string | null, signal: AbortSignal): Promise<StartedSignIn> {
+    const started = await requestJson(`${origin}/api/auth/device/start`, {
+      method: "POST",
+      body: { deviceName, client: DESKTOP_CLIENT_ID, scopes: [...REQUESTED_SCOPES] },
+      headers: upgradeToken ? { authorization: `Bearer ${upgradeToken}` } : {},
+      timeoutMs: 20_000,
+      signal,
+    });
+    const request = startOf<DeviceStart>(origin, started);
+    return { request, page: ownPage(origin, request.verificationUriComplete), userCode: request.userCode, expiresAt: request.expiresAt, callback: null };
+  }
+
+  /** What the person decided about a sign-in; null once it ran out, or `signal` stopped it. */
+  private async decided(origin: string, { request, page, expiresAt, callback }: StartedSignIn, signal: AbortSignal): Promise<Exclude<DevicePoll, { status: "pending" }> | null> {
+    const endsAtMs = new Date(expiresAt).getTime();
+    if (!callback) return this.decision(origin, request, endsAtMs, signal);
+    const waiting = new AbortController();
+    const answer = await Promise.race([callback.answer, sleep(Math.max(0, endsAtMs - Date.now()), AbortSignal.any([signal, waiting.signal]))]);
+    waiting.abort();
+    if (!answer) return null;
+    if (answer.code === null) return { status: "denied" };
+    void sleep(BROWSER_HOLD_MS, signal).then(() => callback.goOn(page));
+    // The app has had one half of the device code since the start, and the browser brought the other.
+    return this.decision(origin, { ...request, deviceCode: `${request.deviceCode}.${answer.code}` }, endsAtMs, signal, 0);
+  }
+
+  /** What became of a device sign-in: polls until the person decided it, or until `endsAtMs` (null then, and once
+   * `signal` stopped it). `firstDelayMs`: before the first poll, the server's interval unless told otherwise. */
+  private async decision(origin: string, start: SignInRequest, endsAtMs: number, signal: AbortSignal, firstDelayMs?: number): Promise<Exclude<DevicePoll, { status: "pending" }> | null> {
+    let intervalMs = start.intervalMs || 5_000;
+    let nextDelayMs = firstDelayMs ?? intervalMs;
+    let transientBackoffMs = 1_000;
+    while (Date.now() < endsAtMs) {
+      await sleep(Math.min(nextDelayMs, Math.max(0, endsAtMs - Date.now())), signal);
+      if (signal.aborted) return null;
+      let polled;
+      try {
+        polled = await requestJson(`${origin}/api/auth/device/poll/${encodeURIComponent(start.requestId)}`, {
+          method: "POST",
+          body: { deviceCode: start.deviceCode },
+          timeoutMs: 20_000,
+          signal,
+        });
+      } catch {
+        if (signal.aborted) return null;
+        const retry = advanceTransientDevicePollBackoff(intervalMs, transientBackoffMs);
+        nextDelayMs = retry.delayMs;
+        transientBackoffMs = retry.nextBackoffMs;
+        continue;
+      }
+      if (polled.status === 429) {
+        const body = polled.body as { intervalMs?: unknown } | null;
+        if (typeof body?.intervalMs === "number") intervalMs = body.intervalMs;
+        nextDelayMs = intervalMs;
+        continue;
+      }
+      if (polled.status === 408 || polled.status >= 500) {
+        const retry = advanceTransientDevicePollBackoff(intervalMs, transientBackoffMs);
+        nextDelayMs = retry.delayMs;
+        transientBackoffMs = retry.nextBackoffMs;
+        continue;
+      }
+      if (polled.status !== 200) throw new SignInFailure(`${origin} rejected the sign-in: ${polled.status} ${errorOf(polled).message}`, "error");
+      transientBackoffMs = 1_000;
+      const state = polled.body as DevicePoll;
+      if (state.status !== "pending") return state;
+      intervalMs = state.intervalMs || intervalMs;
+      nextDelayMs = intervalMs;
+    }
+    return null;
+  }
+
+  /** Finishes the sign-in once the person decided it. */
+  private async finish(origin: string, started: StartedSignIn, upgradeToken: string | null, beforeScopes: string[], signal: AbortSignal): Promise<void> {
+    try {
+      const state = await this.decided(origin, started, signal);
+      if (signal.aborted) return;
+      if (state?.status === "approved") {
+        if (typeof state.token === "string" && state.token) {
+          const token = state.token;
+          await saveIssuedCredential({
+            configPath: this.configPath,
+            origin,
+            credential: { token },
+            headers: clientHeaders(),
+            unsaved: (detail, revoked) =>
+              `The sign-in was approved, but it can't be saved to ${this.configPath}: ${detail}. ${revoked ? "The credential was revoked again." : "Revoke this device in the server's settings."}`,
           });
-        } catch {
-          if (signal.aborted) return;
-          const retry = advanceTransientDevicePollBackoff(intervalMs, transientBackoffMs);
-          nextDelayMs = retry.delayMs;
-          transientBackoffMs = retry.nextBackoffMs;
-          continue;
+          this.configCache = null;
+          // A new credential replaced an earlier one that couldn't be upgraded: sign that one out.
+          if (upgradeToken && upgradeToken !== token) void revoke(origin, upgradeToken);
+        } else if (!(state.upgraded && upgradeToken)) {
+          throw new SignInFailure(`${origin} approved the sign-in but sent no credential. Try again.`, "error");
         }
-        if (polled.status === 429) {
-          const body = polled.body as { intervalMs?: unknown } | null;
-          if (typeof body?.intervalMs === "number") intervalMs = body.intervalMs;
-          nextDelayMs = intervalMs;
-          continue;
-        }
-        if (polled.status === 408 || polled.status >= 500) {
-          const retry = advanceTransientDevicePollBackoff(intervalMs, transientBackoffMs);
-          nextDelayMs = retry.delayMs;
-          transientBackoffMs = retry.nextBackoffMs;
-          continue;
-        }
-        if (polled.status !== 200) throw new SignInFailure(`${origin} rejected the sign-in: ${polled.status} ${errorOf(polled).message}`, "error");
-        transientBackoffMs = 1_000;
-        const state = polled.body as DevicePoll;
-        if (state.status === "pending") {
-          intervalMs = state.intervalMs || intervalMs;
-          nextDelayMs = intervalMs;
-          continue;
-        }
-        if (state.status === "approved") {
-          if (typeof state.token === "string" && state.token) {
-            const token = state.token;
-            await saveIssuedCredential({
-              configPath: this.configPath,
-              origin,
-              credential: { token },
-              headers: clientHeaders(),
-              unsaved: (detail, revoked) =>
-                `The sign-in was approved, but it can't be saved to ${this.configPath}: ${detail}. ${revoked ? "The credential was revoked again." : "Revoke this device in the server's settings."}`,
-            });
-            this.configCache = null;
-            // A new credential replaced an earlier one that couldn't be upgraded: sign that one out.
-            if (upgradeToken && upgradeToken !== token) void revoke(origin, upgradeToken);
-          } else if (!(state.upgraded && upgradeToken)) {
-            throw new SignInFailure(`${origin} approved the sign-in but sent no credential. Try again.`, "error");
-          }
-          await this.refresh(origin);
-          if (signal.aborted) return;
+        await this.refresh(origin);
+        if (signal.aborted) return;
+        this.setSignIn({ state: "approved", account: this.account(origin) });
+        return;
+      }
+      if (!state || state.status === "expired") throw new SignInFailure("The sign-in expired before it was approved. Try again.", "expired");
+      // The person's own Cancel in the browser is an answer, not a failure: the window offers to sign in, as before.
+      if (state.status === "denied" && started.callback) {
+        this.setSignIn({ state: "idle" });
+        return;
+      }
+      if (state.status === "denied") throw new SignInFailure("The sign-in was denied.", "denied");
+      if (upgradeToken) {
+        await this.refresh(origin);
+        const status = this.states.get(origin)?.status ?? null;
+        const after = normalizeCredentialScopes(status?.scopes ?? []);
+        if (status && after.join(",") !== normalizeCredentialScopes(beforeScopes).join(",")) {
           this.setSignIn({ state: "approved", account: this.account(origin) });
           return;
         }
-        if (state.status === "expired") throw new SignInFailure("The sign-in expired before it was approved. Try again.", "expired");
-        if (state.status === "denied") throw new SignInFailure("The sign-in was denied.", "denied");
-        if (upgradeToken) {
-          await this.refresh(origin);
-          const status = this.states.get(origin)?.status ?? null;
-          const after = normalizeCredentialScopes(status?.scopes ?? []);
-          if (status && after.join(",") !== normalizeCredentialScopes(beforeScopes).join(",")) {
-            this.setSignIn({ state: "approved", account: this.account(origin) });
-            return;
-          }
-        }
-        throw new SignInFailure("This sign-in was already used. Try again.", "error");
       }
-      throw new SignInFailure("The sign-in expired before it was approved. Try again.", "expired");
+      throw new SignInFailure("This sign-in was already used. Try again.", "error");
     } catch (error) {
       if (signal.aborted) return;
       log.warn("Sign-in failed:", describeError(error));
@@ -546,7 +623,10 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
         reason: error instanceof SignInFailure ? error.reason : "error",
         message: error instanceof Error ? error.message : String(error),
       });
+      return;
     } finally {
+      started.callback?.goOn(started.page);
+      started.callback?.close();
       if (this.signInAbort?.signal === signal) this.signInAbort = null;
       // Saved, or ended: a swap may start for this server again.
       this.endSigningIn(origin, signal);
@@ -628,19 +708,35 @@ async function revoke(origin: string, token: string) {
   }
 }
 
-/** Opens the approval page in the system browser: only an http(s) page of the server itself. */
-async function openApprovalPage(origin: string, url: string) {
-  let parsed: URL;
+/** What a server answered when it started a sign-in; throws what went wrong when it started none. */
+function startOf<T>(origin: string, started: JsonResult): T {
+  if (started.status === 201 && started.body && typeof started.body === "object") return started.body as T;
+  const reason = errorOf(started).message;
+  throw new SignInFailure(
+    started.status === 400 && /client/i.test(reason)
+      ? `${origin} doesn't offer sign-in for this app yet (${reason}).`
+      : `${origin} did not start the sign-in: ${started.status} ${reason}`,
+    "error",
+  );
+}
+
+/** A page that the server sent for the person's decision: only an http(s) page of the server itself is opened. */
+function ownPage(origin: string, url: string): string {
+  let page: URL;
   try {
-    parsed = new URL(url, origin);
+    page = new URL(url, origin);
   } catch {
     throw new SignInFailure("The server sent an approval link that isn't a URL.", "error");
   }
-  if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.origin !== origin)
+  if ((page.protocol !== "https:" && page.protocol !== "http:") || page.origin !== origin)
     throw new SignInFailure("The server sent an approval link for another site; the sign-in was not opened.", "error");
+  return page.toString();
+}
+
+async function openInBrowser(page: string) {
   try {
-    await shell.openExternal(parsed.toString());
+    await shell.openExternal(page);
   } catch (error) {
-    log.warn("Can't open the approval page:", describeError(error));
+    log.warn("Can't open the sign-in's page:", describeError(error));
   }
 }

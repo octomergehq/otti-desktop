@@ -712,7 +712,7 @@ async function main() {
   });
   account.on("sign-in", (signIn) => {
     send({ type: "sign-in", signIn: signIn.state === "approved" ? { ...signIn, account: visibleAccount(signIn.account) } : signIn });
-    if (signIn.state === "approved") mainWindow.show();
+    if (signIn.state === "approved") mainWindow.show(true);
   });
   account.on("unauthorized", (origin) => checkSignInSoon(origin));
   // otti on this computer signed in or out somewhere, or a sign-in was swapped for the current format (by the app or

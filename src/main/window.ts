@@ -186,13 +186,21 @@ export class MainWindow {
     return !!this.window && !this.window.isDestroyed() && this.window.isVisible() && !this.window.isMinimized();
   }
 
-  show(): void {
+  /** Shows the window, in front. `above`: also where Windows doesn't let the app come to the front, because the person's
+   * last click went to another program, as after an approval in the browser. The window would only flash in the taskbar;
+   * on top of the others it may go, and the person clicks into it. */
+  show(above = false): void {
     if (!this.window || this.window.isDestroyed()) this.create(true);
     const window = this.window!;
     if (window.isMinimized()) window.restore();
     window.show();
     window.focus();
     if (process.platform === "darwin") app.focus({ steal: true });
+    if (above && process.platform === "win32") {
+      window.setAlwaysOnTop(true);
+      window.setAlwaysOnTop(false);
+      window.flashFrame(false);
+    }
   }
 
   /** The UI called the bridge: it runs. */
