@@ -36,8 +36,14 @@ import {
 } from "./this-computer";
 
 const KINDS: readonly LocalClientKind[] = [...WORKER_KINDS, "browser", "connect"];
-/** What `startTogether` starts: the person's coding agents, and what runs their commands. */
-const TOGETHER: readonly LocalClientKind[] = ["connect", "worker"];
+/** What `startTogether` starts: the person's coding agents, what runs their commands, and their browser. */
+const TOGETHER: readonly LocalClientKind[] = ["connect", "worker", "browser"];
+/** The clients of `startTogether` in the one question about them: what each does for the agents. */
+const TOGETHER_FOR: Partial<Record<LocalClientKind, string>> = {
+  connect: `${CONNECT_NAME}, which runs the coding agents you have on this computer`,
+  worker: "a worker, which runs their commands and keeps your projects",
+  browser: "a browser client, which opens a Chrome of their own when they need one",
+};
 /** How long a stop waits after SIGINT before SIGTERM, and after SIGTERM before SIGKILL. The worker and the browser on
  * Windows, which get Ctrl+C, have as long altogether before the end by force. */
 const STOP_GRACE_MS = 10_000;
@@ -634,12 +640,16 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     const host = new URL(this.origin).host;
     // Only `startTogether` asks about more than one. What follows from it comes first: a native dialog can't set it in
     // bold. The packages are in Settings: a newcomer, who meets this question first, can do nothing with their names.
-    if (kinds.length > 1)
+    if (kinds.length > 1) {
+      const programs = kinds.map((kind) => TOGETHER_FOR[kind]!);
+      const last = programs.pop()!;
+      const [count, list] = programs.length > 1 ? ["three", `${programs.join("; ")}; and ${last}`] : ["two", `${programs[0]}, and ${last}`];
       return [
         "Let your agents work on this computer?",
-        `They can then run commands on this computer and use its files, as you can.\n\n${host} asks to install two programs for that: ${CONNECT_NAME}, which runs the coding agents you have on this computer, and a worker, which runs their commands and keeps your projects.\n\nFrom: ${release.registry}\nYou can withdraw this in Settings.`,
+        `They can then run commands on this computer and use its files, as you can.\n\n${host} asks to install ${count} programs for that: ${list}.\n\nFrom: ${release.registry}\nYou can withdraw this in Settings.`,
         "Not Now",
       ];
+    }
     const kind = kinds[0]!;
     const names = { worker: `the ${OWN_WORKER}`, remote: "the remote", browser: "the browser client", connect: CONNECT_NAME };
     const what = {
@@ -655,23 +665,24 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   /**
-   * Starts Octomerge Connect and the worker, which together let the person's coding agents work on this computer. Where
-   * the person allowed neither here yet, one question asks for both. From then on each is on its own, as if it had been
-   * asked alone: what it installs is asked again when that changes, and one that was declined when the person starts it.
+   * Starts Octomerge Connect, the worker and the browser, which together let the person's coding agents work on this
+   * computer. One question asks for those the person didn't allow here yet. From then on each is on its own, as if it had
+   * been asked alone: what it installs is asked again when that changes, and one that was declined when the person starts it.
    * `fromPerson` as in `start`.
    */
   async startTogether(fromPerson = false): Promise<LocalClientStatus[]> {
     const release = await this.currentRelease(true).catch(() => null);
     const kinds: LocalClientKind[] = [];
     for (const kind of TOGETHER) {
-      // One that can't run here isn't asked about: a server that offers none, a worker without Full access, or whose
-      // state another process holds.
-      if (unsupportedHere(kind) || (release && !this.packageNames(kind, release).length) || (kind === "worker" && !this.server.canRunWorker()) || (await this.refusal(kind))) continue;
+      // One that can't run here isn't asked about: a server that offers none, a sign-in without the access it needs, or a
+      // worker whose state another process holds.
+      if (unsupportedHere(kind) || (release && !this.packageNames(kind, release).length)) continue;
+      if ((kind === "worker" && !this.server.canRunWorker()) || (kind === "browser" && !this.server.canRunBrowser()) || (await this.refusal(kind))) continue;
       kinds.push(kind);
     }
     const toAsk = release ? kinds.filter((kind) => !this.allowed(kind, release) && !this.asking.has(kind) && (fromPerson || !this.declined.has(`${this.origin}\u0000${kind}`))) : [];
     // Asked before they start: each start finds the question about its own client open, and waits for it.
-    if (release && toAsk.length > 1) this.ask(toAsk, release).catch((error: unknown) => log.warn("Can't ask about the agents and the worker:", describeError(error)));
+    if (release && toAsk.length > 1) this.ask(toAsk, release).catch((error: unknown) => log.warn("Can't ask about the agents, the worker and the browser:", describeError(error)));
     for (const kind of kinds) this.start(kind, {}, fromPerson).catch((error: unknown) => log.error(`Starting the ${kind} failed:`, error));
     return TOGETHER.map((kind) => this.status(kind));
   }
@@ -1167,7 +1178,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       : onNode
         ? [node.node, [bin, ...args]]
         : [process.execPath, [this.unpackedPath("client-host.cjs"), bin, ...args]];
-    const env = inConsole || onNode ? this.clientEnvironment(runtime, node) : { ...this.clientEnvironment(runtime, node), ELECTRON_RUN_AS_NODE: "1" };
+    const env: NodeJS.ProcessEnv = {
+      ...this.clientEnvironment(runtime, node),
+      ...(inConsole || onNode ? {} : { ELECTRON_RUN_AS_NODE: "1" }),
+      // The browser starts with the app, often at login: its Chrome opens when an agent first needs it. An earlier release
+      // of otti-browser doesn't know this and opens Chrome at once.
+      ...(kind === "browser" ? { OTTI_BROWSER_OPEN_WHEN_NEEDED: "1" } : {}),
+    };
     process_.log.write(
       `\n${new Date().toISOString()} [otti-desktop] Starting ${path.basename(bin)} ${args.join(" ")} (Bun ${runtime.version}, ${runtime.source}${node ? `; Node.js ${node.version}, ${node.source}` : ""})\n`,
     );

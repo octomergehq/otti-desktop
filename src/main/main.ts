@@ -53,6 +53,7 @@ const CAPABILITIES: DesktopCapability[] = [
   "update-install",
   "editor",
   "keep-awake",
+  "chrome-when-needed",
   // On Windows Octomerge Connect doesn't run, and the app's own worker is a remote already.
   ...(process.platform === "win32" ? [] : (["start-together", "local-remote"] as const)),
   ...(macosVmSupported() ? (["macos-vms"] as const) : []),

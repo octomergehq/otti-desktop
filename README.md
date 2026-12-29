@@ -169,18 +169,22 @@ uses your computer's default state folder, so starting `otti-browser` by hand la
 browser; the worker keeps its state in a folder of its own (below).
 
 The app asks you before your server installs or runs anything here. When you approve the app together with your coding
-agents for a new account, it asks once: "Let your agents work on this computer?" **Allow** covers two programs from that
-server's package registry: Octomerge Connect, which runs the coding agents you have, and the worker, which runs their
-commands and keeps your projects. Your agents can then run commands on the computer and use its files, as you can.
+agents for a new account, it asks once: "Let your agents work on this computer?" **Allow** covers three programs from that
+server's package registry: Octomerge Connect, which runs the coding agents you have, the worker, which runs their commands
+and keeps your projects, and the browser client, which opens a Chrome of their own when they need one. All three then start
+with the app. Your agents can then run commands on the computer and use its files, as you can.
 **Not Now** installs nothing, and each can still be started on its own, with a question of its own. Settings → **This
 computer** shows what each server may install, and **Revoke** there stops its clients and withdraws the permission.
 
 - On macOS and Linux, the worker uses Git 2.42 or newer: install Git if your computer doesn't have it.
   On Windows, agents' commands run in Git Bash, or in PowerShell while
   [Git for Windows](https://git-scm.com/download/win) isn't installed.
-- The browser needs Google Chrome. Stopping the browser, with **Stop**, by quitting the app or by
-  signing out, leaves the Chrome your agents use open, with its tabs, and the next start picks it up
-  again. Quit that Chrome yourself when you don't need it.
+- The browser needs Google Chrome. Your agents' Chrome is one of its own, beside yours: its windows are
+  dark violet with an octopus in the tab bar, and on a Mac its icon in the Dock wears the octopus too.
+  It opens in the background when an agent first opens a tab, and closes after 10 minutes without tabs.
+  You can quit it at any time: it opens again, still signed in to its sites, at the next tab.
+- Stopping the browser, with **Stop**, by quitting the app or by signing out, leaves your agents'
+  Chrome open, with its tabs, and the next start picks it up again.
 - On Windows, the computer connects as a remote, and the app calls it one: agents run commands
   on it, and a worker with a workspace runs in WSL2. The app runs its remote and browser there
   in a console without a window, and stops them as Ctrl+C does in a terminal. Octomerge Connect

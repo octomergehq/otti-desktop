@@ -141,7 +141,11 @@ function ico(images: Array<{ size: number; png: Buffer }>): Buffer {
   return Buffer.concat([header, ...images.map((image) => image.png)]);
 }
 
-/** An .icns holding PNG images, each under the type macOS reads for its size. */
+/**
+ * An .icns holding PNG images, each under the type macOS reads for its size. The types for 16 and 32 pixels on a screen
+ * that isn't Retina (icp4, icp5) are left out: macOS doesn't read PNG there for an app's icon and draws noise, for example
+ * in System Settings. It scales a larger one down instead.
+ */
 function icns(images: Array<{ type: string; png: Buffer }>): Buffer {
   const chunks = images.map(({ type, png }) => {
     const head = Buffer.alloc(8);
@@ -170,9 +174,6 @@ fs.writeFileSync(path.join(icons, "icon.ico"), ico([16, 24, 32, 48, 64, 128, 256
 fs.writeFileSync(
   path.join(icons, "icon.icns"),
   icns([
-    { type: "icp4", png: rendered.get(16)! },
-    { type: "icp5", png: rendered.get(32)! },
-    { type: "icp6", png: rendered.get(64)! },
     { type: "ic07", png: rendered.get(128)! },
     { type: "ic08", png: rendered.get(256)! },
     { type: "ic09", png: rendered.get(512)! },

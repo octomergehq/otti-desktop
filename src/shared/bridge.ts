@@ -50,12 +50,14 @@
  *   app without the capability a UI starts each, and the app asks for each.
  * - 11: this computer's remote as a client of its own on macOS and Linux (capability "local-remote": the kind
  *   `remote`), and the label of a worker or remote that doesn't run (`LocalClientStatus.label`).
+ * - 12: `startTogether` covers the browser too, and the browser opens its Chrome when an agent first needs it (capability
+ *   "chrome-when-needed").
  *
  * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
  * app, the shell page). Change it only together.
  */
 
-export const BRIDGE_VERSION = 11;
+export const BRIDGE_VERSION = 12;
 
 /** The capabilities this app offers; UIs feature-check against them. */
 export type DesktopCapability =
@@ -81,7 +83,9 @@ export type DesktopCapability =
   /** `keepAwake` and `setKeepAwake`: whether this computer is kept awake while agents work on it. */
   | "keep-awake"
   /** `startTogether`. Not on Windows, where Octomerge Connect doesn't run and the app's worker keeps no projects. */
-  | "start-together";
+  | "start-together"
+  /** The browser opens its Chrome when an agent first needs it, not when the browser starts. */
+  | "chrome-when-needed";
 
 export type DesktopPlatform = "darwin" | "win32" | "linux";
 
@@ -393,9 +397,10 @@ export interface OttiDesktopBridge {
    * the client stays as it was, without a `lastError`, and from then on only a start that a click or key press asked for
    * brings the dialog up again. */
   startClient(kind: LocalClientKind, options?: ClientStartOptions): Promise<LocalClientStatus>;
-  /** Starts Octomerge Connect and the worker, so that the person's coding agents can work on this computer (capability
-   * "start-together"). Where neither was allowed here yet, the app asks the person once, for both; its answer counts for
-   * each as if it had been asked alone. Answers at once with their statuses, as `startClient` does. */
+  /** Starts Octomerge Connect, the worker and, from bridge 12 on, the browser, so that the person's coding agents can work
+   * on this computer (capability "start-together"). For those that weren't allowed here yet, the app asks the person once;
+   * its answer counts for each as if it had been asked alone. Answers at once with the status of each client it covers, as
+   * `startClient` does. */
   startTogether(): Promise<LocalClientStatus[]>;
   stopClient(kind: LocalClientKind): Promise<LocalClientStatus>;
   /** Turned on for a client the person hasn't allowed here yet, it asks them in the same dialog, and stays off when they
