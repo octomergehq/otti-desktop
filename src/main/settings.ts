@@ -38,6 +38,12 @@ export interface StoredSettings {
   trayHintShown: boolean;
   /** The newest app version a notification announced (each version is announced once). */
   updateNotified: string | null;
+  /** Restart into a new version by itself once nothing runs here (auto-update.ts): on unless turned off. */
+  updateAutomatically: boolean;
+  /** The version the app last restarted into by itself: one that didn't install then isn't tried by itself again. */
+  autoUpdateTried: string | null;
+  /** What a restart into an update stopped and showed, for the next start to put back once. */
+  afterRestart: AfterRestart | null;
   /** What opens folders (Open in editor): VS Code, or the application the person chose in the app's dialog, which
    * stays remembered while VS Code is used. */
   editor: { use: "vscode" | "application"; application: { name: string; path: string } | null };
@@ -59,8 +65,24 @@ const defaults = (): StoredSettings => ({
   badge: true,
   trayHintShown: false,
   updateNotified: null,
+  updateAutomatically: true,
+  autoUpdateTried: null,
+  afterRestart: null,
   editor: { use: "vscode", application: null },
 });
+
+/** What a restart into an update left to put back. */
+export interface AfterRestart {
+  /** When the app stopped for it (ISO 8601). */
+  at: string;
+  /** Per server origin: the clients the app ran then. */
+  clients: Record<string, LocalClientKind[]>;
+  /** Whether the window showed, and the page it showed. */
+  window: boolean;
+  page: string | null;
+  /** The app restarted by itself: the window comes back without taking the focus. */
+  automatic: boolean;
+}
 
 function settingsFile(): string {
   return path.join(app.getPath("userData"), "settings.json");
@@ -101,13 +123,26 @@ function storedEditor(value: unknown): StoredSettings["editor"] {
   return { use: raw.use === "application" && application ? "application" : "vscode", application };
 }
 
+/** The stored record of a restart into an update: known clients, per server. */
+function storedAfterRestart(value: unknown): AfterRestart | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Partial<AfterRestart>;
+  if (typeof raw.at !== "string" || Number.isNaN(Date.parse(raw.at))) return null;
+  const clients: AfterRestart["clients"] = {};
+  for (const [origin, kinds] of Object.entries(raw.clients && typeof raw.clients === "object" ? raw.clients : {}))
+    if (Array.isArray(kinds)) clients[origin] = CLIENT_KINDS.filter((kind) => kinds.includes(kind));
+  return { at: raw.at, clients, window: raw.window === true, page: typeof raw.page === "string" && raw.page.length <= 2048 ? raw.page : null, automatic: raw.automatic === true };
+}
+
+const CLIENT_KINDS: readonly LocalClientKind[] = ["worker", "remote", "browser", "connect"];
+
 /** The stored clients that their account's settings stopped: known clients with a known reason. */
 function storedStops(value: unknown): StoredSettings["stoppedFromAccount"] {
   const stops: StoredSettings["stoppedFromAccount"] = {};
   if (!value || typeof value !== "object") return stops;
   for (const [origin, kinds] of Object.entries(value as Record<string, unknown>)) {
     if (!kinds || typeof kinds !== "object") continue;
-    for (const kind of ["worker", "remote", "browser", "connect"] as const) {
+    for (const kind of CLIENT_KINDS) {
       const entry = (kinds as Record<string, { stop?: unknown; at?: unknown } | undefined>)[kind];
       if (entry?.stop === "shutdown" || entry?.stop === "removal") (stops[origin] ??= {})[kind] = { stop: entry.stop, at: typeof entry.at === "string" ? entry.at : "" };
     }
@@ -149,6 +184,9 @@ function sanitize(value: unknown): StoredSettings {
     badge: raw.badge !== false,
     trayHintShown: raw.trayHintShown === true,
     updateNotified: typeof raw.updateNotified === "string" && raw.updateNotified.length <= 50 ? raw.updateNotified : null,
+    updateAutomatically: raw.updateAutomatically !== false,
+    autoUpdateTried: typeof raw.autoUpdateTried === "string" && raw.autoUpdateTried.length <= 50 ? raw.autoUpdateTried : null,
+    afterRestart: storedAfterRestart(raw.afterRestart),
     editor: storedEditor(raw.editor),
   };
 }

@@ -415,6 +415,11 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     });
   }
 
+  /** Whether a sign-in waits for the person's answer in their browser. */
+  get awaitingSignIn(): boolean {
+    return this.signInState.state === "waiting";
+  }
+
   cancelSignIn(): void {
     this.signInAbort?.abort();
     this.signInAbort = null;

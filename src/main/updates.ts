@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { app } from "electron";
+import { app, autoUpdater as nativeUpdater } from "electron";
 import { AppImageUpdater, MacUpdater, NsisUpdater, type AppUpdater, type ProgressInfo, type UpdateInfo } from "electron-updater";
 import { APP_NAME } from "../shared/app-name";
 import type { UpdateStatus } from "../shared/bridge";
@@ -18,8 +18,9 @@ import { log } from "./log";
  *
  * - **automatic**, where the app can replace itself: electron-updater downloads the new version in
  *   the background, and it installs on Restart to update (the tray, Settings → About, the window's
- *   notice). macOS also installs it when the app quits. Squirrel.Mac installs only an update signed
- *   by the same Developer ID as the running app; on Windows the installer's signature is checked
+ *   notice) or by itself (auto-update.ts). A restart first checks again, so it installs the newest
+ *   version. macOS also installs a ready one when the app quits. Squirrel.Mac installs only an update
+ *   signed by the same Developer ID as the running app; on Windows the installer's signature is checked
  *   against the publisher name the build was signed with (its app-update.yml), once builds are
  *   signed; an AppImage is checked against the feed's SHA-512.
  * - **manual**, where it can't (a .deb or .tar.gz on Linux, the Windows .zip, an unsigned Mac build
@@ -35,8 +36,10 @@ const CHECK_EVERY_MS = 4 * 60 * 60_000;
 const FIRST_CHECK_AFTER_MS = 15_000;
 /** Checks the person asks for (Settings → About) wait this long after the last one. */
 const ASKED_CHECK_GAP_MS = 30_000;
+/** How long a restart may take to end the app before it is taken to have failed. */
+const RESTART_MS = 60_000;
 
-type Mode = { mode: "automatic" | "manual" | "none"; reason: string | null; install: InstallKind | null };
+type Mode = { mode: "automatic" | "manual" | "none"; reason: string | null; install: InstallKind | null; unattended: boolean };
 
 type UpdateEvents = {
   status: [UpdateStatus];
@@ -47,12 +50,16 @@ type UpdateEvents = {
 };
 
 export class Updates extends EventEmitter<UpdateEvents> {
-  private mode: Mode = UPDATE_FEED ? { mode: "manual", reason: null, install: null } : { mode: "none", reason: "Builds from source don't update themselves.", install: null };
+  private mode: Mode = UPDATE_FEED
+    ? { mode: "manual", reason: null, install: null, unattended: false }
+    : { mode: "none", reason: "Builds from source don't update themselves.", install: null, unattended: false };
   private modeKnown: Promise<Mode> | null = null;
   private updater: AppUpdater | null = null;
   private state: NonNullable<UpdateStatus["state"]> = "idle";
   private progress: number | null = null;
   private ready: string | null = null;
+  /** macOS: the downloaded version that Squirrel.Mac is taking. */
+  private staging: string | null = null;
   private error: string | null = null;
   private checkedAt: string | null = null;
   /** What the feed said at its last answer. */
@@ -103,19 +110,66 @@ export class Updates extends EventEmitter<UpdateEvents> {
       ready: this.ready,
       checkedAt: this.checkedAt,
       error: this.error,
+      unattended: this.mode.unattended,
     };
   }
 
-  /** Restarts into the downloaded version: `beforeQuit` stops what the app runs first. */
-  async install(beforeQuit: () => Promise<void>): Promise<void> {
+  /**
+   * Before a restart: checks the feed again and downloads a newer version than the downloaded one, so that the restart
+   * installs the newest. A check that fails leaves the downloaded one. Resolves with the version that installs; throws
+   * when there is none, as when the newer one didn't download.
+   */
+  async prepare(): Promise<string> {
+    if (this.state !== "ready" && this.state !== "checking" && this.state !== "downloading") throw new Error("No update is ready to install.");
+    await this.check();
+    await this.downloaded();
+    if (this.state !== "ready" || !this.ready) throw new Error(this.error ? `The new version didn't download: ${this.error}` : "No update is ready to install.");
+    return this.ready;
+  }
+
+  /**
+   * Restarts into the ready version: `beforeQuit` stops what the app runs first. The app quits when this works, so it
+   * only ever throws (the version stays ready).
+   */
+  async install(beforeQuit: () => Promise<void>): Promise<never> {
+    await this.checking;
+    await this.downloaded();
     const updater = this.updater;
-    if (!updater || this.state !== "ready" || !this.ready) throw new Error("No update is ready to install.");
-    log.info(`Updates: restarting to install ${this.ready}`);
-    await beforeQuit();
-    // macOS: Squirrel.Mac replaces the app once it quits, then opens it. Elsewhere the installer (or
-    // the AppImage) runs without asking and starts the app again.
-    if (process.platform === "darwin") updater.quitAndInstall();
-    else updater.quitAndInstall(true, true);
+    const version = this.ready;
+    if (!updater || this.state !== "ready" || !version) throw new Error("No update is ready to install.");
+    log.info(`Updates: restarting to install ${version}`);
+    this.setState("restarting");
+    let failed: ((error: Error) => void) | null = null;
+    try {
+      await beforeQuit();
+      return await new Promise<never>((_resolve, reject) => {
+        failed = reject;
+        updater.once("error", reject);
+        setTimeout(() => reject(new Error("The app didn't restart to install it.")), RESTART_MS);
+        // macOS: Squirrel.Mac replaces the app once it quits, then opens it. Elsewhere the installer (or
+        // the AppImage) runs without asking and starts the app again.
+        if (process.platform === "darwin") updater.quitAndInstall();
+        else updater.quitAndInstall(true, true);
+      });
+    } catch (error) {
+      if (failed) updater.removeListener("error", failed);
+      this.error = describeUpdateError(error);
+      this.setState("ready");
+      throw error;
+    }
+  }
+
+  /** Resolves once no download is under way. */
+  private downloaded(): Promise<void> {
+    if (this.state !== "downloading") return Promise.resolve();
+    return new Promise((resolve) => {
+      const seen = (status: UpdateStatus) => {
+        if (status.state === "downloading") return;
+        this.removeListener("status", seen);
+        resolve();
+      };
+      this.on("status", seen);
+    });
   }
 
   private check(): Promise<UpdateStatus> {
@@ -126,6 +180,7 @@ export class Updates extends EventEmitter<UpdateEvents> {
   }
 
   private async runCheck(): Promise<UpdateStatus> {
+    if (this.state === "restarting") return this.status();
     this.lastCheck = Date.now();
     const mode = await (this.modeKnown ??= detectMode().then((value) => {
       this.mode = value;
@@ -205,15 +260,20 @@ export class Updates extends EventEmitter<UpdateEvents> {
       this.changed();
     });
     updater.on("update-downloaded", (event: UpdateInfo) => {
-      this.ready = event.version;
+      // macOS: Squirrel.Mac takes the file from the app now, and checks its signature: the version installs once it says
+      // so (below).
+      if (process.platform !== "darwin") return this.readyNow(event.version);
+      this.staging = event.version;
       this.progress = null;
-      this.error = null;
-      this.setState("ready");
       this.changed();
-      this.emit("ready", event.version);
     });
+    if (process.platform === "darwin")
+      nativeUpdater.on("update-downloaded", () => {
+        if (this.staging) this.readyNow(this.staging);
+      });
     updater.on("error", (error: Error) => {
       this.error = describeUpdateError(error);
+      this.staging = null;
       if (this.state === "downloading") {
         this.progress = null;
         this.setState(this.ready ? "ready" : "error");
@@ -221,6 +281,15 @@ export class Updates extends EventEmitter<UpdateEvents> {
       this.changed();
     });
     return updater;
+  }
+
+  private readyNow(version: string): void {
+    this.staging = null;
+    this.ready = version;
+    this.progress = null;
+    this.error = null;
+    this.setState("ready");
+    this.emit("ready", version);
   }
 
   private setState(state: NonNullable<UpdateStatus["state"]>): void {
@@ -235,8 +304,8 @@ export class Updates extends EventEmitter<UpdateEvents> {
 
 /** How this copy can update, once per run: see the class's comment. */
 async function detectMode(): Promise<Mode> {
-  const automatic = (install: InstallKind): Mode => ({ mode: "automatic", reason: null, install });
-  const manual = (reason: string, install: InstallKind | null): Mode => ({ mode: "manual", reason, install });
+  const automatic = (install: InstallKind, unattended = true): Mode => ({ mode: "automatic", reason: null, install, unattended });
+  const manual = (reason: string, install: InstallKind | null): Mode => ({ mode: "manual", reason, install, unattended: false });
   if (!app.isPackaged) return manual("This copy runs from its source folder, so it can't replace itself.", null);
   if (process.platform === "darwin") {
     const bundle = path.resolve(process.execPath, "..", "..", "..");
@@ -247,9 +316,9 @@ async function detectMode(): Promise<Mode> {
   if (process.platform === "win32") {
     // The installer leaves its uninstaller beside the app; a copy unpacked from the .zip has none.
     const uninstaller = path.join(path.dirname(process.execPath), `Uninstall ${path.parse(process.execPath).name}.exe`);
-    return fs.existsSync(uninstaller) ? automatic("nsis") : manual("This copy was unpacked from a .zip: download the new one, or install with the installer to update automatically.", "zip");
+    return fs.existsSync(uninstaller) ? automatic("nsis", writable(path.dirname(process.execPath))) : manual("This copy was unpacked from a .zip: download the new one, or install with the installer to update automatically.", "zip");
   }
-  if (process.env.APPIMAGE) return automatic("appimage");
+  if (process.env.APPIMAGE) return automatic("appimage", writable(path.dirname(process.env.APPIMAGE)));
   let packageType = "";
   try {
     packageType = fs.readFileSync(path.join(process.resourcesPath, "package-type"), "utf8").trim();
@@ -260,6 +329,19 @@ async function detectMode(): Promise<Mode> {
   return packageType === "deb" && process.execPath.startsWith("/opt/")
     ? manual("Installed from a .deb: install the new .deb to update.", "deb")
     : manual("Unpacked from a .tar.gz: download the new one to update.", "tar.gz");
+}
+
+/** Whether the app may write into `folder`. Not in an installation for all users (Program Files, say), which only an
+ * administrator updates. */
+function writable(folder: string): boolean {
+  const probe = path.join(folder, `.otti-update-${process.pid}`);
+  try {
+    fs.writeFileSync(probe, "", { flag: "wx" });
+    fs.rmSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The Developer ID team that signed the app, or null (unsigned, or signed ad hoc). */

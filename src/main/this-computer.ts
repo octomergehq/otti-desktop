@@ -38,6 +38,8 @@ export interface ListedWorker {
   platform: string | null;
   /** Where it keeps its state, as it reported it; null when its release doesn't say. */
   dataDirectory: string | null;
+  /** The commands and terminals it runs now, as it last reported them. */
+  running: number;
 }
 
 /** A worker of the account that runs on this computer. */
@@ -124,6 +126,7 @@ export function readListedWorkers(body: unknown): ListedWorker[] {
     if (!label) continue;
     const identity = worker.identity && typeof worker.identity === "object" ? (worker.identity as Record<string, unknown>) : {};
     const hostInfo = worker.hostInfo && typeof worker.hostInfo === "object" ? (worker.hostInfo as Record<string, unknown>) : {};
+    const capacity = worker.capacity && typeof worker.capacity === "object" ? (worker.capacity as Record<string, unknown>) : {};
     const liveness = worker.liveness === "connected" || worker.liveness === "stale" || worker.liveness === "disconnected" ? worker.liveness : null;
     workers.push({
       label,
@@ -132,9 +135,24 @@ export function readListedWorkers(body: unknown): ListedWorker[] {
       hostname: text(identity.hostname) ?? text(hostInfo.hostname),
       platform: text(identity.platform) ?? text(hostInfo.platform),
       dataDirectory: text(worker.dataDirectory),
+      running: slotsUsed(capacity.commands) + slotsUsed(capacity.terminals),
     });
   }
   return workers;
+}
+
+/** How many of a worker's command or terminal slots are in use (`{ used }`). */
+function slotsUsed(value: unknown): number {
+  const used = value && typeof value === "object" ? (value as { used?: unknown }).used : null;
+  return typeof used === "number" && used > 0 ? used : 0;
+}
+
+/** The account's agents at work, as `GET /api/user/agent-capacity` counts them: how many, and the labels of the workers
+ * their chats run on. Null when it isn't readable. */
+export function readAgentsAtWork(body: unknown): { running: number; workers: string[] } | null {
+  const value = body && typeof body === "object" ? (body as { mine?: { running?: unknown }; mineByWorker?: unknown }) : null;
+  if (!value || typeof value.mine?.running !== "number" || !Array.isArray(value.mineByWorker)) return null;
+  return { running: value.mine.running, workers: value.mineByWorker.flatMap((entry: { workerLabel?: unknown }) => text(entry?.workerLabel) ?? []) };
 }
 
 /** A browser of the account as `GET /api/user/browsers` lists it: what this computer needs of it. */

@@ -18,10 +18,12 @@ import {
 } from "../shared/bridge";
 import { APP_NAME, CONNECT_NAME } from "../shared/app-name";
 import { AccountService } from "./auth";
+import { startAutoUpdate } from "./auto-update";
 import { APP_SCHEME, appPath, appUserModelId, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
 import { ComputerAwake } from "./computer-awake";
 import { ChangeFeed, type NeedsYouSession } from "./feed";
 import { describeError, normalizeServerOrigin } from "./http";
+import { computerFolder, readAwakeSince } from "./keep-awake";
 import { ABOUT_LINK, parseAppLink, sessionLink, SHOW_LINK } from "./links";
 import { chooseEditorApplication, editorSettings, openFolderInEditor, revealPath } from "./local-folders";
 import { log } from "./log";
@@ -34,7 +36,7 @@ import { Notifications } from "./notifications";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
 import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./server-info";
 import { hostOf, type ServerChoice } from "./server-menu";
-import { MAX_SERVERS, settings, updateSettings } from "./settings";
+import { MAX_SERVERS, settings, updateSettings, type AfterRestart } from "./settings";
 import { Supervisor } from "./supervisor";
 import { isWorkerKind, OWN_WORKER, WORKER_KINDS } from "./this-computer";
 import { AppTray, assetsDirectory, TRAY_NAME, type TrayServer } from "./tray";
@@ -51,6 +53,7 @@ const CAPABILITIES: DesktopCapability[] = [
   "app-settings",
   "updates",
   "update-install",
+  "auto-update",
   "editor",
   "keep-awake",
   "chrome-when-needed",
@@ -77,6 +80,8 @@ const startHidden = () => process.argv.includes("--hidden") || (process.platform
 const QUIT_SWITCH = "--quit";
 /** The clients have 25 s to stop (`before-quit`); an app that takes much longer hangs. */
 const QUIT_TIMEOUT_MS = 40_000;
+/** How long after a restart into an update the next start still puts back what it stopped. */
+const RESTORE_WITHIN_MS = 24 * 60 * 60_000;
 
 if (process.platform === "win32" && process.argv.includes(QUIT_SWITCH)) void quitTheOther();
 else if (!app.requestSingleInstanceLock()) {
@@ -165,7 +170,7 @@ async function main() {
       const url = download ? externalUrl(download) : null;
       if (url) void shell.openExternal(url);
     },
-    installUpdate: () => void installUpdate().catch((error) => log.warn("Can't install the update:", describeError(error))),
+    installUpdate: () => void installUpdate(true).catch((error) => log.warn("Can't install the update:", describeError(error))),
     setUpMacosVm: () => showMacosVmSetup(),
     quit: () => app.quit(),
   });
@@ -647,6 +652,7 @@ async function main() {
       badge: current.badge,
       clientConsent: Object.entries(current.clientConsent).map(([server, given]) => ({ server, registry: given.registry, packages: given.packages })),
       editor: editorSettings(current.editor),
+      updateAutomatically: current.updateAutomatically,
     };
   }
 
@@ -688,6 +694,12 @@ async function main() {
     send({ type: "update", update: status });
     tray.update({ update: trayUpdate(status) });
   });
+  /** The restart into an update under way: what asks for one meanwhile waits for it. */
+  let restarting: Promise<void> | null = null;
+  /** Whether the person asked for that restart (Restart to update), or only the app (auto-update.ts). */
+  let askedByPerson = false;
+  /** Whether the app restarts into `version` by itself (auto-update.ts). */
+  const restartsByItself = (version: string) => settings().updateAutomatically && !!updates.status().unattended && settings().autoUpdateTried !== version;
   // Each version is announced once: when it is ready to install, or when it is to be downloaded by hand.
   const announceUpdate = (version: string, ready: boolean) => {
     if (settings().updateNotified === version) return;
@@ -701,8 +713,25 @@ async function main() {
       click: { link: ABOUT_LINK },
     });
   };
-  updates.on("ready", (version) => announceUpdate(version, true));
+  // A version the app restarts into by itself needs nothing of the person: the tray and Settings offer it meanwhile.
+  updates.on("ready", (version) => {
+    // A restart under way downloads a newer version itself: nothing to tell then.
+    if (!restarting && !restartsByItself(version)) announceUpdate(version, true);
+  });
   updates.on("available", (version) => announceUpdate(version, false));
+
+  /** The record of a restart into an update, taken once; none from long before this start. */
+  function takeAfterRestart(): AfterRestart | null {
+    const record = settings().afterRestart;
+    if (!record) return null;
+    updateSettings((current) => {
+      current.afterRestart = null;
+    });
+    return Date.now() - Date.parse(record.at) < RESTORE_WITHIN_MS ? record : null;
+  }
+  const afterRestart = takeAfterRestart();
+  /** Per server, the clients that the restart stopped: they start again with its sign-in. */
+  const resume = new Map(Object.entries(afterRestart?.clients ?? {}));
 
   /** A server's sign-in began or ended: its change feed, what the server says, and the clients set to start. */
   async function signedInChanged(runtime: ServerRuntime) {
@@ -711,7 +740,9 @@ async function main() {
     if (runtime.signedIn) {
       runtime.feed.restart();
       await loadBootstrap(runtime);
-      void runtime.supervisor.autoStart();
+      const again = resume.get(runtime.origin);
+      resume.delete(runtime.origin);
+      void runtime.supervisor.autoStart(again);
     } else {
       runtime.feed.stop(true);
       runtime.bootstrap = null;
@@ -929,8 +960,14 @@ async function main() {
       return settings().ui;
     },
     appSettings: () => visibleAppSettings(),
-    setAppSettings: (value: { openAtLogin?: boolean; notifyQuestions?: boolean; badge?: boolean; editor?: unknown; editorName?: unknown }) => {
+    setAppSettings: (value: { openAtLogin?: boolean; notifyQuestions?: boolean; badge?: boolean; updateAutomatically?: boolean; editor?: unknown; editorName?: unknown }) => {
       if (typeof value?.openAtLogin === "boolean") setOpenAtLogin(value.openAtLogin);
+      if (typeof value?.updateAutomatically === "boolean") {
+        const updateAutomatically = value.updateAutomatically;
+        updateSettings((current) => {
+          current.updateAutomatically = updateAutomatically;
+        });
+      }
       if (typeof value?.notifyQuestions === "boolean" || typeof value?.badge === "boolean")
         updateSettings((current) => {
           if (typeof value.notifyQuestions === "boolean") current.notifyQuestions = value.notifyQuestions;
@@ -981,7 +1018,7 @@ async function main() {
     },
     updateStatus: () => updates.status(),
     checkForUpdates: () => updates.checkNow(),
-    installUpdate: () => installUpdate(),
+    installUpdate: () => installUpdate(true),
   };
 
   function requireMacosVms(): MacosVms {
@@ -1118,19 +1155,81 @@ async function main() {
     });
     return setupStopAsked;
   }
-  /** Restart to update: the clients stop first (as on quitting), then the app restarts into the new version. */
-  async function installUpdate() {
+  /**
+   * Restarts into the newest version: the person's Restart to update, or the app by itself. A newer version than the
+   * downloaded one downloads first; then the clients stop (as on quitting) and the app restarts into it, where what
+   * stopped starts again (`afterRestart`).
+   */
+  function installUpdate(byPerson: boolean): Promise<void> {
+    askedByPerson ||= byPerson;
+    restarting ??= restartIntoUpdate().finally(() => {
+      restarting = null;
+      askedByPerson = false;
+    });
+    return restarting;
+  }
+
+  async function restartIntoUpdate(): Promise<void> {
     if (macosVm?.running()) {
-      if (!(await agreeToStopSetup("restart"))) return;
+      if (!askedByPerson || !(await agreeToStopSetup("restart"))) return;
       setupStopAgreed = true;
     }
-    await updates.install(async () => {
-      log.info("Stopping the clients before restarting to update…");
-      await Promise.race([Promise.all([stopAllClients(), macosVm?.stop("The app restarted to update."), macosVms?.settle()]), new Promise((resolve) => setTimeout(resolve, 25_000))]);
-      stoppedClients = true;
-      // The window closes for real now, instead of hiding in the tray.
-      mainWindow.quitting = true;
-    });
+    await updates.prepare();
+    // By itself it restarts only while nothing runs: a newer version may have taken a while to download. A click of
+    // the person's meanwhile goes ahead.
+    if (!askedByPerson && (await restartBlocker()) && !askedByPerson) return;
+    const record = restartRecord(!askedByPerson);
+    let stopped = false;
+    try {
+      await updates.install(async () => {
+        updateSettings((current) => {
+          current.afterRestart = record;
+          if (record.automatic) current.autoUpdateTried = updates.status().ready ?? null;
+        });
+        log.info("Stopping the clients before restarting to update…");
+        stopped = true;
+        await Promise.race([Promise.all([stopAllClients(), macosVm?.stop("The app restarted to update."), macosVms?.settle()]), new Promise((resolve) => setTimeout(resolve, 25_000))]);
+        stoppedClients = true;
+        // The window closes for real now, instead of hiding in the tray.
+        mainWindow.quitting = true;
+      });
+    } catch (error) {
+      // The app didn't restart: it goes on, and what it stopped starts again.
+      if (stopped) {
+        stoppedClients = false;
+        setupStopAgreed = false;
+        mainWindow.quitting = false;
+        updateSettings((current) => {
+          current.afterRestart = null;
+        });
+        for (const [origin, kinds] of Object.entries(record.clients)) void runtimes.get(origin)?.supervisor.startAgain(kinds);
+      }
+      throw error;
+    }
+  }
+
+  /** What a restart into an update stops and shows, for the next start to put back. */
+  function restartRecord(automatic: boolean): AfterRestart {
+    const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
+    const page = window?.webContents.getURL() ?? "";
+    return {
+      at: new Date().toISOString(),
+      clients: Object.fromEntries([...runtimes.values()].map((runtime) => [runtime.origin, runtime.supervisor.resumable()])),
+      window: mainWindow.isShown(),
+      page: mainWindow.target.kind === "server" && mainWindow.trustedUrl(page) ? page : null,
+      automatic,
+    };
+  }
+
+  /** Why the app doesn't restart by itself now: what would stop with it is in use. Null when nothing is. */
+  async function restartBlocker(): Promise<string | null> {
+    if (macosVm?.running() || macosVms?.busy()) return "a macOS VM is being set up, started, stopped or deleted";
+    if (account.awaitingSignIn) return "a sign-in waits for its approval";
+    // The programs here note while agents work through them and this computer is held awake for it (keep-awake.ts).
+    if (readAwakeSince(await computerFolder()) !== null) return "agents work on this computer";
+    const unnoted = !computerAwake.view?.on;
+    for (const runtime of runtimes.values()) if (await runtime.supervisor.atWork(unnoted)) return `what the app runs for ${hostOf(runtime.origin)} may be in use`;
+    return null;
   }
   app.on("before-quit", (event) => {
     // A macOS VM's setup stops with the app, once the person agrees (a logout or shutdown doesn't wait for that).
@@ -1162,6 +1261,9 @@ async function main() {
   process.on("unhandledRejection", (error) => log.error("Unhandled rejection:", error));
 
   await app.whenReady();
+  // macOS brings an app it restarted to the front. One that restarted by itself gives the focus back at once; its window
+  // then shows, where it showed, without taking it.
+  if (process.platform === "darwin" && afterRestart?.automatic) app.hide();
   log.info(`${APP_NAME} ${appVersion()} (${BUILD}) on ${process.platform} ${process.arch}, Electron ${process.versions.electron}`);
   void loadLoginShellPath();
 
@@ -1252,7 +1354,12 @@ async function main() {
 
   renderMenus();
   mainWindow.target = await chooseUi();
-  mainWindow.create(!startHidden());
+  // A restart into an update puts the window back as it was: the page it showed, and behind the others where the app
+  // restarted by itself.
+  const page = afterRestart?.page;
+  if (page && mainWindow.target.kind === "server" && sameOrigin(page, mainWindow.target.origin)) mainWindow.target = { ...mainWindow.target, url: page };
+  if (afterRestart) mainWindow.create(afterRestart.window, !afterRestart.automatic);
+  else mainWindow.create(!startHidden());
   const keepRetrying = () => {
     if (mainWindow.showsShell("unreachable")) retryWhileUnreachable();
   };
@@ -1281,6 +1388,14 @@ async function main() {
   const startLink = process.argv.find((value) => value.startsWith(`${APP_SCHEME}://`));
   if (startLink) void openLink(startLink, "system");
   updates.start();
+  startAutoUpdate({
+    pending: () => {
+      const { state, ready } = updates.status();
+      return state === "ready" && ready && restartsByItself(ready) ? ready : null;
+    },
+    blocker: restartBlocker,
+    restart: () => installUpdate(false),
+  });
   if (isDevelopment) watchShellForReload(mainWindow, () => setupWindow?.reload());
 }
 

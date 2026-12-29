@@ -22,6 +22,7 @@ import {
   findWorkersOnThisComputer,
   isWorkerKind,
   OWN_WORKER,
+  readAgentsAtWork,
   readListedBrowsers,
   readListedWorkers,
   thisComputersBrowserLabel,
@@ -1389,11 +1390,49 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return KINDS.filter((kind) => !!this.processes.get(kind)!.child || !!this.processes.get(kind)!.adoptedPid);
   }
 
-  /** Starts the clients set to start with the app for the server, those the person let in here (`autoStartOf`), except one
-   * that its settings on the server shut down or removed: it stays stopped until it is started here again. One that an
-   * earlier run of the app started and that still runs, or (the worker) whose state another process holds, is started as
-   * soon as that one stops (`waitingToStart`), never beside it. */
-  async autoStart(): Promise<void> {
+  /** The clients to start again after a restart of the app: those it runs, or is about to (a start under way, or one that
+   * waits for what holds its state), except ones it is stopping. */
+  resumable(): LocalClientKind[] {
+    return KINDS.filter((kind) => {
+      const entry = this.processes.get(kind)!;
+      return (this.active(entry) || this.waitingToStart.has(kind)) && !entry.stopRequested;
+    });
+  }
+
+  /**
+   * Whether a restart of the app would stop work: a client being installed or started now, or, as the server lists it,
+   * commands or terminals of the app's worker or remote, or a chat in the middle of a step there. `unnoted`: the
+   * computer isn't held awake while agents work, so the browser and Octomerge Connect leave no note of their work, and
+   * any of the account's agents at work counts for them. A list that can't be read counts as work.
+   */
+  async atWork(unnoted: boolean): Promise<boolean> {
+    if ([...this.processes.values()].some((entry) => entry.launching)) return true;
+    const runs = (kind: LocalClientKind) => !!this.processes.get(kind)!.child || !!this.processes.get(kind)!.adoptedPid;
+    const labels = WORKER_KINDS.filter(runs).flatMap((kind) => this.processes.get(kind)!.label ?? []);
+    const others = unnoted && (runs("browser") || runs("connect"));
+    const token = this.server.token();
+    if ((!labels.length && !others) || !token) return false;
+    const [workers, agents] = await Promise.all([labels.length ? this.listWorkers(this.origin, token) : [], this.agentsAtWork(token)]);
+    if (!workers || !agents) return true;
+    return workers.some((worker) => labels.includes(worker.label) && worker.running > 0) || agents.workers.some((label) => labels.includes(label)) || (others && agents.running > 0);
+  }
+
+  /** The account's agents at work (GET /api/user/agent-capacity), or null when they can't be read. */
+  private async agentsAtWork(token: string): Promise<ReturnType<typeof readAgentsAtWork>> {
+    try {
+      const result = await requestJson(`${this.origin}/api/user/agent-capacity`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 10_000 });
+      return result.ok ? readAgentsAtWork(result.body) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Starts the clients set to start with the app for the server, those the person let in here (`autoStartOf`), and those
+   * of `resume`, which the app ran before it restarted into an update; except one that its settings on the server shut
+   * down or removed: it stays stopped until it is started here again. One that an earlier run of the app started and that
+   * still runs, or (the worker) whose state another process holds, is started as soon as that one stops
+   * (`waitingToStart`), never beside it. */
+  async autoStart(resume: readonly LocalClientKind[] = []): Promise<void> {
     const origin = this.origin;
     if (this.disposed || !this.server.signedIn()) return;
     // What an earlier run left running is taken over first, so that it isn't started a second time.
@@ -1401,7 +1440,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     if (this.disposed || !this.server.signedIn()) return;
     for (const kind of KINDS) {
       const entry = this.processes.get(kind)!;
-      if (!this.autoStartOf(kind) || entry.child) continue;
+      if (!(this.autoStartOf(kind) || (resume.includes(kind) && this.letIn(kind))) || entry.child) continue;
       if (entry.stoppedFromAccount) {
         log.info(`Not starting the ${kind} for ${origin} with the app: its settings ${entry.stoppedFromAccount === "shutdown" ? "shut it down" : "removed it from the account"}, so it stays stopped until it is started here.`);
         continue;
@@ -1423,6 +1462,16 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         () => this.waitingToStart.delete(kind),
       );
     }
+  }
+
+  /** Starts again the clients that a restart of the app stopped, once they ended, after the app didn't restart. */
+  async startAgain(kinds: readonly LocalClientKind[]): Promise<void> {
+    await Promise.all(
+      kinds.map(async (kind) => {
+        await this.processes.get(kind)!.exited;
+        if (this.letIn(kind)) await this.start(kind);
+      }),
+    );
   }
 
   /** Keeps across the app's runs that the client's settings on the server shut it down or removed it (`stop`), or

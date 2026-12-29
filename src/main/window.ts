@@ -79,6 +79,8 @@ export class MainWindow {
   target: UiTarget = shellTarget({ state: "choose", server: "" });
   quitting = false;
   private saveTimer: NodeJS.Timeout | null = null;
+  /** The hidden window was maximized when last saved: it is maximized when first shown. */
+  private maximizeOnShow = false;
   /** Whether the loaded UI has called the bridge yet. */
   private uiAlive = false;
   private aliveTimer: NodeJS.Timeout | null = null;
@@ -244,7 +246,8 @@ export class MainWindow {
     };
   }
 
-  create(show: boolean): BrowserWindow {
+  /** Makes the main window; `show` once it is ready, in front unless `focus` is false. */
+  create(show: boolean, focus = true): BrowserWindow {
     const saved = settings().window;
     const bounds = saved && this.visibleOnSomeDisplay(saved) ? saved : { width: 1280, height: 840 };
     const window = new BrowserWindow({
@@ -259,10 +262,19 @@ export class MainWindow {
     this.window = window;
     this.loaded = false;
     this.followTitle(window);
-    if (saved?.maximized) window.maximize();
+    // Maximizing shows a window, so one that stays hidden is maximized when it is first shown.
+    this.maximizeOnShow = !show && saved?.maximized === true;
+    if (this.maximizeOnShow)
+      window.once("show", () => {
+        this.maximizeOnShow = false;
+        window.maximize();
+      });
+    else if (saved?.maximized) window.maximize();
     this.secure(window.webContents, true);
     window.once("ready-to-show", () => {
-      if (show) window.show();
+      if (!show) return;
+      if (focus) window.show();
+      else window.showInactive();
     });
     const remember = () => {
       if (this.saveTimer) clearTimeout(this.saveTimer);
@@ -339,7 +351,7 @@ export class MainWindow {
   private saveBounds() {
     const window = this.window;
     if (!window || window.isDestroyed()) return;
-    const maximized = window.isMaximized();
+    const maximized = this.maximizeOnShow || window.isMaximized();
     const bounds = maximized || window.isMinimized() ? (settings().window ?? window.getNormalBounds()) : window.getBounds();
     updateSettings((current) => {
       current.window = { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, maximized };

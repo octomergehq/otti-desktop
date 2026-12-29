@@ -449,9 +449,12 @@ Official builds check that stable channel when they start and every four hours (
 computer → **Check now** checks at once):
 
 - **Installed from the `.dmg` or `.zip` on macOS, with the Windows installer, or as an AppImage**,
-  the app downloads the new version in the background and offers **Restart to update** in the
-  tray's menu, a notification and Settings → This computer. On macOS a downloaded update also installs when
-  you quit the app.
+  the app downloads the new version in the background. With **Update automatically** (Settings →
+  This computer, on by default) it restarts into it once you aren't using the app, no agent works
+  on this computer and no shell is open on it; **Restart to update** in the tray's menu or in Settings does it at once, with
+  the newest version. The worker, browser and other programs the app ran start again after it. On
+  macOS a downloaded update also installs when you quit the app. A Windows installation for all
+  users waits for **Restart to update**, since its installer asks for an administrator.
 - **Installed from a `.deb`, a `.tar.gz` or the Windows `.zip`**, the app says that a new version
   is available and links its download.
 
