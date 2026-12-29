@@ -11,8 +11,8 @@ everything going.
   **Start** and **Stop**, **Start browser on this computer** in the browser menu, **Open in VS
   Code**, **Reveal in Finder** and **Copy path** in a branch's menu, and Settings → **This
   computer**.
-- **A tray icon** with the count of chats that need you, a menu of them, and your worker's and
-  browser's status with Start and Stop.
+- **A tray icon** with the count of chats that need you, a menu of them, and the status of your
+  worker, browser and, once you use one, remote, with Start and Stop.
 - **Several servers:** sign in to more than one, such as octomerge.dev and your own installation,
   and switch between them in the **Server** menu; each stays active while the window shows another
   ([Several servers at once](#several-servers-at-once)).
@@ -20,7 +20,8 @@ everything going.
   shows its chat, on the server it came from ([Notifications and links](#notifications-and-links)).
 - **This computer's clients:** the app installs and runs the worker and the browser client
   (`otti-worker` and `otti-browser`) for the servers you are signed in to, and keeps them updating
-  themselves. Octomerge Connect can run the same way. While agents work on it, they keep the computer awake ([Staying awake](#staying-awake)).
+  themselves. On macOS and Linux it can run a remote as well ([A remote beside the
+  worker](#a-remote-beside-the-worker)). Octomerge Connect can run the same way. While agents work on it, they keep the computer awake ([Staying awake](#staying-awake)).
 - **A macOS VM for your agents** on a Mac with Apple silicon: **Set Up a macOS VM…** creates one and
   connects its worker to your server, approving its sign-in for you, and Settings → **This
   computer** starts, stops and deletes it ([A macOS VM for your
@@ -225,6 +226,19 @@ Earlier versions of the app ran the worker in `otti-worker`'s default state fold
 worker under the new label and folder; the earlier worker stays in your list of workers,
 disconnected, until you remove it in Settings → Workers, and its state stays in
 `~/.local/share/r5d` until you delete it.
+
+### A remote beside the worker
+
+On macOS and Linux the app can also run a remote. When your chats run on another of your workers,
+such as one on a server, their agents can then run commands on this computer too. The remote keeps
+no copy of your projects, and runs beside the worker or without it. On Windows the app's own worker
+is such a remote already.
+
+Start it in Settings → **This computer**, or under **This computer** in the worker menus, which have
+it once you have a worker on another machine. Its label is this computer's name followed by
+`-remote`, and its state is in `~/.local/share/otti-desktop/remote`. It is the same program as the
+worker, so what you allowed your server for one covers the other, and its commands get what a
+worker's get: your secrets and your account's full access.
 
 ### Staying awake
 

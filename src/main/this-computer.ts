@@ -4,13 +4,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { lockProcessRunning, type LockProcess } from "@ricsam/r5d-api/client-update";
+import type { LocalClientKind } from "../shared/bridge";
 import { runningWslDistributions, wslBootId, wslLockRuns, wslPath, type WslDistribution } from "./wsl";
 
 /**
  * This computer's workers. The app runs one worker of its own, with a state folder of its own (`appWorkerRoot`)
  * and, unless the person chooses another, the label `<computer name>-desktop`: no worker started outside the app
  * is the app's. A worker started with otti-worker, on this computer, in its WSL or anywhere else, is a separate
- * worker, and never keeps the app from starting its own.
+ * worker, and never keeps the app from starting its own. On macOS and Linux the app runs a remote of its own too, beside
+ * its worker or without it (`<computer name>-remote`, in a folder of its own): the agents of chats on other workers run
+ * commands there, and it keeps no copy of the workspace.
  *
  * The app still marks the account's workers that run on this computer "this computer" in the web app's lists, for
  * information. It finds them in the server's list of the account's workers:
@@ -56,6 +59,17 @@ const text = (value: unknown): string | null => (typeof value === "string" && va
  * worker with one runs in WSL there). */
 export const OWN_WORKER = process.platform === "win32" ? "remote" : "worker";
 
+/** The clients that run agents' commands: the app's own worker, and its remote. */
+export type WorkerKind = Extract<LocalClientKind, "worker" | "remote">;
+
+/** Those the app runs on this system: Windows' own worker is a remote already. */
+export const WORKER_KINDS: readonly WorkerKind[] = process.platform === "win32" ? ["worker"] : ["worker", "remote"];
+
+export const isWorkerKind = (kind: LocalClientKind): kind is WorkerKind => kind === "worker" || kind === "remote";
+
+/** What the app calls one of them (`OWN_WORKER`). */
+export const workerNoun = (kind: WorkerKind): string => (kind === "remote" ? "remote" : OWN_WORKER);
+
 /** A label the server accepts (letters, digits, `_`, `.` and `-`, at most 63 characters) for something of this
  * computer: its name followed by `-<suffix>`, such as `studio-mac-desktop` for the app's own worker and
  * `studio-mac-vm` for the worker of the macOS VM the app sets up; `fallback` when the computer has no usable name. */
@@ -76,10 +90,11 @@ export function defaultWorkerRoots(): string[] {
   return [path.join(os.homedir(), ".local", "share", "otti"), path.join(os.homedir(), ".local", "share", "r5d")];
 }
 
-/** Where the app's own worker keeps its state: a root of its own beside otti-worker's default one, so that no worker
- * started outside the app shares its state folder. A path without spaces, since agents build projects under it. */
-export function appWorkerRoot(): string {
-  return path.join(os.homedir(), ".local", "share", "otti-desktop", "worker");
+/** Where the app's own worker, and its remote, keep their state: a root of their own each, beside otti-worker's default
+ * one, so that no worker started outside the app shares their state folder. A path without spaces, since agents build
+ * projects under it. */
+export function appWorkerRoot(kind: WorkerKind = "worker"): string {
+  return path.join(os.homedir(), ".local", "share", "otti-desktop", kind);
 }
 
 /** The roots a worker started outside the app may keep its state in, when the server doesn't say: the default ones,

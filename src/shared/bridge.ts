@@ -48,17 +48,21 @@
  * - 10: one question for Octomerge Connect and the worker together (capability "start-together", on macOS and Linux:
  *   `startTogether`), and whether a sign-in signs in this computer's coding agents too (`SignInState`'s `agents`). With an
  *   app without the capability a UI starts each, and the app asks for each.
+ * - 11: this computer's remote as a client of its own on macOS and Linux (capability "local-remote": the kind
+ *   `remote`), and the label of a worker or remote that doesn't run (`LocalClientStatus.label`).
  *
  * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
  * app, the shell page). Change it only together.
  */
 
-export const BRIDGE_VERSION = 10;
+export const BRIDGE_VERSION = 11;
 
 /** The capabilities this app offers; UIs feature-check against them. */
 export type DesktopCapability =
   /** `clients`, `startClient`, `stopClient`, `setClientAutoStart`, `clientLog`. */
   | "local-clients"
+  /** The client `remote`: this computer's remote, beside its worker or without it. Only on macOS and Linux. */
+  | "local-remote"
   | "context-menu"
   | "notifications"
   /** `openPath`: reveals a local file in its folder. */
@@ -196,7 +200,9 @@ export type SignInState =
   | { state: "approved"; account: ServerAccount }
   | { state: "failed"; reason: "denied" | "expired" | "error"; message: string };
 
-export type LocalClientKind = "worker" | "browser" | "connect";
+/** `remote`: beside the worker on macOS and Linux (capability "local-remote"). Windows' own worker is a remote itself, so
+ * there is no other one there. */
+export type LocalClientKind = "worker" | "remote" | "browser" | "connect";
 
 export type LocalClientState =
   | "unavailable" /** this platform or setup can't run it (reason in lastError) */
@@ -221,7 +227,8 @@ export interface LocalClientStatus {
   version: string | null;
   targetVersion: string | null;
   pid: number | null;
-  /** The worker's label, or the browser's, as the server knows it. */
+  /** The label the server knows it by. A worker's or remote's also while it doesn't run: the one it starts with (from
+   * bridge 11; null then from earlier apps). */
   label: string | null;
   startedAt: string | null;
   /** Why it failed or can't run, in words; while it runs, what its card says beside that. */
@@ -246,7 +253,8 @@ export interface LocalClientStatus {
 }
 
 export interface ClientStartOptions {
-  /** The worker's label (default: this computer's name followed by `-desktop`). */
+  /** The worker's label (default: this computer's name followed by `-desktop`). A remote's is always this computer's name
+   * followed by `-remote`. */
   label?: string;
 }
 

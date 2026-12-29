@@ -20,18 +20,22 @@ import {
   browserResourceId,
   computerLabel,
   findWorkersOnThisComputer,
+  isWorkerKind,
   OWN_WORKER,
   readListedBrowsers,
   readListedWorkers,
   thisComputersBrowserLabel,
+  WORKER_KINDS,
+  workerNoun,
   workerRunningIn,
   workerStateDirectory,
   workspaceIn,
   type ListedWorker,
   type ThisComputersWorker,
+  type WorkerKind,
 } from "./this-computer";
 
-const KINDS: readonly LocalClientKind[] = ["worker", "browser", "connect"];
+const KINDS: readonly LocalClientKind[] = [...WORKER_KINDS, "browser", "connect"];
 /** What `startTogether` starts: the person's coding agents, and what runs their commands. */
 const TOGETHER: readonly LocalClientKind[] = ["connect", "worker"];
 /** How long a stop waits after SIGINT before SIGTERM, and after SIGTERM before SIGKILL. The worker and the browser on
@@ -62,17 +66,20 @@ const EARLIER_RUN_RELEASE_MS = 30_000;
 const EARLIER_RUN_ENDED =
   "It stopped: an earlier run of the app started it and ended without stopping it, so it lost its connection to the app. Start it to run it again.";
 
-/** A process, started outside the app, that holds the app's own worker's state folder: an earlier run's worker the
- * app couldn't take back (Windows can't tell its processes apart), or one started by hand with the app's root. */
+/** A process, started outside the app, that holds the state folder of the app's own worker (or of its remote): an
+ * earlier run's the app couldn't take back (Windows can't tell its processes apart), or one started by hand with the
+ * app's root. */
 interface HeldWorker {
   label: string;
   pid: number;
 }
+type HeldWorkers = Record<WorkerKind, HeldWorker | null>;
 
-/** Why the app doesn't start its worker while another process holds its state; `waiting`: the app starts its own
- * once that process stops (it is set to start with the app). */
-function heldReason(held: HeldWorker, waiting = false): string {
-  return `Another process (PID ${held.pid}) runs the app's ${OWN_WORKER} with its state folder, so the app doesn't start a second copy. ${waiting ? `The app starts the ${OWN_WORKER} once that process stops.` : `Start ${OWN_WORKER} comes back once that process stops.`}`;
+/** Why the app doesn't start its worker (or remote) while another process holds its state; `waiting`: the app starts its
+ * own once that process stops (it is set to start with the app). */
+function heldReason(kind: WorkerKind, held: HeldWorker, waiting = false): string {
+  const noun = workerNoun(kind);
+  return `Another process (PID ${held.pid}) runs the app's ${noun} with its state folder, so the app doesn't start a second copy. ${waiting ? `The app starts the ${noun} once that process stops.` : `Start ${noun} comes back once that process stops.`}`;
 }
 
 /** Why `kind` can't run on this computer, whatever release the server offers; null for a client that can. Octomerge Connect
@@ -87,12 +94,15 @@ const POWERSHELL_NOTE = "Agents' commands run in PowerShell. To run them in Git 
 /** Output that says the client connected to the server, and that its start failed (its life
  * vest may restart it, so the process stays up while it fails). */
 const CONNECTED_PATTERNS: Record<LocalClientKind, RegExp[]> = {
-  worker: [/Worker connected:/],
+  // Windows' own worker is a remote too, which says so.
+  worker: [/(?:Worker|Remote) connected:/],
+  remote: [/Remote connected:/],
   browser: [/\bConnected to https?:\/\/\S+ \(/],
   connect: [/\bConnected to https?:\/\/\S+ as /, /\bRegistered again with https?:\/\//],
 };
 const FAILURE_PATTERNS: Record<LocalClientKind, RegExp[]> = {
   worker: [/Worker startup failed/],
+  remote: [/Worker startup failed/],
   browser: [/Browser startup failed/, /Browser keeper startup failed/],
   connect: [/Another computer of yours is connected/],
 };
@@ -190,11 +200,11 @@ interface ClientProcess {
   folder: string | null;
 }
 
-/** The app's worker's default label, which the server accepts (letters, digits, `_`, `.` and `-`, at most 63
- * characters): this computer's name followed by `-desktop`. The app's worker is a worker of its own, apart from
- * any started with otti-worker on this computer. */
-export function defaultWorkerLabel(): string {
-  return computerLabel("desktop", "desktop");
+/** The default label of the app's worker, or its remote, which the server accepts (letters, digits, `_`, `.` and `-`, at
+ * most 63 characters): this computer's name followed by `-desktop`, or `-remote`. Each is a worker of its own, apart
+ * from any started with otti-worker on this computer. */
+export function defaultWorkerLabel(kind: WorkerKind = "worker"): string {
+  return kind === "remote" ? computerLabel("remote", "remote") : computerLabel("desktop", "desktop");
 }
 
 /** The folder name of a server's clients: its host (and port). */
@@ -209,8 +219,9 @@ function serverKey(origin: string): string {
  * into the app's own folder, and starts them with the app's executable acting as Node, as their
  * bins expect; on Windows as a terminal does (`client-console.ts`). The worker keeps
  * its state in a root of its own (`appWorkerRoot`), apart from any worker started with
- * otti-worker; the browser uses its default state, so a later start by hand finds the same
- * browser. They keep updating themselves.
+ * otti-worker, and so does the remote, which is otti-worker too (`--remote`), beside the
+ * worker or without it; the browser uses its default state, so a later start by hand finds
+ * the same browser. They keep updating themselves.
  *
  * The app keeps one supervisor for each server it keeps, so each server's clients run whichever
  * server the window shows. Everything they keep is the server's own: the installs and logs, the
@@ -228,16 +239,17 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   /** The account's workers that run on this computer, as the last check found them: the web app's lists mark them
    * "this computer". */
   private here: ThisComputersWorker[] = [];
-  /** A process that holds the app's own worker's state folder while the app doesn't run its worker, as the last
-   * check found it (shown as the worker's state then). */
-  private held: HeldWorker | null = null;
+  /** The processes that hold the state folder of the app's own worker, or its remote, while the app doesn't run it, as
+   * the last check found them (shown as that client's state then). */
+  private held: HeldWorkers = { worker: null, remote: null };
   /** The server's list of the account's workers, as the last check read it (null: unreadable). */
   private listed: { origin: string; at: number; workers: ListedWorker[] | null } | null = null;
   private checking: Promise<void> | null = null;
   private checkedAt = 0;
-  /** The state folder of the worker the app runs (or ran): while it runs, and after it stopped until its locks are
-   * released (at most OWN_WORKER_GRACE_MS), what runs there is the app's own worker, never one started without it. */
-  private ownWorker: { directory: string; stoppedAt: number | null } | null = null;
+  /** The state folders of the worker and the remote the app runs (or ran): while one runs, and after it stopped until
+   * its locks are released (at most OWN_WORKER_GRACE_MS), what runs there is the app's own, never one started without
+   * it. */
+  private readonly ownWorkers = new Map<WorkerKind, { directory: string; stoppedAt: number | null }>();
   /** When the server was last asked for the running browser's label. */
   private browserLookupAt = 0;
 
@@ -350,7 +362,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       // It runs: nothing keeps it stopped.
       this.rememberStoppedFromAccount(record.kind, null);
       this.set(record.kind, { state: "running", label: record.label, startedAt: record.startedAt, lastError: `Started by an earlier run of the app (PID ${record.pid}).`, stoppedFromAccount: null });
-      if (record.kind === "worker" && record.label) this.ownWorker = { directory: workerStateDirectory(appWorkerRoot(), record.server, record.label), stoppedAt: null };
+      if (isWorkerKind(record.kind) && record.label) this.ownWorkers.set(record.kind, { directory: workerStateDirectory(appWorkerRoot(record.kind), record.server, record.label), stoppedAt: null });
       if (record.kind === "browser" && !record.label) void this.learnBrowserLabel();
       const watch = setInterval(async () => {
         if (entry.adoptedPid !== record.pid) return clearInterval(watch);
@@ -386,8 +398,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   /**
-   * Starts `kind` as the app means to (`waitingToStart`) once nothing else runs it: for the worker, once its state
-   * folder's locks name no process that runs (an earlier run's worker releases them a moment after its launcher
+   * Starts `kind` as the app means to (`waitingToStart`) once nothing else runs it: for the worker and the remote, once
+   * its state folder's locks name no process that runs (an earlier run's worker releases them a moment after its launcher
    * exits). It looks every EARLIER_RUN_RELEASE_CHECK_MS, for at most EARLIER_RUN_RELEASE_MS; a process that still
    * holds the state then is shown as running outside the app (`held`), and the start follows once it stops
    * (`applyFound`). Its status says "starting" meanwhile.
@@ -398,8 +410,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     this.startingWhenFree.add(kind);
     try {
       this.set(kind, { state: "starting", startedAt: null, lastError: null, stoppedFromAccount: null });
-      if (kind === "worker") {
-        const directory = workerStateDirectory(appWorkerRoot(), this.origin, this.workerLabel(this.origin));
+      if (isWorkerKind(kind)) {
+        const directory = workerStateDirectory(appWorkerRoot(kind), this.origin, this.workerLabel(kind));
         for (const until = Date.now() + EARLIER_RUN_RELEASE_MS; Date.now() < until; ) {
           let holder: number | null;
           try {
@@ -416,7 +428,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       this.waitingToStart.delete(kind);
       await this.start(kind);
       // Refused: a process that holds the worker's state still runs. The start follows once it stops.
-      if (kind === "worker" && !this.active(entry) && this.held && !this.disposed) this.waitingToStart.add(kind);
+      if (isWorkerKind(kind) && !this.active(entry) && this.held[kind] && !this.disposed) this.waitingToStart.add(kind);
     } finally {
       this.startingWhenFree.delete(kind);
       // Nothing started it: it is stopped (a start shows its own state).
@@ -435,7 +447,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   private packageOf(kind: LocalClientKind, release: ClientRelease | null): string | null {
-    return release?.packages[kind] ?? { worker: "@octomerge/otti-worker", browser: "@octomerge/otti-browser", connect: "@octomerge/otti-connect" }[kind];
+    // The remote is otti-worker too.
+    const packaged = kind === "remote" ? "worker" : kind;
+    return release?.packages[packaged] ?? { worker: "@octomerge/otti-worker", browser: "@octomerge/otti-browser", connect: "@octomerge/otti-connect" }[packaged];
   }
 
   private installedVersion(kind: LocalClientKind, name: string | null): string | null {
@@ -473,9 +487,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   status(kind: LocalClientKind): LocalClientStatus {
     const entry = this.processes.get(kind)!;
     // While the app doesn't run its worker, another process may hold the worker's state: the app shows that one.
-    const held = kind === "worker" && !this.active(entry) ? this.held : null;
-    // The app's own worker is marked by its label; the lists mark the account's other workers here besides.
-    const others = kind === "worker" ? this.here.filter((worker) => !(this.active(entry) && worker.label === entry.label)) : null;
+    const held = isWorkerKind(kind) && !this.active(entry) ? this.held[kind] : null;
+    // The app's own worker and remote are marked by their labels; the lists mark the account's other workers here besides.
+    const others = kind === "worker" ? this.here.filter((worker) => !this.runsOwn(worker.label)) : null;
     return {
       kind,
       state: held ? "external" : entry.state,
@@ -483,14 +497,23 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       targetVersion: kind === "connect" ? (this.release?.value?.connectVersion ?? null) : (this.release?.value?.targetVersion ?? null),
       // The app neither stops nor watches a process it didn't start: no PID of its own.
       pid: held ? null : (entry.child?.pid ?? entry.adoptedPid ?? null),
-      label: held ? held.label : entry.label,
+      // Of a worker that doesn't run, the label it starts with: a list shows its row all the same.
+      label: held ? held.label : (entry.label ?? (isWorkerKind(kind) ? this.workerLabel(kind) : null)),
       startedAt: held ? null : entry.startedAt,
-      lastError: held ? heldReason(held, this.waitingToStart.has("worker")) : entry.lastError,
+      lastError: held && isWorkerKind(kind) ? heldReason(kind, held, this.waitingToStart.has(kind)) : entry.lastError,
       stoppedFromAccount: !held && entry.state === "stopped" ? entry.stoppedFromAccount : null,
       autoStart: this.autoStartOf(kind),
       ...(kind === "worker" ? { workspace: this.ownWorkspace(entry, held) } : {}),
       ...(others ? { otherWorkersHere: others.map(({ label, wsl, workspace }) => ({ label, wsl, workspace })) } : {}),
     };
+  }
+
+  /** Whether the app runs its worker or its remote under `label`. */
+  private runsOwn(label: string): boolean {
+    return WORKER_KINDS.some((kind) => {
+      const entry = this.processes.get(kind)!;
+      return this.active(entry) && entry.label === label;
+    });
   }
 
   /** The workspace of the app's worker while it runs, or of the process that runs it with its state (`held`): the
@@ -618,9 +641,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         "Not Now",
       ];
     const kind = kinds[0]!;
-    const names = { worker: `the ${OWN_WORKER}`, browser: "the browser client", connect: CONNECT_NAME };
+    const names = { worker: `the ${OWN_WORKER}`, remote: "the remote", browser: "the browser client", connect: CONNECT_NAME };
     const what = {
       worker: "It will run commands and open terminals for your agents on this computer.",
+      remote: "It will run commands and open terminals for your agents on this computer.",
       browser: "It will run a Chrome that your agents control on this computer.",
       connect: "It will run your coding agents on this computer for that server.",
     } as const;
@@ -675,7 +699,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     const add = (name: string | null, version: string | null) => {
       if (name && version) wanted.push({ name, version });
     };
-    if (kind === "worker") {
+    if (isWorkerKind(kind)) {
       add(release.packages.worker, release.targetVersion);
       add(release.packages.cli, release.targetVersion);
     } else if (kind === "browser") add(release.packages.browser, release.targetVersion);
@@ -704,7 +728,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       node: systemOrOwnNode,
       env: (node) => this.clientEnvironment(runtime, node),
       log,
-      ...(kind === "worker" ? { ptyHelper: path.join("node_modules", "@ricsam", "r5d-worker", "dist", "mjs", "runtime", "pty-host.mjs") } : {}),
+      ...(isWorkerKind(kind) ? { ptyHelper: path.join("node_modules", "@ricsam", "r5d-worker", "dist", "mjs", "runtime", "pty-host.mjs") } : {}),
     });
     for (const { name, version } of wanted) if (this.installedVersion(kind, name) !== version) throw new Error(`${name}@${version} didn't install.`);
   }
@@ -746,26 +770,26 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     let refused = false;
     try {
       // Another process that holds the app's worker's state answers the start: a second copy of it can't run.
-      refused = kind === "worker" && !checked && (await this.checkHeld(options.label)) !== null;
+      refused = isWorkerKind(kind) && !checked && (await this.checkHeld(kind, options.label)) !== null;
       if (!refused) return await this.launch(kind, process_, options);
     } finally {
       process_.launching = false;
     }
-    log.info(`Not starting the worker: another process (PID ${this.held?.pid ?? "unknown"}) holds its state.`);
+    log.info(`Not starting the ${kind}: another process (PID ${(isWorkerKind(kind) && this.held[kind]?.pid) || "unknown"}) holds its state.`);
     this.emitStatuses();
     return this.status(kind);
   }
 
   /**
-   * Whether a start of `kind` is refused before anything installs: the worker, while another process holds the app's
-   * worker's state, since a second copy of it can't run. Answers the refused start's status (`external`, with why), or
+   * Whether a start of `kind` is refused before anything installs: the worker, or the remote, while another process
+   * holds its state, since a second copy of it can't run. Answers the refused start's status (`external`, with why), or
    * null. Workers started outside the app with state of their own never refuse it.
    */
   async refusal(kind: LocalClientKind, options: ClientStartOptions = {}): Promise<LocalClientStatus | null> {
     const entry = this.processes.get(kind);
     // A start of the app's own worker that runs, or is starting, answers with it (start).
-    if (kind !== "worker" || !entry || entry.launching || entry.adoptedPid || (entry.child && entry.state !== "failed")) return null;
-    return (await this.checkHeld(options.label)) ? this.status(kind) : null;
+    if (!isWorkerKind(kind) || !entry || entry.launching || entry.adoptedPid || (entry.child && entry.state !== "failed")) return null;
+    return (await this.checkHeld(kind, options.label)) ? this.status(kind) : null;
   }
 
   /** The statuses as they are, and a new look at this computer's workers when the last is a few seconds old (the UI
@@ -804,32 +828,33 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     if (pid) updateRecords((records) => records.map((record) => (record.pid === pid ? { ...record, label } : record)));
   }
 
-  /** The app's own worker stopped (or a client of another kind, which changes nothing): its state folder stays the
-   * app's until its locks are released. */
+  /** The app's own worker or remote stopped (or a client of another kind, which changes nothing): its state folder stays
+   * the app's until its locks are released. */
   private ownWorkerStopped(kind: LocalClientKind, startedElsewhere = false): void {
-    if (kind !== "worker" || !this.ownWorker) return;
+    const own = isWorkerKind(kind) ? this.ownWorkers.get(kind) : undefined;
+    if (!isWorkerKind(kind) || !own) return;
     // A start that found another copy holding the same state never ran: those locks are that copy's.
-    if (startedElsewhere) this.ownWorker = null;
-    else this.ownWorker.stoppedAt ??= Date.now();
+    if (startedElsewhere) this.ownWorkers.delete(kind);
+    else own.stoppedAt ??= Date.now();
     // Looks again soon, so that what runs here settles once the locks are released.
     setTimeout(() => void this.checkThisComputer(), 2_000).unref?.();
   }
 
-  /** The state folders of the app's own worker for the check: none once its locks are released after it stopped, or
-   * after the grace (a process that outlives it that long is no longer the app's). */
-  private async ownWorkerDirectories(): Promise<string[]> {
-    const own = this.ownWorker;
-    if (!own) return [];
+  /** The state folder of the app's own worker, or remote, for the check: none once its locks are released after it
+   * stopped, or after the grace (a process that outlives it that long is no longer the app's). */
+  private async ownWorkerDirectory(kind: WorkerKind): Promise<string | null> {
+    const own = this.ownWorkers.get(kind);
+    if (!own) return null;
     if (own.stoppedAt !== null && (Date.now() - own.stoppedAt > OWN_WORKER_GRACE_MS || (await workerRunningIn(own.directory)) === null)) {
-      if (this.ownWorker === own) this.ownWorker = null;
-      return [];
+      if (this.ownWorkers.get(kind) === own) this.ownWorkers.delete(kind);
+      return null;
     }
-    return [own.directory];
+    return own.directory;
   }
 
   /**
    * Looks at this computer's workers (this-computer.ts): the account's workers that run here, which the web app's
-   * lists mark "this computer", and a process that holds the app's own worker's state. On sign-in, a change of
+   * lists mark "this computer", and the processes that hold the state of the app's own worker or remote. On sign-in, a change of
    * server, every 30 seconds and when the UI asks. `fresh` reads the server's list of workers anew unless it is a
    * few seconds old.
    */
@@ -856,12 +881,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
             log.warn("Can't look for the workers on this computer:", describeError(error));
           }
       }
-      let held = this.held;
-      try {
-        held = await this.findHeld();
-      } catch (error) {
-        log.warn("Can't look at the worker's state folder:", describeError(error));
-      }
+      const held = { ...this.held };
+      for (const kind of WORKER_KINDS)
+        try {
+          held[kind] = await this.findHeld(kind);
+        } catch (error) {
+          log.warn(`Can't look at the ${kind}'s state folder:`, describeError(error));
+        }
       if (!this.disposed) this.applyFound(here, held);
     })().finally(() => {
       this.checking = null;
@@ -871,46 +897,51 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return run;
   }
 
-  /** The label the app's worker starts with for `origin`: the one a start names, else the one chosen for the server
-   * before, else `<computer name>-desktop`. */
-  private workerLabel(origin: string, label?: string): string {
-    return label?.trim() || settings().workerLabels[origin] || defaultWorkerLabel();
+  /** The label the app's worker starts with for the server: the one a start names, else the one chosen for the server
+   * before, else `<computer name>-desktop`. The remote's is `<computer name>-remote`. */
+  private workerLabel(kind: WorkerKind, label?: string): string {
+    return kind === "remote" ? defaultWorkerLabel(kind) : label?.trim() || settings().workerLabels[this.origin] || defaultWorkerLabel(kind);
   }
 
-  /** A process that holds the state folder of the app's worker for the server (with `label`, or the label it starts
-   * with) while the app runs no worker: its locks name a process that runs. The app's own processes hold it while its
-   * worker runs, and for a moment after it stopped. */
-  private async findHeld(label?: string): Promise<HeldWorker | null> {
-    const entry = this.processes.get("worker")!;
-    const origin = this.origin;
+  /** A process that holds the state folder of the app's worker, or remote, for the server (with `label`, or the label it
+   * starts with) while the app doesn't run it: its locks name a process that runs. The app's own processes hold it while
+   * it runs, and for a moment after it stopped. */
+  private async findHeld(kind: WorkerKind, label?: string): Promise<HeldWorker | null> {
+    const entry = this.processes.get(kind)!;
     if (entry.child || entry.adoptedPid) return null;
-    const name = this.workerLabel(origin, label);
-    const directory = workerStateDirectory(appWorkerRoot(), origin, name);
-    if ((await this.ownWorkerDirectories()).includes(directory)) return null;
+    const name = this.workerLabel(kind, label);
+    const directory = workerStateDirectory(appWorkerRoot(kind), this.origin, name);
+    if ((await this.ownWorkerDirectory(kind)) === directory) return null;
     const pid = await workerRunningIn(directory);
     return pid === null ? null : { label: name, pid };
   }
 
-  /** Looks again at what holds the app's worker's state, before a start: answers it, or null. */
-  private async checkHeld(label?: string): Promise<HeldWorker | null> {
+  /** Looks again at what holds the state of the app's worker, or remote, before a start: answers it, or null. */
+  private async checkHeld(kind: WorkerKind, label?: string): Promise<HeldWorker | null> {
     let held: HeldWorker | null;
     try {
-      held = await this.findHeld(label);
+      held = await this.findHeld(kind, label);
     } catch (error) {
-      log.warn("Can't look at the worker's state folder:", describeError(error));
+      log.warn(`Can't look at the ${kind}'s state folder:`, describeError(error));
       return null;
     }
-    if (!this.disposed) this.applyFound(this.here, held);
+    if (!this.disposed) this.applyFound(this.here, { ...this.held, [kind]: held });
     return held;
   }
 
-  private applyFound(here: ThisComputersWorker[], held: HeldWorker | null) {
-    const entry = this.processes.get("worker")!;
-    // A start that found another copy holding the same state (EXTERNAL_PATTERNS): that copy has stopped since.
-    const released = !held && !this.active(entry) && entry.state === "external";
-    if (released) Object.assign(entry, { state: entry.version ? "stopped" : "not-installed", lastError: null });
-    // Nothing else runs the worker any more: the start the app waited to make follows (`waitingToStart`).
-    if (!held && !this.active(entry) && this.waitingToStart.has("worker")) void this.startWhenFree("worker");
+  private applyFound(here: ThisComputersWorker[], held: HeldWorkers) {
+    let released = false;
+    for (const kind of WORKER_KINDS) {
+      const entry = this.processes.get(kind)!;
+      if (held[kind] || this.active(entry)) continue;
+      // A start that found another copy holding the same state (EXTERNAL_PATTERNS): that copy has stopped since.
+      if (entry.state === "external") {
+        Object.assign(entry, { state: entry.version ? "stopped" : "not-installed", lastError: null });
+        released = true;
+      }
+      // Nothing else runs it any more: the start the app waited to make follows (`waitingToStart`).
+      if (this.waitingToStart.has(kind)) void this.startWhenFree(kind);
+    }
     const hereChanged = JSON.stringify(here) !== JSON.stringify(this.here);
     const heldChanged = JSON.stringify(held) !== JSON.stringify(this.held);
     if (!released && !hereChanged && !heldChanged) return;
@@ -918,7 +949,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       const where = (worker: ThisComputersWorker) => `${worker.label} (${worker.wsl ? `in WSL ${worker.wsl}, ` : ""}PID ${worker.pid ?? "unknown"})`;
       log.info(here.length ? `The account's workers on this computer: ${here.map(where).join(", ")}.` : "No worker of the account runs on this computer.");
     }
-    if (heldChanged) log.info(held ? `Another process (PID ${held.pid}) holds the state of the app's worker ${held.label}.` : "No other process holds the app's worker's state.");
+    for (const kind of WORKER_KINDS) {
+      const [now, before] = [held[kind], this.held[kind]];
+      if (now?.pid !== before?.pid || now?.label !== before?.label) log.info(now ? `Another process (PID ${now.pid}) holds the state of the app's ${kind} ${now.label}.` : `No other process holds the state of the app's ${kind}.`);
+    }
     this.here = here;
     this.held = held;
     this.emitStatuses();
@@ -941,8 +975,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       this.set(kind, { state: process_.version ? "stopped" : "not-installed", lastError: "Sign in first." });
       return this.status(kind);
     }
-    if (kind === "worker" && !this.server.canRunWorker()) {
-      this.set(kind, { lastError: `This sign-in doesn't allow running a ${OWN_WORKER}. Allow this computer to run a ${OWN_WORKER} (Full access) first.` });
+    if (isWorkerKind(kind) && !this.server.canRunWorker()) {
+      this.set(kind, { lastError: `This sign-in doesn't allow running a ${workerNoun(kind)}. Allow this computer to run a ${workerNoun(kind)} (Full access) first.` });
       return this.status(kind);
     }
     if (kind === "browser" && !this.server.canRunWorker() && !this.server.canRunBrowser()) {
@@ -1003,20 +1037,20 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       return this.status(kind);
     }
 
-    const label = kind === "worker" ? this.workerLabel(origin, options.label) : null;
+    const label = isWorkerKind(kind) ? this.workerLabel(kind, options.label) : null;
     if (label && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(label)) {
       this.set(kind, { state: "stopped", lastError: `A ${OWN_WORKER}'s label starts with a letter or digit, then letters, digits, _, . or -, at most 63 characters.` });
       return this.status(kind);
     }
-    if (label && options.label)
+    if (kind === "worker" && label && options.label)
       updateSettings((current) => {
         current.workerLabels[origin] = label;
       });
     const args = ["start", "--base-url", origin];
     let warning: string | null = null;
-    // The app's worker keeps its state in a root of its own. On Windows a worker with a workspace runs in WSL2; this
-    // computer itself connects as a remote.
-    if (kind === "worker") args.push(...(process.platform === "win32" ? ["--remote"] : []), "--root", appWorkerRoot(), "--label", label!);
+    // The app's worker keeps its state in a root of its own, and so does its remote. On Windows a worker with a workspace
+    // runs in WSL2; this computer itself connects as a remote.
+    if (isWorkerKind(kind)) args.push(...(workerNoun(kind) === "remote" ? ["--remote"] : []), "--root", appWorkerRoot(kind), "--label", label!);
     // Without Git Bash a remote doesn't start by itself. Every Windows has PowerShell.
     if (kind === "worker" && process.platform === "win32" && !hasGitBash()) {
       args.push("--shell", "powershell");
@@ -1149,7 +1183,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         windowsHide: true,
       });
     } catch (error) {
-      this.set(kind, { state: "failed", lastError: `Can't start ${{ worker: `the ${OWN_WORKER}`, browser: "the browser", connect: CONNECT_NAME }[kind]}: ${describeError(error)}` });
+      this.set(kind, { state: "failed", lastError: `Can't start ${{ worker: `the ${OWN_WORKER}`, remote: "the remote", browser: "the browser", connect: CONNECT_NAME }[kind]}: ${describeError(error)}` });
       return;
     }
     process_.child = child;
@@ -1161,7 +1195,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       const record: RunningRecord = { kind, server: this.origin, pid: child.pid, startedAt: new Date().toISOString(), label, ...(kind === "connect" ? { folder: process_.folder } : {}) };
       updateRecords((records) => [...records.filter((item) => item.kind !== kind || item.server !== record.server), record]);
       // What runs in this worker's state folder from now on is the app's own worker.
-      if (kind === "worker" && label) this.ownWorker = { directory: workerStateDirectory(appWorkerRoot(), this.origin, label), stoppedAt: null };
+      if (isWorkerKind(kind) && label) this.ownWorkers.set(kind, { directory: workerStateDirectory(appWorkerRoot(kind), this.origin, label), stoppedAt: null });
     }
     let external: string | null = null;
     let unavailable: string | null = null;
@@ -1199,7 +1233,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     child.stderr?.on("data", onOutput);
     this.set(kind, { state: "starting", startedAt: new Date().toISOString(), label, lastError: warning });
     // A worker whose output doesn't say it connected is running once the server lists it as connected.
-    if (kind === "worker" && label) {
+    if (isWorkerKind(kind) && label) {
       const check = async () => {
         if (process_.child !== child) return;
         if (process_.state === "starting" && (await this.serverSaysConnected(label))) {
@@ -1357,8 +1391,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       void this.start(kind).then(
         () => {
           // Refused: another process holds the worker's state. The start follows once it stops (`applyFound`).
-          if (kind === "worker" && !this.active(entry) && this.held && this.waitingToStart.has(kind))
-            log.info(`Not starting the worker for ${origin} with the app yet: another process (PID ${this.held.pid}) holds its state. The app starts its own once that process stops.`);
+          const held = isWorkerKind(kind) ? this.held[kind] : null;
+          if (held && !this.active(entry) && this.waitingToStart.has(kind))
+            log.info(`Not starting the ${kind} for ${origin} with the app yet: another process (PID ${held.pid}) holds its state. The app starts its own once that process stops.`);
           else this.waitingToStart.delete(kind);
         },
         () => this.waitingToStart.delete(kind),

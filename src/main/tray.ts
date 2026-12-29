@@ -5,7 +5,7 @@ import type { LocalClientKind, LocalClientStatus } from "../shared/bridge";
 import { appPath } from "./build-info";
 import type { NeedsYou } from "./feed";
 import { hostOf, serverLabel, serverMenuItems, type ServerChoice, type ServerMenuActions } from "./server-menu";
-import { OWN_WORKER } from "./this-computer";
+import { isWorkerKind, workerNoun } from "./this-computer";
 
 /** Where the app's icon stays while its window is closed, as people on this system call it. */
 export const TRAY_NAME = process.platform === "darwin" ? "menu bar" : "tray";
@@ -121,11 +121,13 @@ export class AppTray {
     this.render();
   }
 
-  private clientItems(server: TrayServer | null, kind: "worker" | "browser"): MenuItemConstructorOptions[] {
-    const name = kind === "worker" ? OWN_WORKER : "browser";
+  private clientItems(server: TrayServer | null, kind: "worker" | "remote" | "browser"): MenuItemConstructorOptions[] {
+    const name = isWorkerKind(kind) ? workerNoun(kind) : "browser";
     const title = name.charAt(0).toUpperCase() + name.slice(1);
     const status = server?.clients.find((client) => client.kind === kind);
     const state = status?.state ?? "not-installed";
+    // The remote beside the worker is for those who use one: it has its place here once it was started in the window.
+    if (kind === "remote" && state === "not-installed") return [];
     // Another process, started outside the app, holds the app's worker's state: the app neither starts a second copy
     // nor stops it.
     if (state === "external")
@@ -167,6 +169,7 @@ export class AppTray {
         { label: `Show ${host}`, click: () => this.actions.switchServer(server.origin) },
         { type: "separator" },
         ...this.clientItems(server, "worker"),
+        ...this.clientItems(server, "remote"),
         ...this.clientItems(server, "browser"),
         { type: "separator" },
         this.needsYouItem(server),
@@ -188,6 +191,7 @@ export class AppTray {
       // With other servers below it, the first part names the server the window shows.
       ...(shown && others.length ? [{ label: serverLabel(shown), enabled: false }] : []),
       ...this.clientItems(shown, "worker"),
+      ...this.clientItems(shown, "remote"),
       ...this.clientItems(shown, "browser"),
       ...(keptAwake ? [{ label: "Keeping this computer awake", enabled: false }] : []),
       { type: "separator" },

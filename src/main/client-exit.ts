@@ -127,5 +127,7 @@ export function clientEnd(exit: ClientExit): ClientEnd {
     return end("failed", exit.last ? failureText(exit.last) : "The client stopped: its sign-in or its setup was refused (exit code 78). Its log says more.");
   if (exit.code === 127) return end("failed", exit.last || "No Bun was found to run the client.");
   if (exit.code === 0) return end("stopped");
-  return end("failed", exit.last || `It exited (${exit.error ? exit.error.message : (exit.signal ?? exit.code)}).`);
+  // Ended from outside, such as by a system short of memory, or crashed: its last lines tell of its work, not of that.
+  if (exit.signal) return end("failed", `It stopped unexpectedly (${exit.signal}).`);
+  return end("failed", exit.last || `It exited (${exit.error ? exit.error.message : exit.code}).`);
 }

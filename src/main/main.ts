@@ -36,7 +36,7 @@ import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./s
 import { hostOf, type ServerChoice } from "./server-menu";
 import { MAX_SERVERS, settings, updateSettings } from "./settings";
 import { Supervisor } from "./supervisor";
-import { OWN_WORKER } from "./this-computer";
+import { isWorkerKind, OWN_WORKER, WORKER_KINDS } from "./this-computer";
 import { AppTray, assetsDirectory, TRAY_NAME, type TrayServer } from "./tray";
 import { parseUiHostSource, UiHost } from "./ui-host";
 import { installUiSession } from "./ui-session";
@@ -53,11 +53,12 @@ const CAPABILITIES: DesktopCapability[] = [
   "update-install",
   "editor",
   "keep-awake",
-  ...(process.platform === "win32" ? [] : (["start-together"] as const)),
+  // On Windows Octomerge Connect doesn't run, and the app's own worker is a remote already.
+  ...(process.platform === "win32" ? [] : (["start-together", "local-remote"] as const)),
   ...(macosVmSupported() ? (["macos-vms"] as const) : []),
   ...(isOfficial ? [] : (["ui-source"] as const)),
 ];
-const CLIENT_KINDS = new Set<LocalClientKind>(["worker", "browser", "connect"]);
+const CLIENT_KINDS = new Set<LocalClientKind>([...WORKER_KINDS, "browser", "connect"]);
 
 registerAppScheme();
 
@@ -811,7 +812,7 @@ async function main() {
       const refused = await supervisor.refusal(kind, start);
       if (refused) return refused;
       // Answers at once ("installing", or why it can't start); "clients" events follow the rest.
-      supervisor.start(kind, start, clicked === true, kind === "worker").catch((error) => log.error(`Starting the ${kind} failed:`, error));
+      supervisor.start(kind, start, clicked === true, isWorkerKind(kind)).catch((error) => log.error(`Starting the ${kind} failed:`, error));
       return supervisor.status(kind);
     },
     startTogether: (clicked: boolean) => shownRuntime().supervisor.startTogether(clicked === true),

@@ -107,7 +107,7 @@ function storedStops(value: unknown): StoredSettings["stoppedFromAccount"] {
   if (!value || typeof value !== "object") return stops;
   for (const [origin, kinds] of Object.entries(value as Record<string, unknown>)) {
     if (!kinds || typeof kinds !== "object") continue;
-    for (const kind of ["worker", "browser", "connect"] as const) {
+    for (const kind of ["worker", "remote", "browser", "connect"] as const) {
       const entry = (kinds as Record<string, { stop?: unknown; at?: unknown } | undefined>)[kind];
       if (entry?.stop === "shutdown" || entry?.stop === "removal") (stops[origin] ??= {})[kind] = { stop: entry.stop, at: typeof entry.at === "string" ? entry.at : "" };
     }

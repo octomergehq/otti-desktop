@@ -27,7 +27,7 @@ export interface DesktopBootstrap {
 export interface ClientRelease {
   targetVersion: string;
   registry: string;
-  packages: Record<LocalClientKind | "cli", string | null>;
+  packages: Record<Exclude<LocalClientKind, "remote"> | "cli", string | null>;
   /** The version to pin Octomerge Connect to (its releases follow the server's). */
   connectVersion: string | null;
   /** The SHA-512 integrity the server gives for each package (front doors and working packages). */
