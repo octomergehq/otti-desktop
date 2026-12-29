@@ -186,7 +186,8 @@ computer** shows what each server may install, and **Revoke** there stops its cl
 - Stopping the browser, with **Stop**, by quitting the app or by signing out, leaves your agents'
   Chrome open, with its tabs, and the next start picks it up again.
 - On Windows, the computer connects as a remote, and the app calls it one: agents run commands
-  on it, and a worker with a workspace runs in WSL2. The app runs its remote and browser there
+  on it. For a worker that keeps your workspace, run `otti-worker` beside the app. The app runs its
+  remote and browser there
   in a console without a window, and stops them as Ctrl+C does in a terminal. Octomerge Connect
   doesn't run on Windows yet: run it in WSL.
 
@@ -290,8 +291,8 @@ chat's menu, a branch's heading and header, the Branches pages) opens it here:
 
 A project's menu has Reveal and Copy path for the project's folder, which holds a folder for each
 branch. The copy is the app's own worker's while it runs, else that of another worker the app
-finds on this computer; on Windows, where the app's worker is a remote, a worker in WSL keeps your
-projects.
+finds on this computer; on Windows, where the app's worker is a remote, a worker you run with
+`otti-worker`, in Windows or in WSL, keeps your projects.
 
 The folder is the branch itself, synchronized both ways: what you change there reaches the branch
 on every worker, also the one an agent works on, and so do files your editor writes into it (such

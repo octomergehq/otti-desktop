@@ -58,7 +58,7 @@ export interface ThisComputersWorker {
 const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
 
 /** What the app calls its own worker, as the server's lists do: on Windows it is a remote, which holds no workspace (a
- * worker with one runs in WSL there). */
+ * worker with one is started with otti-worker there). */
 export const OWN_WORKER = process.platform === "win32" ? "remote" : "worker";
 
 /** The clients that run agents' commands: the app's own worker, and its remote. */

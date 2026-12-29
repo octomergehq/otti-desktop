@@ -1067,8 +1067,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       });
     const args = ["start", "--base-url", origin];
     let warning: string | null = null;
-    // The app's worker keeps its state in a root of its own, and so does its remote. On Windows a worker with a workspace
-    // runs in WSL2; this computer itself connects as a remote.
+    // The app's worker keeps its state in a root of its own, and so does its remote. On Windows this computer connects as a
+    // remote; a worker with a workspace is started with otti-worker there.
     if (isWorkerKind(kind)) args.push(...(workerNoun(kind) === "remote" ? ["--remote"] : []), "--root", appWorkerRoot(kind), "--label", label!);
     // Without Git Bash a remote doesn't start by itself. Every Windows has PowerShell.
     if (kind === "worker" && process.platform === "win32" && !hasGitBash()) {
