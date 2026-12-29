@@ -1289,8 +1289,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       // Windows has no signals. The end by force: of the client and every process it started, a browser's Chrome too.
       const endAll = () => spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }).once("error", (error) => log.warn("taskkill failed:", error.message));
       const { stdin } = child;
-      // A browser that hasn't connected yet ends by force at once. Ctrl+C would end only its client, and a Chrome that the
-      // client had just started, which no record names yet, would keep its profile from the next start.
+      // A browser that hasn't connected yet ends by force at once, with the Chrome it may have started. On Ctrl+C, an
+      // otti-browser from before 29 December 2026 leaves that Chrome open, and its next start refuses the profile.
       if (!stdin || browserStarting) endAll();
       else {
         // The client stops on Ctrl+C in its console, as in a terminal. The worker tells the commands and terminals it

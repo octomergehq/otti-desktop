@@ -73,6 +73,17 @@ The browser brings the answer to the app at an address on your own computer (`12
 sign-in page that somebody else sends you can't sign their app in. With a server from before this
 page, the browser and the app both show a code to compare instead.
 
+### Uninstalling on Windows
+
+The uninstaller quits the app first, so what your agents run on this computer gets time to clean up. It
+deletes everything the app downloaded, its `otti-desktop://` links and its start at login, and asks
+whether to delete the app's settings too. Run without its pages (`/S`), it keeps them, unless you add
+`--delete-app-data`.
+
+What the clients keep in your home folder stays: the files of this computer's remote
+(`.local\share\otti-desktop`), your browser's Chrome profile (`.local\share\otti-browser`) and the
+computer's sign-in (`.config\otti`).
+
 ### Other servers
 
 The app connects to `https://octomerge.dev` until you choose another server, such as your own
@@ -389,6 +400,7 @@ The layout:
 | `src/shell/` | The app's own small pages: the server picker, when the server's web app can't be shown, and the macOS VM's setup window (`macos-vm.html`) |
 | `build.ts` | The build (Bun) |
 | `electron-builder.yml` | Packaging |
+| `assets/installer.nsh` | What the Windows uninstaller does beyond electron-builder's |
 
 ## Builds, forks and updates
 

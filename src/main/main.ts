@@ -71,10 +71,24 @@ if (isDevelopment || !app.commandLine.hasSwitch("user-data-dir"))
 /** Started at login: only the tray, no window. */
 const startHidden = () => process.argv.includes("--hidden") || (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin === true);
 
-if (!app.requestSingleInstanceLock()) {
+/** How the Windows uninstaller closes the app before it deletes it (assets/installer.nsh): this start tells the app that
+ * runs to quit, waits for its end, and does nothing else. */
+const QUIT_SWITCH = "--quit";
+/** The clients have 25 s to stop (`before-quit`); an app that takes much longer hangs. */
+const QUIT_TIMEOUT_MS = 40_000;
+
+if (process.platform === "win32" && process.argv.includes(QUIT_SWITCH)) void quitTheOther();
+else if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   void main();
+}
+
+async function quitTheOther() {
+  const deadline = Date.now() + QUIT_TIMEOUT_MS;
+  // Each request that is refused passes this start's arguments on (`second-instance`). The lock is free once the app ended.
+  while (!app.requestSingleInstanceLock() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 500));
+  app.exit();
 }
 
 /** A server the app keeps (or the one the window shows): the clients it runs for it and its change feed, which go on
@@ -1048,7 +1062,13 @@ async function main() {
     app.setLoginItemSettings({ openAtLogin: enabled, args: ["--hidden"] });
   }
 
+  let quitAsked = false;
   app.on("second-instance", (_event, argv) => {
+    if (argv.includes(QUIT_SWITCH)) {
+      if (!quitAsked) app.quit();
+      quitAsked = true;
+      return;
+    }
     const link = argv.find((value) => value.startsWith(`${APP_SCHEME}://`));
     if (link) void openLink(link, "system");
     else mainWindow.show();
