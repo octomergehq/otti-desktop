@@ -42,6 +42,9 @@ export interface StoredSettings {
   updateAutomatically: boolean;
   /** The version the app last restarted into by itself: one that didn't install then isn't tried by itself again. */
   autoUpdateTried: string | null;
+  /** Since when a newer version has waited for the app to restart into it by itself, and for which running version: the
+   * app says so once that has taken long. */
+  updateWaiting: { from: string; since: string } | null;
   /** What a restart into an update stopped and showed, for the next start to put back once. */
   afterRestart: AfterRestart | null;
   /** What opens folders (Open in editor): VS Code, or the application the person chose in the app's dialog, which
@@ -67,6 +70,7 @@ const defaults = (): StoredSettings => ({
   updateNotified: null,
   updateAutomatically: true,
   autoUpdateTried: null,
+  updateWaiting: null,
   afterRestart: null,
   editor: { use: "vscode", application: null },
 });
@@ -136,6 +140,11 @@ function storedAfterRestart(value: unknown): AfterRestart | null {
 
 const CLIENT_KINDS: readonly LocalClientKind[] = ["worker", "remote", "browser", "connect"];
 
+function storedUpdateWaiting(value: unknown): StoredSettings["updateWaiting"] {
+  const raw = value && typeof value === "object" ? (value as { from?: unknown; since?: unknown }) : {};
+  return typeof raw.from === "string" && raw.from.length <= 50 && typeof raw.since === "string" && !Number.isNaN(Date.parse(raw.since)) ? { from: raw.from, since: raw.since } : null;
+}
+
 /** The stored clients that their account's settings stopped: known clients with a known reason. */
 function storedStops(value: unknown): StoredSettings["stoppedFromAccount"] {
   const stops: StoredSettings["stoppedFromAccount"] = {};
@@ -186,6 +195,7 @@ function sanitize(value: unknown): StoredSettings {
     updateNotified: typeof raw.updateNotified === "string" && raw.updateNotified.length <= 50 ? raw.updateNotified : null,
     updateAutomatically: raw.updateAutomatically !== false,
     autoUpdateTried: typeof raw.autoUpdateTried === "string" && raw.autoUpdateTried.length <= 50 ? raw.autoUpdateTried : null,
+    updateWaiting: storedUpdateWaiting(raw.updateWaiting),
     afterRestart: storedAfterRestart(raw.afterRestart),
     editor: storedEditor(raw.editor),
   };

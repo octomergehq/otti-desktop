@@ -2,9 +2,10 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { app, dialog, shell, type BrowserWindow } from "electron";
+import { app, shell, type BrowserWindow } from "electron";
 import type { EditorSettings } from "../shared/bridge";
 import type { StoredSettings } from "./settings";
+import { showOpenDialog } from "./dialogs";
 
 /**
  * This computer's copies of the account's projects, and what the web app may do with their folders: show one in the
@@ -202,7 +203,7 @@ export async function chooseEditorApplication(window: BrowserWindow | null): Pro
     properties: ["openFile", "dontAddToRecent"],
     filters: process.platform === "darwin" ? [{ name: "Applications", extensions: ["app"] }] : process.platform === "win32" ? [{ name: "Programs", extensions: ["exe"] }] : [],
   };
-  const result = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
+  const result = await showOpenDialog(window, options);
   const file = result.canceled ? null : result.filePaths[0];
   if (!file) return null;
   if (!applicationAvailable(file))

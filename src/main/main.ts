@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, powerMonitor, session, shell, type MenuItemConstructorOptions, type NativeImage } from "electron";
+import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, powerMonitor, session, shell, type MenuItemConstructorOptions, type NativeImage } from "electron";
 import {
   BRIDGE_VERSION,
   type AppSettings,
@@ -18,9 +18,10 @@ import {
 } from "../shared/bridge";
 import { APP_NAME, CONNECT_NAME } from "../shared/app-name";
 import { AccountService } from "./auth";
-import { startAutoUpdate } from "./auto-update";
+import { startAutoUpdate, windowInFront } from "./auto-update";
 import { APP_SCHEME, appPath, appUserModelId, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
 import { ComputerAwake } from "./computer-awake";
+import { dialogOpen, showMessageBox } from "./dialogs";
 import { ChangeFeed, type NeedsYouSession } from "./feed";
 import { describeError, normalizeServerOrigin } from "./http";
 import { computerFolder, readAwakeSince } from "./keep-awake";
@@ -241,7 +242,7 @@ async function main() {
     const options = { type: "question" as const, buttons: ["Allow", decline], defaultId: 1, cancelId: 1, noLink: true, title: APP_NAME, message, detail };
     const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
     if (window) mainWindow.show();
-    const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+    const answer = await showMessageBox(window, options);
     return answer.response === 0;
   }
 
@@ -396,7 +397,7 @@ async function main() {
       message: `Remove ${host} from ${APP_NAME}?`,
       detail: detailFor(setupRunsFor(origin)),
     };
-    const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+    const answer = await showMessageBox(window, options);
     if (answer.response !== 0 || origin === account.server) return;
     updateSettings((current) => {
       current.servers = current.servers.filter((item) => item !== origin);
@@ -833,7 +834,7 @@ async function main() {
               : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and the command-line tools on this computer, which share it, are signed out too.`
           } The app also stops the ${OWN_WORKER} and browser it runs for that server${runtimeOf(origin).supervisor.ownsConnectSignIn ? ", and disconnects your coding agents here" : ""}.${setupRunsFor(origin) ? " The macOS VM setup it runs for that server stops too." : ""}`,
         };
-        const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+        const answer = await showMessageBox(window, options);
         if (answer.response !== 0) return visibleAccount(account.account());
       }
       if (origin) await Promise.all([runtimeOf(origin).supervisor.stopAll(), macosVm?.stopFor(origin, `You signed out of ${new URL(origin).host} in the app.`)]);
@@ -1148,7 +1149,7 @@ async function main() {
       };
       const shown = mainWindow.window && !mainWindow.window.isDestroyed() && mainWindow.window.isVisible() ? mainWindow.window : null;
       const window = setupWindow?.openWindow() ?? shown;
-      const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+      const answer = await showMessageBox(window, options);
       return answer.response === 0;
     })().finally(() => {
       setupStopAsked = null;
@@ -1184,11 +1185,18 @@ async function main() {
       await updates.install(async () => {
         updateSettings((current) => {
           current.afterRestart = record;
-          if (record.automatic) current.autoUpdateTried = updates.status().ready ?? null;
         });
         log.info("Stopping the clients before restarting to update…");
         stopped = true;
         await Promise.race([Promise.all([stopAllClients(), macosVm?.stop("The app restarted to update."), macosVms?.settle()]), new Promise((resolve) => setTimeout(resolve, 25_000))]);
+        if (record.automatic) {
+          // The person may have come back while they stopped. Quitting would lose what a page holds: not now then.
+          const inUse = askedByPerson ? null : await windowsInUse();
+          if (inUse) throw new Error(`Not restarting by itself now: ${inUse}.`);
+          updateSettings((current) => {
+            current.autoUpdateTried = updates.status().ready ?? null;
+          });
+        }
         stoppedClients = true;
         // The window closes for real now, instead of hiding in the tray.
         mainWindow.quitting = true;
@@ -1229,6 +1237,16 @@ async function main() {
     if (readAwakeSince(await computerFolder()) !== null) return "agents work on this computer";
     const unnoted = !computerAwake.view?.on;
     for (const runtime of runtimes.values()) if (await runtime.supervisor.atWork(unnoted)) return `what the app runs for ${hostOf(runtime.origin)} may be in use`;
+    return windowsInUse();
+  }
+
+  /** Why the app's windows keep it from restarting by itself now; null when they don't. */
+  async function windowsInUse(): Promise<string | null> {
+    // Also after a long download: the person may be back.
+    if (windowInFront()) return "a window of the app is in front";
+    // Windows disables a window under a modal dialog, also the file chooser of a page.
+    if (dialogOpen() || (process.platform === "win32" && BrowserWindow.getAllWindows().some((window) => !window.isEnabled()))) return "a dialog is open";
+    if (await mainWindow.holdsUnsavedWork()) return "a page of the app holds unsaved work, or doesn't answer";
     return null;
   }
   app.on("before-quit", (event) => {
@@ -1303,7 +1321,7 @@ async function main() {
         confirm: async (message, detail) => {
           const options = { type: "question" as const, buttons: ["Allow", "Cancel"], defaultId: 1, cancelId: 1, noLink: true, title: APP_NAME, message, detail };
           const window = setupWindow?.openWindow() ?? null;
-          const answer = window ? await dialog.showMessageBox(window, options) : await dialog.showMessageBox(options);
+          const answer = await showMessageBox(window, options);
           return answer.response === 0;
         },
         notify: (title, body) => {
@@ -1323,7 +1341,7 @@ async function main() {
           const shown = { noLink: true, title: APP_NAME, ...options };
           mainWindow.show();
           const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
-          return window ? await dialog.showMessageBox(window, shown) : await dialog.showMessageBox(shown);
+          return showMessageBox(window, shown);
         },
       },
       cli,
@@ -1395,6 +1413,17 @@ async function main() {
     },
     blocker: restartBlocker,
     restart: () => installUpdate(false),
+    // Kept across the app's runs, until another version runs: shutting down every evening doesn't start the day anew.
+    waitingSince: () => {
+      const kept = settings().updateWaiting;
+      if (kept?.from === appVersion()) return Date.parse(kept.since);
+      const since = new Date().toISOString();
+      updateSettings((current) => {
+        current.updateWaiting = { from: appVersion(), since };
+      });
+      return Date.parse(since);
+    },
+    overdue: (version) => announceUpdate(version, true),
   });
   if (isDevelopment) watchShellForReload(mainWindow, () => setupWindow?.reload());
 }

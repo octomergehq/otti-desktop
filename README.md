@@ -451,7 +451,8 @@ computer → **Check now** checks at once):
 - **Installed from the `.dmg` or `.zip` on macOS, with the Windows installer, or as an AppImage**,
   the app downloads the new version in the background. With **Update automatically** (Settings →
   This computer, on by default) it restarts into it once you aren't using the app, no agent works
-  on this computer and no shell is open on it; **Restart to update** in the tray's menu or in Settings does it at once, with
+  on this computer, no shell is open on it and nothing in the app is unsaved (after a day of
+  waiting, a notification says so); **Restart to update** in the tray's menu or in Settings does it at once, with
   the newest version. The worker, browser and other programs the app ran start again after it. On
   macOS a downloaded update also installs when you quit the app. A Windows installation for all
   users waits for **Restart to update**, since its installer asks for an administrator.

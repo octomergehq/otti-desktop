@@ -19,7 +19,8 @@ import { log } from "./log";
  * - **automatic**, where the app can replace itself: electron-updater downloads the new version in
  *   the background, and it installs on Restart to update (the tray, Settings → About, the window's
  *   notice) or by itself (auto-update.ts). A restart first checks again, so it installs the newest
- *   version. macOS also installs a ready one when the app quits. Squirrel.Mac installs only an update
+ *   version, and a downloaded version that the channel no longer offers is dropped. macOS also
+ *   installs a ready one when the app quits, also one dropped since. Squirrel.Mac installs only an update
  *   signed by the same Developer ID as the running app; on Windows the installer's signature is checked
  *   against the publisher name the build was signed with (its app-update.yml), once builds are
  *   signed; an AppImage is checked against the feed's SHA-512.
@@ -220,8 +221,15 @@ export class Updates extends EventEmitter<UpdateEvents> {
     if (isReleaseVersion(info.version) && compareVersions(info.version, this.feed.latest ?? "0.0.0") > 0) this.feed = { ...this.feed, latest: info.version };
     // A download under way goes on; its end sets the state.
     if (this.state === "downloading") return;
-    if (!result.isUpdateAvailable || this.ready === info.version) {
-      this.setState(this.ready ? "ready" : "idle");
+    if (!result.isUpdateAvailable) {
+      // The channel offers nothing newer than this version: a downloaded one was withdrawn (the channel went back).
+      if (this.ready) log.info(`Updates: ${this.ready} is no longer offered: the app doesn't restart into it`);
+      this.ready = null;
+      this.setState("idle");
+      return;
+    }
+    if (this.ready === info.version) {
+      this.setState("ready");
       return;
     }
     const refusal = feedRefusal(info);

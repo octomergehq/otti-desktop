@@ -64,6 +64,24 @@ export function shellTarget(state: ShellState): UiTarget {
   return { kind: "shell", url: `${SHELL_ORIGIN}/?${query}`, origin: SHELL_ORIGIN, notice };
 }
 
+/** How long a page may take to say whether it holds unsaved work. */
+const ASK_PAGE_MS = 10_000;
+
+function askPage(contents: WebContents): Promise<boolean> {
+  // A page that ended has nothing left to lose.
+  if (contents.isDestroyed() || contents.isCrashed()) return Promise.resolve(false);
+  let timer: NodeJS.Timeout;
+  // A function of its own: a name declared at a script's top level stays, and the next question would fail.
+  const question = '(() => { const event = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(event); return event.defaultPrevented; })()';
+  return Promise.race([
+    contents.executeJavaScript(question).then(
+      (prevented) => prevented !== false,
+      () => true,
+    ),
+    new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(true), ASK_PAGE_MS))),
+  ]).finally(() => clearTimeout(timer));
+}
+
 /** How long a UI has to call the bridge before the app takes it for one that doesn't run in the app. */
 const START_TIMEOUT_MS = 15_000;
 /** The same, once its page has loaded with its scripts: the web app calls the bridge as its scripts start, so a page
@@ -100,6 +118,14 @@ export class MainWindow {
   /** The app's windows that are open: the main one first. */
   windows(): BrowserWindow[] {
     return [this.window, ...this.extras].filter((window): window is BrowserWindow => !!window && !window.isDestroyed());
+  }
+
+  /**
+   * Whether a page of an app window holds unsaved work, as it says when it would close: it prevents `beforeunload`, as
+   * the web app's editors do while they hold edits. A page that doesn't answer counts as one that does.
+   */
+  async holdsUnsavedWork(): Promise<boolean> {
+    return (await Promise.all(this.windows().map((window) => askPage(window.webContents)))).includes(true);
   }
 
   /** Ends every window's title with `suffix` (the shown server's host), or with nothing. */
