@@ -563,14 +563,16 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
 
   /** Sets whether `kind` starts with the app. Turned on for a client the person hasn't let in here yet, it asks them
    * now, as the client's start would, and stays off when they cancel: the app never asks about it when it starts.
-   * `clicked`: a click of theirs turned it on, which asks again for what they declined before. */
+   * `clicked`: a click of theirs turned it on, which asks again for what they declined before; what isn't theirs leaves
+   * that off. */
   async setAutoStart(kind: LocalClientKind, autoStart: boolean, clicked = false): Promise<LocalClientStatus> {
     const origin = this.origin;
+    if (autoStart && clicked) this.declined.delete(`${origin}\u0000${kind}`);
+    if (autoStart && this.declined.has(`${origin}\u0000${kind}`)) return this.status(kind);
     if (autoStart && !this.letIn(kind)) {
       if (unsupportedHere(kind)) return this.status(kind);
       const release = await this.currentRelease(true);
       if (!release) throw new Error(`${origin} didn't say which client release to install.`);
-      if (clicked) this.declined.delete(`${origin}\u0000${kind}`);
       if ((await this.consent(kind, origin, release)) !== true) return this.status(kind);
     }
     updateSettings((current) => {
@@ -598,11 +600,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    * Whether the person allows `origin` to install and run `kind` here, from the release's registry:
    * asked in a native dialog the first time, and again when the registry or the packages change.
    * The server's UI can't answer it: only the main process shows it. Null: they declined before in
-   * this run, and no start of theirs asks again (`declined`), so they weren't asked.
+   * this run, and no start of theirs asks again (`declined`), so they weren't asked. `open`: the
+   * question about it that a start found open when it began, answered or not by now.
    */
-  private async consent(kind: LocalClientKind, origin: string, release: ClientRelease): Promise<boolean | null> {
+  private async consent(kind: LocalClientKind, origin: string, release: ClientRelease, open = this.asking.get(kind)): Promise<boolean | null> {
     if (this.allowed(kind, release)) return true;
-    const open = this.asking.get(kind);
     // An answer about two clients counts for this one with the packages it was about.
     if (open) return (await open) && this.allowed(kind, release);
     if (this.declined.has(`${origin}\u0000${kind}`)) return null;
@@ -678,9 +680,12 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       // worker whose state another process holds.
       if (unsupportedHere(kind) || (release && !this.packageNames(kind, release).length)) continue;
       if ((kind === "worker" && !this.server.canRunWorker()) || (kind === "browser" && !this.server.canRunBrowser()) || (await this.refusal(kind))) continue;
+      // One they declined stays as it is, also where they allowed its packages for another since: the worker and the
+      // remote have the same. A start that isn't theirs would be refused, which reads like a failure.
+      if (!fromPerson && this.declined.has(`${this.origin}\u0000${kind}`)) continue;
       kinds.push(kind);
     }
-    const toAsk = release ? kinds.filter((kind) => !this.allowed(kind, release) && !this.asking.has(kind) && (fromPerson || !this.declined.has(`${this.origin}\u0000${kind}`))) : [];
+    const toAsk = release ? kinds.filter((kind) => !this.allowed(kind, release) && !this.asking.has(kind)) : [];
     // Asked before they start: each start finds the question about its own client open, and waits for it.
     if (release && toAsk.length > 1) this.ask(toAsk, release).catch((error: unknown) => log.warn("Can't ask about the agents, the worker and the browser:", describeError(error)));
     for (const kind of kinds) this.start(kind, {}, fromPerson).catch((error: unknown) => log.error(`Starting the ${kind} failed:`, error));
@@ -778,11 +783,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     process_.stoppedFromAccount = null;
     this.rememberStoppedFromAccount(kind, null);
     process_.launching = true;
+    // The answer to a question about it that is open now is this start's, also when it comes before the start needs it.
+    const question = this.asking.get(kind);
     let refused = false;
     try {
       // Another process that holds the app's worker's state answers the start: a second copy of it can't run.
       refused = isWorkerKind(kind) && !checked && (await this.checkHeld(kind, options.label)) !== null;
-      if (!refused) return await this.launch(kind, process_, options);
+      if (!refused) return await this.launch(kind, process_, options, question);
     } finally {
       process_.launching = false;
     }
@@ -979,7 +986,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     }
   }
 
-  private async launch(kind: LocalClientKind, process_: ClientProcess, options: ClientStartOptions): Promise<LocalClientStatus> {
+  private async launch(kind: LocalClientKind, process_: ClientProcess, options: ClientStartOptions, question?: Promise<boolean>): Promise<LocalClientStatus> {
     const origin = this.origin;
     const token = this.server.token();
     if (!token) {
@@ -1011,7 +1018,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         process_.log.write(`${new Date().toISOString()} [otti-desktop] ${message}\n`);
       };
       // The person allows this server, with this registry and these packages, to run code here (asked once).
-      const allowed = release ? await this.consent(kind, origin, release) : true;
+      const allowed = release ? await this.consent(kind, origin, release, question) : true;
       if (!allowed) {
         // Cancel is no failure: the client stays as it was, and Start asks again.
         this.set(kind, { state: installedBefore ? "stopped" : "not-installed", lastError: allowed === null ? "Not allowed on this computer. Click Start to be asked again." : null });
