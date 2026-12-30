@@ -21,7 +21,7 @@ import { AccountService } from "./auth";
 import { startAutoUpdate, windowInFront } from "./auto-update";
 import { APP_SCHEME, appPath, appUserModelId, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
 import { ComputerAwake } from "./computer-awake";
-import { dialogOpen, showMessageBox } from "./dialogs";
+import { dialogOpen, showMessageBox, showOpenDialog } from "./dialogs";
 import { ChangeFeed, type NeedsYouSession } from "./feed";
 import { describeError, normalizeServerOrigin } from "./http";
 import { computerFolder, readAwakeSince } from "./keep-awake";
@@ -38,13 +38,14 @@ import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
 import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./server-info";
 import { hostOf, type ServerChoice } from "./server-menu";
 import { MAX_SERVERS, settings, updateSettings, type AfterRestart } from "./settings";
-import { Supervisor } from "./supervisor";
-import { isWorkerKind, OWN_WORKER, WORKER_KINDS } from "./this-computer";
+import { Supervisor, type Person } from "./supervisor";
+import { isWorkerKind, WORKER_KINDS } from "./this-computer";
 import { AppTray, assetsDirectory, TRAY_NAME, type TrayServer } from "./tray";
 import { parseUiHostSource, UiHost } from "./ui-host";
 import { installUiSession } from "./ui-session";
 import { acceptedDownloadUrl, Updates } from "./updates";
 import { externalUrl, MainWindow, shellTarget, type UiTarget } from "./window";
+import { noteWorkerFolders } from "./worker-folder";
 
 const CAPABILITIES: DesktopCapability[] = [
   "local-clients",
@@ -58,8 +59,9 @@ const CAPABILITIES: DesktopCapability[] = [
   "editor",
   "keep-awake",
   "chrome-when-needed",
-  // On Windows Octomerge Connect doesn't run, and the app's own worker is a remote already.
-  ...(process.platform === "win32" ? [] : (["start-together", "local-remote"] as const)),
+  "local-remote",
+  // Octomerge Connect doesn't run on Windows.
+  ...(process.platform === "win32" ? [] : (["start-together"] as const)),
   ...(macosVmSupported() ? (["macos-vms"] as const) : []),
   ...(isOfficial ? [] : (["ui-source"] as const)),
 ];
@@ -149,7 +151,7 @@ async function main() {
     });
     notifications.show({
       title: `${APP_NAME} is still running`,
-      body: `It stays in the ${TRAY_NAME}, so your ${OWN_WORKER}, browser and notifications keep going. Quit it from its menu there.`,
+      body: `It stays in the ${TRAY_NAME}, so your worker, browser and notifications keep going. Quit it from its menu there.`,
       click: { link: SHOW_LINK },
     });
   });
@@ -237,14 +239,28 @@ async function main() {
     }
   }
 
-  /** Asks the person in a native dialog (a server's request to install and run a client here). */
-  async function askPerson(message: string, detail: string, decline = "Cancel"): Promise<boolean> {
-    const options = { type: "question" as const, buttons: ["Allow", decline], defaultId: 1, cancelId: 1, noLink: true, title: APP_NAME, message, detail };
+  /** The app's window for a dialog, in front; null while there is none. */
+  function windowForDialog(): BrowserWindow | null {
     const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
     if (window) mainWindow.show();
-    const answer = await showMessageBox(window, options);
-    return answer.response === 0;
+    return window;
   }
+
+  /** Native dialogs of the clients' supervisors: a server's request to install and run a client here. */
+  const person: Person = {
+    confirm: async (message, detail, decline, other) => {
+      const buttons = ["Allow", ...(other ? [other] : []), decline], cancel = buttons.length - 1;
+      const { response } = await showMessageBox(windowForDialog(), { type: "question", buttons, defaultId: cancel, cancelId: cancel, noLink: true, title: APP_NAME, message, detail });
+      return response === 0 || (response !== cancel && "other");
+    },
+    chooseFolder: async (start) => {
+      const chosen = await showOpenDialog(windowForDialog(), { title: "Choose the folder for your projects", buttonLabel: "Choose", defaultPath: start, properties: ["openDirectory", "createDirectory", "promptToCreate", "dontAddToRecent"] });
+      return chosen.canceled ? null : (chosen.filePaths[0] ?? null);
+    },
+    tell: async (message, detail) => {
+      await showMessageBox(windowForDialog(), { type: "info", buttons: ["OK"], noLink: true, title: APP_NAME, message, detail });
+    },
+  };
 
   /** The server's runtime, made the first time it is needed. */
   function runtimeOf(origin: string): ServerRuntime {
@@ -269,7 +285,7 @@ async function main() {
           if (fresh) runtime.bootstrap = fresh;
           return resolveClientRelease(releaseOrigin, token, fresh ?? runtime.bootstrap);
         },
-        askPerson,
+        person,
         // Where the other servers' Octomerge Connect runs: one per folder.
         () =>
           [...runtimes.values()]
@@ -386,7 +402,7 @@ async function main() {
     const host = hostOf(origin);
     const window = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window : null;
     const detailFor = (setupStops: boolean) =>
-      `The app stops the ${OWN_WORKER}, browser and ${CONNECT_NAME} it runs for ${host}, ${setupStops ? "the macOS VM setup it runs for it, " : ""}and its notifications. You stay signed in there: the command-line tools on this computer keep the sign-in. To use ${host} here again, choose Server → Other Server….`;
+      `The app stops the worker, browser and ${CONNECT_NAME} it runs for ${host}, ${setupStops ? "the macOS VM setup it runs for it, " : ""}and its notifications. You stay signed in there: the command-line tools on this computer keep the sign-in. To use ${host} here again, choose Server → Other Server….`;
     const options = {
       type: "question" as const,
       buttons: ["Remove", "Cancel"],
@@ -832,7 +848,7 @@ async function main() {
             account.isApiKey(origin)
               ? `This computer forgets its API key for ${new URL(origin).host}, and the command-line tools here, which share it, are signed out too. The key stays valid wherever else you use it: revoke it in Settings → CLI & API if you want it gone everywhere.`
               : `This signs out of ${new URL(origin).host}: the sign-in is revoked, and the command-line tools on this computer, which share it, are signed out too.`
-          } The app also stops the ${OWN_WORKER} and browser it runs for that server${runtimeOf(origin).supervisor.ownsConnectSignIn ? ", and disconnects your coding agents here" : ""}.${setupRunsFor(origin) ? " The macOS VM setup it runs for that server stops too." : ""}`,
+          } The app also stops the worker, remote and browser it runs for that server${runtimeOf(origin).supervisor.ownsConnectSignIn ? ", and disconnects your coding agents here" : ""}.${setupRunsFor(origin) ? " The macOS VM setup it runs for that server stops too." : ""}`,
         };
         const answer = await showMessageBox(window, options);
         if (answer.response !== 0) return visibleAccount(account.account());
@@ -1284,6 +1300,7 @@ async function main() {
   if (process.platform === "darwin" && afterRestart?.automatic) app.hide();
   log.info(`${APP_NAME} ${appVersion()} (${BUILD}) on ${process.platform} ${process.arch}, Electron ${process.versions.electron}`);
   void loadLoginShellPath();
+  noteWorkerFolders();
 
   // The default session shows nothing: every permission it might be asked for is refused.
   session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));

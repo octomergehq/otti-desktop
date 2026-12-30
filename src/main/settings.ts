@@ -4,6 +4,7 @@ import { app } from "electron";
 import type { LocalClientKind, StoppedFromAccount, UiSource } from "../shared/bridge";
 import { DEFAULT_SERVER } from "../shared/servers";
 import { normalizeServerOrigin } from "./http";
+import { computerLabel } from "./this-computer";
 
 /** What the app remembers between runs: <userData>/settings.json. Nothing secret lives here;
  * the sign-in stays in the machine's shared otti configuration. */
@@ -26,6 +27,11 @@ export interface StoredSettings {
   stoppedFromAccount: Record<string, Partial<Record<LocalClientKind, { stop: StoppedFromAccount; at: string }>>>;
   /** Per server origin: the worker label last used. */
   workerLabels: Record<string, string>;
+  /** Per server origin: the label of the app's remote where it isn't `<computer name>-remote` (`withWindowsRemotes`). */
+  remoteLabels: Record<string, string>;
+  /** Per server origin, on Windows: the folder where the app's worker keeps the projects, once the person was asked
+   * (worker-folder.ts). */
+  workerFolders: Record<string, string>;
   /** Per server origin: who the sign-in was the last time the server answered (no secrets), so the
    * app shows the person as signed in while the server is out of reach. */
   knownAccounts: Record<string, unknown>;
@@ -61,6 +67,8 @@ const defaults = (): StoredSettings => ({
   autoStart: {},
   stoppedFromAccount: {},
   workerLabels: {},
+  remoteLabels: {},
+  workerFolders: {},
   knownAccounts: {},
   clientConsent: {},
   openAtLogin: false,
@@ -138,6 +146,12 @@ function storedAfterRestart(value: unknown): AfterRestart | null {
   return { at: raw.at, clients, window: raw.window === true, page: typeof raw.page === "string" && raw.page.length <= 2048 ? raw.page : null, automatic: raw.automatic === true };
 }
 
+/** The stored folders of the app's worker, per server: absolute paths only. */
+function storedFolders(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object") return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length <= 4096 && path.isAbsolute(entry[1])));
+}
+
 const CLIENT_KINDS: readonly LocalClientKind[] = ["worker", "remote", "browser", "connect"];
 
 function storedUpdateWaiting(value: unknown): StoredSettings["updateWaiting"] {
@@ -186,6 +200,8 @@ function sanitize(value: unknown): StoredSettings {
     autoStart: raw.autoStart && typeof raw.autoStart === "object" ? raw.autoStart : {},
     stoppedFromAccount: storedStops(raw.stoppedFromAccount),
     workerLabels: raw.workerLabels && typeof raw.workerLabels === "object" ? raw.workerLabels : {},
+    remoteLabels: raw.remoteLabels && typeof raw.remoteLabels === "object" ? raw.remoteLabels : {},
+    workerFolders: storedFolders(raw.workerFolders),
     knownAccounts: raw.knownAccounts && typeof raw.knownAccounts === "object" ? raw.knownAccounts : {},
     clientConsent: raw.clientConsent && typeof raw.clientConsent === "object" ? raw.clientConsent : {},
     openAtLogin: raw.openAtLogin === true,
@@ -201,12 +217,41 @@ function sanitize(value: unknown): StoredSettings {
   };
 }
 
+/**
+ * Until 0.1.17 what the app ran as its worker on Windows was a remote. It stays that one, with its label: what these
+ * settings keep for the kind `worker` is the remote's, down to what a restart into this version stopped. So the
+ * computer is in the account's list as before, and no worker starts by itself after an update that nobody saw.
+ */
+function withWindowsRemotes(from: StoredSettings): StoredSettings {
+  const { autoStart, stoppedFromAccount, workerLabels, remoteLabels, clientConsent, afterRestart } = from;
+  const restarted = afterRestart?.clients ?? {};
+  for (const origin of new Set([autoStart, stoppedFromAccount, workerLabels, clientConsent, restarted].flatMap((kept) => Object.keys(kept)))) {
+    const { worker: starts, ...others } = autoStart[origin] ?? {};
+    const { worker: stopped, ...otherStops } = stoppedFromAccount[origin] ?? {};
+    const allowed = clientConsent[origin]?.packages.some((name) => /-worker$/.test(name));
+    if (starts === undefined && !stopped && !workerLabels[origin] && !allowed && !restarted[origin]?.includes("worker")) continue;
+    remoteLabels[origin] = workerLabels[origin] ?? computerLabel("desktop", "desktop");
+    delete workerLabels[origin];
+    if (starts !== undefined) autoStart[origin] = { ...others, remote: starts };
+    if (stopped) stoppedFromAccount[origin] = { ...otherStops, remote: stopped };
+    if (restarted[origin]) restarted[origin] = restarted[origin].map((kind) => (kind === "worker" ? "remote" : kind));
+  }
+  return from;
+}
+
 export function settings(): StoredSettings {
   if (cached) return cached;
+  let saved: unknown = null;
   try {
-    cached = sanitize(JSON.parse(fs.readFileSync(settingsFile(), "utf8")));
+    saved = JSON.parse(fs.readFileSync(settingsFile(), "utf8"));
   } catch {
-    cached = defaults();
+    // The first run, or a damaged file.
+  }
+  cached = sanitize(saved);
+  // Settings that this version saved name the remotes.
+  if (process.platform === "win32" && saved && typeof saved === "object" && !("remoteLabels" in saved)) {
+    cached = withWindowsRemotes(cached);
+    updateSettings(() => undefined);
   }
   return cached;
 }

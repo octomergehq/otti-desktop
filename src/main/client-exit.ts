@@ -39,17 +39,17 @@ export function stoppedFromAccountIn(line: string): StoppedFromAccount | null {
 /** The time a client writes before each line (2026-12-20T14:33:52.591Z ). */
 const LINE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z /;
 
-/** Lines of the worker's helpers about their own stop, which say nothing of why the worker stopped: its life vest's
- * line after an exit with 78, which names every reason and leaves it to the worker's own lines ("its own last lines say
- * which"), and its keeper's "stopping: …". */
-const HELPER_STOP = [/\[[\w.-]*life-vest\] the (?:worker|remote) stopped for good\b/, /\[[\w.-]*keeper(?: \d+)?\] stopping: /];
+/** Lines that say nothing of why a client stopped: the worker's life vest's, that it is on, and its line after an exit
+ * with 78, which names every reason and leaves it to the worker's own lines ("its own last lines say which"); its
+ * keeper's "stopping: …"; and the worker's about its shell. */
+const NO_REASON = [/\[[\w.-]*life-vest\] (?:life vest on for|the (?:worker|remote) stopped for good)\b/, /\[[\w.-]*keeper(?: \d+)?\] stopping: /, /\[[\w.-]+\] Agent commands and terminals run in /];
 
 /** The words of a failure: the client's last lines that say why it stopped, without their times. Indented lines
- * (commands it suggests, stack frames) and its helpers' lines about their own stop are left out. */
+ * (commands it suggests, stack frames) and lines that name no reason are left out. */
 export function failureWords(lines: readonly string[], count = 3): string {
   return lines
     .map((line) => line.replace(LINE_TIME, ""))
-    .filter((line) => line.trim() !== "" && !/^\s/.test(line) && !HELPER_STOP.some((pattern) => pattern.test(line)))
+    .filter((line) => line.trim() !== "" && !/^\s/.test(line) && !NO_REASON.some((pattern) => pattern.test(line)))
     .slice(-count)
     .join(" ")
     .trim();
@@ -58,6 +58,8 @@ export function failureWords(lines: readonly string[], count = 3): string {
 /**
  * The app's words for the failures whose own words say what only someone starting the client by hand can change, by
  * a pattern of the client's words: the app chooses the client's options itself.
+ * - The worker on Windows, when Git for Windows can't work in its folder because the path is too long, with a user
+ *   folder of a very long name. Its words ask for a shorter `--root`.
  * - The worker on Windows, when its keeper's socket fits nowhere: AF_UNIX takes a path of 107 bytes at most there,
  *   and the socket's path is too long both beside the worker's state, in the app's folder in the user's profile, and
  *   in the account's folder in %ProgramData%, which the worker uses when the first is too long. Its words name both
@@ -67,6 +69,10 @@ export function failureWords(lines: readonly string[], count = 3): string {
  *   the server names, so a later one comes with the server's next release.
  */
 const APP_WORDS: ReadonlyArray<{ pattern: RegExp; words: (match: RegExpExecArray) => string }> = [
+  {
+    pattern: /Git for Windows takes no checkout whose Git folder has so long a path: the worker's folder (.+?) makes it (\d+) characters too long/,
+    words: (match) => `The worker can't run on this computer: its folder ${match[1]} has a path that is ${match[2]} characters too long for Git for Windows, because your user folder has a long name.`,
+  },
   {
     pattern: /Windows takes at most (\d+) bytes for the path of the keeper's socket, and neither place for it is that short/,
     words: (match) =>

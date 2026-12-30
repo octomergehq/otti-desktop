@@ -11,9 +11,9 @@ import { runningWslDistributions, wslBootId, wslLockRuns, wslPath, type WslDistr
  * This computer's workers. The app runs one worker of its own, with a state folder of its own (`appWorkerRoot`)
  * and, unless the person chooses another, the label `<computer name>-desktop`: no worker started outside the app
  * is the app's. A worker started with otti-worker, on this computer, in its WSL or anywhere else, is a separate
- * worker, and never keeps the app from starting its own. On macOS and Linux the app runs a remote of its own too, beside
- * its worker or without it (`<computer name>-remote`, in a folder of its own): the agents of chats on other workers run
- * commands there, and it keeps no copy of the workspace.
+ * worker, and never keeps the app from starting its own. The app runs a remote of its own too, beside its worker or
+ * without it (`<computer name>-remote`, in a folder of its own): the agents of chats on other workers run commands there,
+ * and it keeps no copy of the workspace.
  *
  * The app still marks the account's workers that run on this computer "this computer" in the web app's lists, for
  * information. It finds them in the server's list of the account's workers:
@@ -57,20 +57,12 @@ export interface ThisComputersWorker {
 
 const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
 
-/** What the app calls its own worker, as the server's lists do: on Windows it is a remote, which holds no workspace (a
- * worker with one is started with otti-worker there). */
-export const OWN_WORKER = process.platform === "win32" ? "remote" : "worker";
-
-/** The clients that run agents' commands: the app's own worker, and its remote. */
+/** The clients that run agents' commands: the app's own worker, which keeps the account's projects here, and its
+ * remote, which keeps none. */
 export type WorkerKind = Extract<LocalClientKind, "worker" | "remote">;
-
-/** Those the app runs on this system: Windows' own worker is a remote already. */
-export const WORKER_KINDS: readonly WorkerKind[] = process.platform === "win32" ? ["worker"] : ["worker", "remote"];
+export const WORKER_KINDS: readonly WorkerKind[] = ["worker", "remote"];
 
 export const isWorkerKind = (kind: LocalClientKind): kind is WorkerKind => kind === "worker" || kind === "remote";
-
-/** What the app calls one of them (`OWN_WORKER`). */
-export const workerNoun = (kind: WorkerKind): string => (kind === "remote" ? "remote" : OWN_WORKER);
 
 /** A label the server accepts (letters, digits, `_`, `.` and `-`, at most 63 characters) for something of this
  * computer: its name followed by `-<suffix>`, such as `studio-mac-desktop` for the app's own worker and
@@ -92,11 +84,15 @@ export function defaultWorkerRoots(): string[] {
   return [path.join(os.homedir(), ".local", "share", "otti"), path.join(os.homedir(), ".local", "share", "r5d")];
 }
 
-/** Where the app's own worker, and its remote, keep their state: a root of their own each, beside otti-worker's default
- * one, so that no worker started outside the app shares their state folder. A path without spaces, since agents build
- * projects under it. */
+/** The app's own folder beside otti-worker's default root. A path without spaces, since agents build projects under it. */
+export const appStateFolder = (): string => path.join(os.homedir(), ".local", "share", "otti-desktop");
+
+/** Where the app's own worker, and its remote, keep their state: a root of their own each, so that no worker started
+ * outside the app shares their state folder. On Windows the worker's is short, since Git for Windows and many other
+ * programs take no long path, and is where Windows' search doesn't index the projects' files. */
 export function appWorkerRoot(kind: WorkerKind = "worker"): string {
-  return path.join(os.homedir(), ".local", "share", "otti-desktop", kind);
+  if (process.platform === "win32" && kind === "worker") return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "otti");
+  return path.join(appStateFolder(), kind);
 }
 
 /** The roots a worker started outside the app may keep its state in, when the server doesn't say: the default ones,

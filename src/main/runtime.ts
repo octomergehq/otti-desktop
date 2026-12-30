@@ -285,13 +285,75 @@ export async function ensureNodeRuntime(onProgress?: (message: string) => void, 
   });
 }
 
+/** Git for Windows, which a worker's repositories need on Windows and whose Git Bash runs agents' commands there: the
+ * release the app downloads when this computer has none, in its portable edition, with the SHA-256 of each archive as
+ * the release lists it. */
+const PINNED_GIT = { tag: "v2.56.1.windows.2", version: "2.56.1.2" };
+const PINNED_GIT_ARCHIVES: Record<string, { name: string; sha256: string }> = {
+  x64: { name: `PortableGit-${PINNED_GIT.version}-64-bit.7z.exe`, sha256: "61c3b2828a05e801c8b0f70abfd6df3d8af8c25dfd117d96aadb28f6f326f391" },
+  arm64: { name: `PortableGit-${PINNED_GIT.version}-arm64.7z.exe`, sha256: "6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e" },
+};
+
+const gitFolder = () => path.join(runtimeDirectory(), `git-${PINNED_GIT.version}`);
+/** Written last: without it the folder is what an interrupted download left. */
+const gitIsWhole = () => fs.existsSync(path.join(gitFolder(), ".whole"));
+
+/** Where the app's own Git for Windows has the programs that belong on PATH; null where it has none. A computer with a
+ * Git for Windows of its own uses that one. */
+export function ownGitDirectory(): string | null {
+  return process.platform === "win32" && gitIsWhole() && !hasInstalledGitBash() ? path.join(gitFolder(), "cmd") : null;
+}
+
+let pendingGit: Promise<void> | null = null;
+
+/** Git for Windows for the app's worker: this computer's, else its official portable edition from its GitHub release,
+ * checked against the checksum pinned in this app, which unpacks itself into `<userData>/runtime/git-<version>/`. */
+export async function ensureGit(onProgress?: (message: string) => void): Promise<void> {
+  if (process.platform !== "win32" || hasGitBash()) return;
+  pendingGit ??= (async () => {
+    const pinned = PINNED_GIT_ARCHIVES[process.arch];
+    if (!pinned) throw new Error(`Git for Windows has no release for ${process.arch}.`);
+    const url = `https://github.com/git-for-windows/git/releases/download/${PINNED_GIT.tag}/${pinned.name}`;
+    onProgress?.(`Downloading Git for Windows ${PINNED_GIT.version}…`);
+    log.info(`Downloading ${url}`);
+    const archive = await download(url);
+    if (createHash("sha256").update(archive).digest("hex") !== pinned.sha256) throw new Error(`The downloaded ${pinned.name} doesn't match its checksum; nothing was installed.`);
+    const target = gitFolder();
+    fs.rmSync(target, { recursive: true, force: true, maxRetries: 5 });
+    fs.mkdirSync(target, { recursive: true });
+    const program = path.join(runtimeDirectory(), `${process.pid}-${pinned.name}`);
+    fs.writeFileSync(program, archive);
+    onProgress?.("Installing Git for Windows…");
+    try {
+      const failure = await new Promise<string | null>((resolve) => {
+        execFile(program, ["-y", `-o${target}`], { timeout: 10 * 60_000, windowsHide: true }, (error) => resolve(error ? describeError(error) : null));
+      });
+      if (failure || !fs.existsSync(path.join(target, "bin", "bash.exe"))) throw new Error(`Can't unpack ${pinned.name}: ${failure ?? "it holds no Git Bash"}`);
+    } finally {
+      fs.rmSync(program, { force: true, maxRetries: 5 });
+    }
+    const version = await versionOf(path.join(target, "cmd", "git.exe"));
+    if (!version) throw new Error("The downloaded Git for Windows doesn't run on this computer.");
+    fs.writeFileSync(path.join(target, ".whole"), "");
+    log.info(`Git for Windows ${version} installed in ${target}`);
+  })().finally(() => {
+    pendingGit = null;
+  });
+  return pendingGit.catch((error) => {
+    throw new Error(`Can't get Git for Windows: ${describeError(error)}`);
+  });
+}
+
+/** Whether agents' commands can run in Git Bash on this Windows computer: its own, or the app's. Without it, a remote
+ * only starts when it is told which shell to use. */
+export const hasGitBash = (): boolean => gitIsWhole() || hasInstalledGitBash();
+
 /**
- * Whether this Windows computer has Git Bash, which a remote runs agents' commands in: without it, the remote only starts
- * when it is told which shell to use. Looks where otti-worker does: on PATH, beside the git.exe on PATH, and where Git
- * for Windows installs itself, for everyone or for this user (the app's PATH may be from before that). WSL's bash.exe,
- * in System32 or from the Store in WindowsApps, starts a Linux instead.
+ * Whether Git for Windows is installed on this computer. Looks where otti-worker does: on PATH, beside the git.exe on
+ * PATH, and where Git for Windows installs itself, for everyone or for this user (the app's PATH may be from before
+ * that). WSL's bash.exe, in System32 or from the Store in WindowsApps, starts a Linux instead.
  */
-export function hasGitBash(): boolean {
+function hasInstalledGitBash(): boolean {
   const searchPath = (searchPathOf(process.env) ?? "")
     .split(path.delimiter)
     .filter((directory) => !/\\(?:system32|sysnative|windowsapps)\\?"?$/i.test(directory))

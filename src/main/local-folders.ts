@@ -50,7 +50,7 @@ export function wslPathParts(target: string): { distribution: string; linuxPath:
 const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
 
 /** Whether `child` is `parent` or inside it (both already normalized or real). */
-function within(child: string, parent: string, separator: string): boolean {
+export function within(child: string, parent: string, separator: string): boolean {
   const key = (value: string) => (caseInsensitive ? value.toLowerCase() : value);
   const a = key(child),
     b = key(parent.endsWith(separator) ? parent.slice(0, -1) : parent);

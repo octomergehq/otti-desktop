@@ -48,7 +48,7 @@
  * - 10: one question for Octomerge Connect and the worker together (capability "start-together", on macOS and Linux:
  *   `startTogether`), and whether a sign-in signs in this computer's coding agents too (`SignInState`'s `agents`). With an
  *   app without the capability a UI starts each, and the app asks for each.
- * - 11: this computer's remote as a client of its own on macOS and Linux (capability "local-remote": the kind
+ * - 11: this computer's remote as a client of its own (capability "local-remote", on Windows from 0.1.18 on: the kind
  *   `remote`), and the label of a worker or remote that doesn't run (`LocalClientStatus.label`).
  * - 12: `startTogether` covers the browser too, and the browser opens its Chrome when an agent first needs it (capability
  *   "chrome-when-needed").
@@ -65,7 +65,8 @@ export const BRIDGE_VERSION = 13;
 export type DesktopCapability =
   /** `clients`, `startClient`, `stopClient`, `setClientAutoStart`, `clientLog`. */
   | "local-clients"
-  /** The client `remote`: this computer's remote, beside its worker or without it. Only on macOS and Linux. */
+  /** The client `remote`: this computer's remote, beside its worker or without it. An app for Windows without it (until
+   * 0.1.17) runs a remote as its worker, which keeps no projects. */
   | "local-remote"
   | "context-menu"
   | "notifications"
@@ -86,7 +87,7 @@ export type DesktopCapability =
   | "macos-vms"
   /** `keepAwake` and `setKeepAwake`: whether this computer is kept awake while agents work on it. */
   | "keep-awake"
-  /** `startTogether`. Not on Windows, where Octomerge Connect doesn't run and the app's worker keeps no projects. */
+  /** `startTogether`. Not on Windows, where Octomerge Connect doesn't run. */
   | "start-together"
   /** The browser opens its Chrome when an agent first needs it, not when the browser starts. */
   | "chrome-when-needed";
@@ -216,8 +217,7 @@ export type SignInState =
   | { state: "approved"; account: ServerAccount }
   | { state: "failed"; reason: "denied" | "expired" | "error"; message: string };
 
-/** `remote`: beside the worker on macOS and Linux (capability "local-remote"). Windows' own worker is a remote itself, so
- * there is no other one there. */
+/** `remote`: beside the worker, or without it (capability "local-remote"). */
 export type LocalClientKind = "worker" | "remote" | "browser" | "connect";
 
 export type LocalClientState =
@@ -263,8 +263,8 @@ export interface LocalClientStatus {
    * predate them. */
   otherWorkersHere?: Array<{ label: string; wsl: string | null; workspace?: string | null }>;
   /** The worker's status only: where the app's own worker keeps the account's workspace while it runs
-   * (`projects/<slug>/<branch>` in it); null while it runs none (stopped, before its first copy, or on Windows, where
-   * it is a remote). Absent from apps that predate it. */
+   * (`projects/<slug>/<branch>` in it); null while it runs none (stopped, before its first copy, or where it is
+   * a remote, as in an app for Windows until 0.1.17). Absent from apps that predate it. */
   workspace?: string | null;
 }
 

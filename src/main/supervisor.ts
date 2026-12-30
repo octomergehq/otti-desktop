@@ -12,22 +12,22 @@ import { clientEnd, failureText, failureWords, stoppedFromAccountIn } from "./cl
 import { describeError, requestJson } from "./http";
 import { log, RotatingLog } from "./log";
 import { binIn, clientEnvironment, installedVersionIn, installVerifiedPackages } from "./install";
-import { ensureNodeRuntime, ensureRuntime, hasGitBash, type BunRuntime, type NodeRuntime } from "./runtime";
+import { ensureGit, ensureNodeRuntime, ensureRuntime, hasGitBash, ownGitDirectory, type BunRuntime, type NodeRuntime } from "./runtime";
 import type { ClientRelease } from "./server-info";
 import { consentCovers, rememberConsent, settings, updateSettings } from "./settings";
+import { ASKS_WORKER_FOLDER, folderIn, folderProblem, otherFolderFrom, rememberWorkerFolder, workerFolder, workerFolderAsked } from "./worker-folder";
 import {
+  appStateFolder,
   appWorkerRoot,
   browserResourceId,
   computerLabel,
   findWorkersOnThisComputer,
   isWorkerKind,
-  OWN_WORKER,
   readAgentsAtWork,
   readListedBrowsers,
   readListedWorkers,
   thisComputersBrowserLabel,
   WORKER_KINDS,
-  workerNoun,
   workerRunningIn,
   workerStateDirectory,
   workspaceIn,
@@ -85,8 +85,7 @@ type HeldWorkers = Record<WorkerKind, HeldWorker | null>;
 /** Why the app doesn't start its worker (or remote) while another process holds its state; `waiting`: the app starts its
  * own once that process stops (it is set to start with the app). */
 function heldReason(kind: WorkerKind, held: HeldWorker, waiting = false): string {
-  const noun = workerNoun(kind);
-  return `Another process (PID ${held.pid}) runs the app's ${noun} with its state folder, so the app doesn't start a second copy. ${waiting ? `The app starts the ${noun} once that process stops.` : `Start ${noun} comes back once that process stops.`}`;
+  return `Another process (PID ${held.pid}) runs the app's ${kind} with its state folder, so the app doesn't start a second copy. ${waiting ? `The app starts the ${kind} once that process stops.` : `Start ${kind} comes back once that process stops.`}`;
 }
 
 /** Why `kind` can't run on this computer, whatever release the server offers; null for a client that can. Octomerge Connect
@@ -101,8 +100,7 @@ const POWERSHELL_NOTE = "Agents' commands run in PowerShell. To run them in Git 
 /** Output that says the client connected to the server, and that its start failed (its life
  * vest may restart it, so the process stays up while it fails). */
 const CONNECTED_PATTERNS: Record<LocalClientKind, RegExp[]> = {
-  // Windows' own worker is a remote too, which says so.
-  worker: [/(?:Worker|Remote) connected:/],
+  worker: [/Worker connected:/],
   remote: [/Remote connected:/],
   browser: [/\bConnected to https?:\/\/\S+ \(/],
   connect: [/\bConnected to https?:\/\/\S+ as /, /\bRegistered again with https?:\/\//],
@@ -128,6 +126,15 @@ interface RunningRecord {
   label: string | null;
   /** Octomerge Connect's: the folder it keeps its sign-in in (null or absent: its own). */
   folder?: string | null;
+}
+
+/** What a supervisor asks the person and tells them, in native dialogs. */
+export interface Person {
+  /** A question with Allow, `decline` and, where something in it can be changed first, `other`. */
+  confirm(message: string, detail: string, decline: string, other?: string): Promise<boolean | "other">;
+  /** Lets them choose a folder, from `start` on; null when they closed the dialog. */
+  chooseFolder(start: string): Promise<string | null>;
+  tell(message: string, detail: string): Promise<void>;
 }
 
 /** The server a supervisor runs clients for, and its sign-in as the app last checked it. */
@@ -166,7 +173,9 @@ function recordsFile(): string {
 function readRecords(): RunningRecord[] {
   try {
     const value = JSON.parse(fs.readFileSync(recordsFile(), "utf8")) as unknown;
-    return Array.isArray(value) ? value.filter((record): record is RunningRecord => !!record && typeof record.pid === "number" && typeof record.kind === "string" && typeof record.server === "string") : [];
+    const records = Array.isArray(value) ? value.filter((record): record is RunningRecord => !!record && typeof record.pid === "number" && typeof record.kind === "string" && typeof record.server === "string") : [];
+    // What ran as the app's worker on Windows until 0.1.17 was the remote that these settings name (`withWindowsRemotes`).
+    return records.map((record) => (record.kind === "worker" && record.label && record.label === settings().remoteLabels[record.server] ? { ...record, kind: "remote" } : record));
   } catch {
     return [];
   }
@@ -282,9 +291,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   constructor(
     private readonly server: ClientServer,
     private readonly loadRelease: (origin: string, token: string) => Promise<ClientRelease | null>,
-    /** Asks the person in a native dialog, with Allow and `decline` (Cancel unless told otherwise); resolves with their
-     * answer. */
-    private readonly confirm: (message: string, detail: string, decline?: string) => Promise<boolean>,
+    private readonly person: Person,
     /** Where another server's Octomerge Connect keeps its sign-in now, if one runs (`connectFolder`). */
     private readonly connectFoldersInUse: () => Array<string | null>,
   ) {
@@ -369,7 +376,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       // It runs: nothing keeps it stopped.
       this.rememberStoppedFromAccount(record.kind, null);
       this.set(record.kind, { state: "running", label: record.label, startedAt: record.startedAt, lastError: `Started by an earlier run of the app (PID ${record.pid}).`, stoppedFromAccount: null });
-      if (isWorkerKind(record.kind) && record.label) this.ownWorkers.set(record.kind, { directory: workerStateDirectory(appWorkerRoot(record.kind), record.server, record.label), stoppedAt: null });
+      if (isWorkerKind(record.kind) && record.label) this.ownWorkers.set(record.kind, { directory: workerStateDirectory(this.rootOf(record.kind), record.server, record.label), stoppedAt: null });
       if (record.kind === "browser" && !record.label) void this.learnBrowserLabel();
       const watch = setInterval(async () => {
         if (entry.adoptedPid !== record.pid) return clearInterval(watch);
@@ -418,7 +425,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     try {
       this.set(kind, { state: "starting", startedAt: null, lastError: null, stoppedFromAccount: null });
       if (isWorkerKind(kind)) {
-        const directory = workerStateDirectory(appWorkerRoot(kind), this.origin, this.workerLabel(kind));
+        const directory = workerStateDirectory(this.rootOf(kind), this.origin, this.workerLabel(kind));
         for (const until = Date.now() + EARLIER_RUN_RELEASE_MS; Date.now() < until; ) {
           let holder: number | null;
           try {
@@ -448,9 +455,12 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return new RotatingLog(path.join(serverKey(this.server.origin), kind));
   }
 
-  /** Each client of a server has its own folder, so installing one never touches another that runs. */
+  /** Each client of a server has its own folder, so installing one never touches another that runs. A remote that was the
+   * app's worker before (`remoteLabels`) stays in the worker's: it starts from there without the server, too, and what it
+   * left running finds its programs there. The worker beside it gets another one. */
   private prefix(kind: LocalClientKind): string {
-    return path.join(app.getPath("userData"), "clients", serverKey(this.origin), kind);
+    const kept = isWorkerKind(kind) && settings().remoteLabels[this.origin];
+    return path.join(app.getPath("userData"), "clients", serverKey(this.origin), !kept ? kind : kind === "remote" ? "worker" : "worker-2");
   }
 
   private packageOf(kind: LocalClientKind, release: ClientRelease | null): string | null {
@@ -478,7 +488,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   private letIn(kind: LocalClientKind): boolean {
     const given = settings().clientConsent[this.origin];
     const name = this.packageOf(kind, this.release?.value ?? null);
-    return !!given && ((name !== null && given.packages.includes(name)) || fs.existsSync(this.prefix(kind)));
+    return !!given && ((name !== null && given.packages.includes(name)) || fs.existsSync(this.prefix(kind))) && (kind !== "worker" || workerFolderAsked(this.origin));
   }
 
   /** Whether `kind` starts with the app: it is set to, and the person let it in here. */
@@ -528,7 +538,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   private ownWorkspace(entry: ClientProcess, held: HeldWorker | null): string | null {
     const label = held ? held.label : entry.state === "running" && this.active(entry) ? entry.label : null;
     if (!label) return null;
-    const directory = workerStateDirectory(appWorkerRoot(), this.origin, label);
+    const directory = workerStateDirectory(this.rootOf("worker"), this.origin, label);
     const cached = this.ownWorkspaceRead;
     // A folder found is kept a moment; none is looked for again at once (it appears at the worker's first start).
     if (cached && cached.workspace && cached.directory === directory && Date.now() - cached.at < OWN_WORKSPACE_READ_MS) return cached.workspace;
@@ -612,16 +622,17 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return this.ask([kind], release);
   }
 
-  /** Whether the person allowed everything `kind` installs at the release, from its registry. */
+  /** Whether the person allowed everything `kind` installs at the release, from its registry, and where the worker keeps
+   * the projects. */
   private allowed(kind: LocalClientKind, release: ClientRelease): boolean {
-    return consentCovers(this.origin, release.registry, this.packageNames(kind, release));
+    return consentCovers(this.origin, release.registry, this.packageNames(kind, release)) && (kind !== "worker" || workerFolderAsked(this.origin));
   }
 
   /** Asks the person about `kinds` in one question, and keeps the answer for each of them: allowed, with the packages it
    * installs, as if it had been asked alone, or declined. What asks about one of them meanwhile waits for it. */
   private ask(kinds: LocalClientKind[], release: ClientRelease): Promise<boolean> {
     const origin = this.origin;
-    const answer = this.confirm(...this.question(kinds, release))
+    const answer = this.answerTo(kinds, release)
       .then((allowed) => {
         for (const kind of kinds) {
           if (allowed) rememberConsent(origin, release.registry, this.packageNames(kind, release));
@@ -637,10 +648,33 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return answer;
   }
 
+  /** The person's answer to the question. Where it names the worker's folder (`worker-folder.ts`), they can choose another
+   * one first, and the question comes again with that. */
+  private async answerTo(kinds: LocalClientKind[], release: ClientRelease): Promise<boolean> {
+    if (!ASKS_WORKER_FOLDER || !kinds.includes("worker")) return (await this.person.confirm(...this.question(kinds, release, null))) === true;
+    for (let folder = workerFolder(this.origin); ; ) {
+      const answer = await this.person.confirm(...this.question(kinds, release, folder), "Change Folder…");
+      if (!answer) return false;
+      const chosen = answer === "other" ? await this.person.chooseFolder(await otherFolderFrom(folder)) : null, next = chosen === null ? folder : folderIn(chosen);
+      // They closed that dialog.
+      if (answer === "other" && chosen === null) continue;
+      const problem = await folderProblem(next);
+      if (problem) await this.person.tell("Choose another folder for your projects", problem);
+      else if (answer === "other") folder = next;
+      else {
+        rememberWorkerFolder(this.origin, folder);
+        return true;
+      }
+    }
+  }
+
   /** The question: a short heading (Windows cuts a long one off, and a server's host name can be long), the details, and
    * the button that declines. */
-  private question(kinds: LocalClientKind[], release: ClientRelease): [message: string, detail: string, decline?: string] {
+  private question(kinds: LocalClientKind[], release: ClientRelease, folder: string | null): [message: string, detail: string, decline: string] {
     const host = new URL(this.origin).host;
+    // What a worker's start downloads beside the packages (`launch`), and from where.
+    const also = kinds.includes("worker") && process.platform === "win32" && !hasGitBash() ? "\nAlso: a copy of Git for Windows for the app itself, from github.com" : "";
+    const projects = folder ? `Folder for your projects: ${folder}\n` : "";
     // Only `startTogether` asks about more than one. What follows from it comes first: a native dialog can't set it in
     // bold. The packages are in Settings: a newcomer, who meets this question first, can do nothing with their names.
     if (kinds.length > 1) {
@@ -649,12 +683,12 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       const [count, list] = programs.length > 1 ? ["three", `${programs.join("; ")}; and ${last}`] : ["two", `${programs[0]}, and ${last}`];
       return [
         "Let your agents work on this computer?",
-        `They can then run commands on this computer and use its files, as you can.\n\n${host} asks to install ${count} programs for that: ${list}.\n\nFrom: ${release.registry}\nYou can withdraw this in Settings.`,
+        `They can then run commands on this computer and use its files, as you can.\n\n${host} asks to install ${count} programs for that: ${list}.\n\n${projects}From: ${release.registry}${also}\nYou can withdraw this in Settings.`,
         "Not Now",
       ];
     }
     const kind = kinds[0]!;
-    const names = { worker: `the ${OWN_WORKER}`, remote: "the remote", browser: "the browser client", connect: CONNECT_NAME };
+    const names = { worker: "the worker", remote: "the remote", browser: "the browser client", connect: CONNECT_NAME };
     const what = {
       worker: "It will run commands and open terminals for your agents on this computer.",
       remote: "It will run commands and open terminals for your agents on this computer.",
@@ -663,7 +697,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     } as const;
     return [
       `Install ${names[kind]} on this computer?`,
-      `${host} asks to install and run it here. ${what[kind]}\n\nServer: ${this.origin}\nPackages: ${this.packageNames(kind, release).join(", ")}\nFrom: ${release.registry}\n\nYou can withdraw this in Settings.`,
+      `${host} asks to install and run it here. ${what[kind]}\n\n${projects}Server: ${this.origin}\nPackages: ${this.packageNames(kind, release).join(", ")}\nFrom: ${release.registry}${also}\n\nYou can withdraw this in Settings.`,
+      "Cancel",
     ];
   }
 
@@ -753,7 +788,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   /** The environment of the clients: the person's own, with the Bun the app chose first on PATH and
    * nothing that would make a client use another sign-in than the machine's saved one. */
   private clientEnvironment(runtime: BunRuntime, node?: NodeRuntime | null): NodeJS.ProcessEnv {
-    return clientEnvironment([path.dirname(runtime.path), node?.binDirectory]);
+    return clientEnvironment([path.dirname(runtime.path), node?.binDirectory, ownGitDirectory()]);
   }
 
   /** The bin file a front door's package names for its command. */
@@ -917,9 +952,19 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   /** The label the app's worker starts with for the server: the one a start names, else the one chosen for the server
-   * before, else `<computer name>-desktop`. The remote's is `<computer name>-remote`. */
+   * before, else `<computer name>-desktop`. The remote's is `<computer name>-remote`. A remote that was the app's worker
+   * before (`remoteLabels`) keeps its label, and a worker beside it is `<computer name>-worker` where that one is taken. */
   private workerLabel(kind: WorkerKind, label?: string): string {
-    return kind === "remote" ? defaultWorkerLabel(kind) : label?.trim() || settings().workerLabels[this.origin] || defaultWorkerLabel(kind);
+    const { workerLabels, remoteLabels } = settings(), before = remoteLabels[this.origin];
+    if (kind === "remote") return before ?? defaultWorkerLabel(kind);
+    return label?.trim() || workerLabels[this.origin] || (before === defaultWorkerLabel(kind) ? computerLabel("worker", "worker") : defaultWorkerLabel(kind));
+  }
+
+  /** The root that the app's worker, or its remote, keeps its state in. A remote that was the app's worker before stays
+   * where it was, with what chats keep in its state. */
+  private rootOf(kind: WorkerKind): string {
+    if (kind === "worker") return workerFolder(this.origin);
+    return settings().remoteLabels[this.origin] ? path.join(appStateFolder(), "worker") : appWorkerRoot(kind);
   }
 
   /** A process that holds the state folder of the app's worker, or remote, for the server (with `label`, or the label it
@@ -929,7 +974,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     const entry = this.processes.get(kind)!;
     if (entry.child || entry.adoptedPid) return null;
     const name = this.workerLabel(kind, label);
-    const directory = workerStateDirectory(appWorkerRoot(kind), this.origin, name);
+    const directory = workerStateDirectory(this.rootOf(kind), this.origin, name);
     if ((await this.ownWorkerDirectory(kind)) === directory) return null;
     const pid = await workerRunningIn(directory);
     return pid === null ? null : { label: name, pid };
@@ -995,7 +1040,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       return this.status(kind);
     }
     if (isWorkerKind(kind) && !this.server.canRunWorker()) {
-      this.set(kind, { lastError: `This sign-in doesn't allow running a ${workerNoun(kind)}. Allow this computer to run a ${workerNoun(kind)} (Full access) first.` });
+      this.set(kind, { lastError: `This sign-in doesn't allow running a ${kind}. Allow this computer to run a ${kind} (Full access) first.` });
       return this.status(kind);
     }
     if (kind === "browser" && !this.server.canRunWorker() && !this.server.canRunBrowser()) {
@@ -1019,7 +1064,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         process_.log.write(`${new Date().toISOString()} [otti-desktop] ${message}\n`);
       };
       // The person allows this server, with this registry and these packages, to run code here (asked once).
-      const allowed = release ? await this.consent(kind, origin, release, question) : true;
+      const allowed = release ? await this.consent(kind, origin, release, question) : kind !== "worker" || workerFolderAsked(origin) || null;
       if (!allowed) {
         // Cancel is no failure: the client stays as it was, and Start asks again.
         this.set(kind, { state: installedBefore ? "stopped" : "not-installed", lastError: allowed === null ? "Not allowed on this computer. Click Start to be asked again." : null });
@@ -1030,6 +1075,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       // it, and on Windows the browser's launcher runs on it (`spawnClient`).
       const nodeRuntime = await ensureNodeRuntime(progress);
       node = kind === "browser" && process.platform !== "win32" ? null : nodeRuntime;
+      // The worker's repositories need Git for Windows, and its Git Bash runs the agents' commands.
+      if (kind === "worker" && process.platform === "win32") await ensureGit(progress);
       if (release) {
         // One install at a time: a fresh client folder each, swapped in once it installed.
         const install = this.installing.then(() => this.install(kind, release, runtime, nodeRuntime));
@@ -1058,7 +1105,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
 
     const label = isWorkerKind(kind) ? this.workerLabel(kind, options.label) : null;
     if (label && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/.test(label)) {
-      this.set(kind, { state: "stopped", lastError: `A ${OWN_WORKER}'s label starts with a letter or digit, then letters, digits, _, . or -, at most 63 characters.` });
+      this.set(kind, { state: "stopped", lastError: `A worker's label starts with a letter or digit, then letters, digits, _, . or -, at most 63 characters.` });
       return this.status(kind);
     }
     if (kind === "worker" && label && options.label)
@@ -1067,11 +1114,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       });
     const args = ["start", "--base-url", origin];
     let warning: string | null = null;
-    // The app's worker keeps its state in a root of its own, and so does its remote. On Windows this computer connects as a
-    // remote; a worker with a workspace is started with otti-worker there.
-    if (isWorkerKind(kind)) args.push(...(workerNoun(kind) === "remote" ? ["--remote"] : []), "--root", appWorkerRoot(kind), "--label", label!);
+    // The app's worker keeps its state in a root of its own, and so does its remote.
+    if (isWorkerKind(kind)) args.push(...(kind === "remote" ? ["--remote"] : []), "--root", this.rootOf(kind), "--label", label!);
     // Without Git Bash a remote doesn't start by itself. Every Windows has PowerShell.
-    if (kind === "worker" && process.platform === "win32" && !hasGitBash()) {
+    if (kind === "remote" && process.platform === "win32" && !hasGitBash()) {
       args.push("--shell", "powershell");
       warning = POWERSHELL_NOTE;
     }
@@ -1100,8 +1146,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
 
   /** The folder of the app's own, for this server, of `connectFolder`. */
   private ownConnectFolder(): string {
-    // Beside the app's worker root, without spaces: the agents run from the folder.
-    return path.join(path.dirname(appWorkerRoot()), "connect", serverKey(this.origin));
+    // Without spaces: the agents run from the folder.
+    return path.join(appStateFolder(), "connect", serverKey(this.origin));
   }
 
   /** Whose sign-in a folder of Octomerge Connect's holds. */
@@ -1208,7 +1254,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         windowsHide: true,
       });
     } catch (error) {
-      this.set(kind, { state: "failed", lastError: `Can't start ${{ worker: `the ${OWN_WORKER}`, remote: "the remote", browser: "the browser", connect: CONNECT_NAME }[kind]}: ${describeError(error)}` });
+      this.set(kind, { state: "failed", lastError: `Can't start ${{ worker: "the worker", remote: "the remote", browser: "the browser", connect: CONNECT_NAME }[kind]}: ${describeError(error)}` });
       return;
     }
     process_.child = child;
@@ -1220,7 +1266,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       const record: RunningRecord = { kind, server: this.origin, pid: child.pid, startedAt: new Date().toISOString(), label, ...(kind === "connect" ? { folder: process_.folder } : {}) };
       updateRecords((records) => [...records.filter((item) => item.kind !== kind || item.server !== record.server), record]);
       // What runs in this worker's state folder from now on is the app's own worker.
-      if (isWorkerKind(kind) && label) this.ownWorkers.set(kind, { directory: workerStateDirectory(appWorkerRoot(kind), this.origin, label), stoppedAt: null });
+      if (isWorkerKind(kind) && label) this.ownWorkers.set(kind, { directory: workerStateDirectory(this.rootOf(kind), this.origin, label), stoppedAt: null });
     }
     let external: string | null = null;
     let unavailable: string | null = null;

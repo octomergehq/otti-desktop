@@ -8,13 +8,17 @@
 # The app's folder in AppData. It keeps this name (src/main/main.ts).
 !define APP_DATA_FOLDER "Otti Desktop"
 !define SETTINGS_FILE "settings.json"
+# The folder of the app's worker in LocalAppData, with its copy of the projects (src/main/this-computer.ts).
+!define WORKER_FOLDER "otti"
+# In the app's folder: the folders that the person chose for it instead, numbered from 0 (src/main/worker-folder.ts).
+!define WORKER_FOLDERS_FILE "worker-folders.ini"
 
 # What electron-builder includes for its own check, which customCheckAppRunning replaces.
 !include "getProcessInfo.nsh"
 Var pid
 
 # The app quits before anything is deleted, as its own Quit does: what its clients run gets its time to clean up, and the
-# server hears of the stop. Ending the program alone, as electron-builder does, leaves the commands of its remote running.
+# server hears of the stop. Ending the program alone, as electron-builder does, leaves the commands of its clients running.
 # An app that doesn't quit is ended that way after all, once the person agrees.
 !macro customCheckAppRunning
   !ifdef BUILD_UNINSTALLER
@@ -54,6 +58,24 @@ Var pid
       ${NSD_CreateCheckbox} 0 0 100% 12u "Also delete my settings"
       Pop $deleteSettingsBox
       ${NSD_SetState} $deleteSettingsBox $deleteSettings
+      # The app's worker kept a copy of the projects there, with work in it that may be nowhere else yet.
+      StrCpy $R1 ""
+      ReadEnvStr $R0 LOCALAPPDATA
+      !insertmacro addProjects "$R0\${WORKER_FOLDER}"
+      ReadEnvStr $R0 APPDATA
+      StrCpy $R2 0
+      ${do}
+        ReadINIStr $R3 "$R0\${APP_DATA_FOLDER}\${WORKER_FOLDERS_FILE}" "folders" "$R2"
+        ${if} $R3 == ""
+          ${exitDo}
+        ${endIf}
+        !insertmacro addProjects "$R3"
+        IntOp $R2 $R2 + 1
+      ${loop}
+      ${if} $R1 != ""
+        ${NSD_CreateLabel} 0 20u 100% 40u "Your projects stay in $R1."
+        Pop $0
+      ${endIf}
       GetDlgItem $0 $HWNDPARENT 1
       SendMessage $0 ${WM_SETTEXT} 0 "STR:$(^UninstallBtn)"
       nsDialogs::Show
@@ -62,6 +84,16 @@ Var pid
     Function un.settingsPageLeave
       ${NSD_GetState} $deleteSettingsBox $deleteSettings
     FunctionEnd
+  !macroend
+
+  # Adds FOLDER to those in $R1, if it holds a copy of the projects.
+  !macro addProjects FOLDER
+    ${if} ${FileExists} "${FOLDER}\personal\*.*"
+      ${if} $R1 != ""
+        StrCpy $R1 "$R1 and "
+      ${endIf}
+      StrCpy $R1 "$R1${FOLDER}"
+    ${endIf}
   !macroend
 
   !macro customUnInstall
@@ -99,11 +131,12 @@ Var pid
     ${endIf}
   !macroend
 
-  # What an app that ended without quitting (a crash) left at work: its remote's programs, which Bun and Node.js run from
-  # the app's folder or from its remote's. They would go on for up to half an hour, and keep their files from being deleted.
+  # What an app that ended without quitting (a crash) left at work: its worker's and its remote's programs, which Bun and
+  # Node.js run from the app's folder or from theirs. They would go on for up to half an hour, and keep their files from
+  # being deleted.
   !macro endClients
     ${if} $IsPowerShellAvailable == 0
-      nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "Get-CimInstance Win32_Process | ? { $$c = $$_.CommandLine; $$_.Name -in 'bun.exe', 'node.exe' -and $$c -and (($$env:APPDATA + '\${APP_DATA_FOLDER}\'), ($$env:USERPROFILE + '\.local\share\otti-desktop\worker\') | ? { $$c.IndexOf($$_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) } | % { Stop-Process -Id $$_.ProcessId -Force }"`
+      nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "$$f = @(gc ($$env:APPDATA + '\${APP_DATA_FOLDER}\${WORKER_FOLDERS_FILE}') -Encoding Unicode -ea 0 | ? { $$_ -match '^\d+=' } | % { ($$_ -replace '^\d+=') + '\' }); Get-CimInstance Win32_Process | ? { $$c = $$_.CommandLine; $$_.Name -in 'bun.exe', 'node.exe' -and $$c -and ($$f + (($$env:APPDATA + '\${APP_DATA_FOLDER}\'), ($$env:LOCALAPPDATA + '\${WORKER_FOLDER}\'), ($$env:USERPROFILE + '\.local\share\otti-desktop\worker\')) | ? { $$c.IndexOf($$_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) } | % { Stop-Process -Id $$_.ProcessId -Force }"`
       Pop $0
     ${endIf}
   !macroend

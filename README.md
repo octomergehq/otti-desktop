@@ -80,7 +80,8 @@ deletes everything the app downloaded, its `otti-desktop://` links and its start
 whether to delete the app's settings too. Run without its pages (`/S`), it keeps them, unless you add
 `--delete-app-data`.
 
-What the clients keep in your home folder stays: the files of this computer's remote
+What the clients keep stays: this computer's copy of your projects (`AppData\Local\otti` or the
+folder you chose, which the uninstaller names) and, in your home folder, the files of its remote
 (`.local\share\otti-desktop`), your browser's Chrome profile (`.local\share\otti-browser`) and the
 computer's sign-in (`.config\otti`).
 
@@ -177,19 +178,20 @@ with the app. Your agents can then run commands on the computer and use its file
 computer** shows what each server may install, and **Revoke** there stops its clients and withdraws the permission.
 
 - On macOS and Linux, the worker uses Git 2.42 or newer: install Git if your computer doesn't have it.
-  On Windows, agents' commands run in Git Bash, or in PowerShell while
-  [Git for Windows](https://git-scm.com/download/win) isn't installed.
+  On Windows it uses [Git for Windows](https://git-scm.com/download/win), whose Git Bash runs your
+  agents' commands. If the computer doesn't have it, the app downloads a copy for itself (70 MB, and
+  400 MB unpacked).
 - The browser needs Google Chrome. Your agents' Chrome is one of its own, beside yours: its windows are
   dark violet with an octopus in the tab bar, and on a Mac its icon in the Dock wears the octopus too.
   It opens in the background when an agent first opens a tab, and closes after 10 minutes without tabs.
   You can quit it at any time: it opens again, still signed in to its sites, at the next tab.
 - Stopping the browser, with **Stop**, by quitting the app or by signing out, leaves your agents'
   Chrome open, with its tabs, and the next start picks it up again.
-- On Windows, the computer connects as a remote, and the app calls it one: agents run commands
-  on it. For a worker that keeps your workspace, run `otti-worker` beside the app. The app runs its
-  remote and browser there
-  in a console without a window, and stops them as Ctrl+C does in a terminal. Octomerge Connect
-  doesn't run on Windows yet: run it in WSL.
+- On Windows, the app runs the worker, the remote and the browser in a console without a window, and
+  stops them as Ctrl+C does in a terminal. Octomerge Connect doesn't run on Windows yet: run it in
+  WSL.
+- Up to version 0.1.17, the app connected a Windows computer as a remote, which keeps no projects. It
+  stays that remote after the update. Start the worker beside it in Settings → This computer.
 
 Each client's output is in the app's logs folder and in Settings → This computer. To make the app use
 its own Bun and Node.js even when the computer has them, start it with `OTTI_DESKTOP_OWN_RUNTIMES=1`.
@@ -203,6 +205,11 @@ your agents work on this computer, or commands or terminals run. The worker keep
 folder of its own, `~/.local/share/otti-desktop/worker`, and its label is this computer's name
 followed by `-desktop` (such as `studio-mac-desktop`), so it is never the same worker as one you
 start with `otti-worker`.
+
+On Windows the folder is `%LOCALAPPDATA%\otti`, unless you choose another one, for example on
+another disk: the app names it when it asks whether to install the worker, with **Change Folder…**.
+It has to be on a disk of the computer that is formatted as NTFS or ReFS, and not in a folder that
+OneDrive or a similar program synchronizes.
 
 Stopping the worker, with **Stop**, by quitting the app or by signing out, ends the commands and
 terminals it runs, also those it ran before it last started again, after a crash or an update. They
@@ -245,10 +252,9 @@ disconnected, until you remove it in Settings → Workers, and its state stays i
 
 ### A remote beside the worker
 
-On macOS and Linux the app can also run a remote. When your chats run on another of your workers,
-such as one on a server, their agents can then run commands on this computer too. The remote keeps
-no copy of your projects, and runs beside the worker or without it. On Windows the app's own worker
-is such a remote already.
+The app can also run a remote. When your chats run on another of your workers, such as one on a
+server, their agents can then run commands on this computer too. The remote keeps no copy of your
+projects, and runs beside the worker or without it.
 
 Start it in Settings → **This computer**, or under **This computer** in the worker menus, which have
 it once you have a worker on another machine. Its label is this computer's name followed by
@@ -291,8 +297,7 @@ chat's menu, a branch's heading and header, the Branches pages) opens it here:
 
 A project's menu has Reveal and Copy path for the project's folder, which holds a folder for each
 branch. The copy is the app's own worker's while it runs, else that of another worker the app
-finds on this computer; on Windows, where the app's worker is a remote, a worker you run with
-`otti-worker`, in Windows or in WSL, keeps your projects.
+finds on this computer.
 
 The folder is the branch itself, synchronized both ways: what you change there reaches the branch
 on every worker, also the one an agent works on, and so do files your editor writes into it (such

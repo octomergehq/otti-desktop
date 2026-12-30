@@ -5,7 +5,6 @@ import type { LocalClientKind, LocalClientStatus } from "../shared/bridge";
 import { appPath } from "./build-info";
 import type { NeedsYou } from "./feed";
 import { hostOf, serverLabel, serverMenuItems, type ServerChoice, type ServerMenuActions } from "./server-menu";
-import { isWorkerKind, workerNoun } from "./this-computer";
 
 /** Where the app's icon stays while its window is closed, as people on this system call it. */
 export const TRAY_NAME = process.platform === "darwin" ? "menu bar" : "tray";
@@ -122,8 +121,7 @@ export class AppTray {
   }
 
   private clientItems(server: TrayServer | null, kind: "worker" | "remote" | "browser"): MenuItemConstructorOptions[] {
-    const name = isWorkerKind(kind) ? workerNoun(kind) : "browser";
-    const title = name.charAt(0).toUpperCase() + name.slice(1);
+    const title = kind.charAt(0).toUpperCase() + kind.slice(1);
     const status = server?.clients.find((client) => client.kind === kind);
     const state = status?.state ?? "not-installed";
     // The remote beside the worker is for those who use one: it has its place here once it was started in the window.
@@ -131,7 +129,7 @@ export class AppTray {
     // Another process, started outside the app, holds the app's worker's state: the app neither starts a second copy
     // nor stops it.
     if (state === "external")
-      return [{ label: `${status?.label ? `${title} ${status.label}` : `A ${name}`} runs on this computer (started outside the app)`, enabled: false }];
+      return [{ label: `${status?.label ? `${title} ${status.label}` : `A ${kind}`} runs on this computer (started outside the app)`, enabled: false }];
     // A client whose process is up can be stopped, also while its start fails and its life vest retries.
     const running = state === "running" || state === "starting" || state === "installing" || (status?.pid ?? null) !== null;
     const words = state === "stopped" && status?.stoppedFromAccount ? STOPPED_FROM_ACCOUNT_WORDS[status.stoppedFromAccount] : STATE_WORDS[state];
@@ -139,9 +137,9 @@ export class AppTray {
     return [
       { label, enabled: false },
       running
-        ? { label: `Stop ${name}`, click: () => server && this.actions.stopClient(server.origin, kind) }
+        ? { label: `Stop ${kind}`, click: () => server && this.actions.stopClient(server.origin, kind) }
         : {
-            label: `Start ${name}`,
+            label: `Start ${kind}`,
             enabled: !!server?.signedIn && state !== "stopping" && state !== "unavailable",
             click: () => server && this.actions.startClient(server.origin, kind),
           },
