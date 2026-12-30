@@ -260,7 +260,7 @@ async function main() {
       return response === 0 || (response !== cancel && "other");
     },
     chooseFolder: async (start) => {
-      const chosen = await showOpenDialog(windowForDialog(), { title: "Choose the folder for your projects", buttonLabel: "Choose", defaultPath: start, properties: ["openDirectory", "createDirectory", "promptToCreate", "dontAddToRecent"] });
+      const chosen = await showOpenDialog(windowForDialog(), { title: "Choose the folder for your projects", buttonLabel: "Choose", defaultPath: start, properties: ["openDirectory", "createDirectory", "dontAddToRecent"] });
       return chosen.canceled ? null : (chosen.filePaths[0] ?? null);
     },
     tell: async (message, detail) => {
