@@ -6,7 +6,7 @@
  * person set it, and what the person does (closing a laptop's lid, choosing Sleep) still puts the computer to sleep.
  *
  * - macOS: `caffeinate -i`, which ends with the program that started it.
- * - Windows: a power request, made in the program itself (`KeepAwakeOptions.windowsHold`). In WSL, Windows' own
+ * - Windows: a power request, which the program makes its own way (`KeepAwakeOptions.windowsHold`). In WSL, Windows' own
  *   PowerShell makes it, for as long as the program keeps its input open.
  * - Linux with a desktop: the inhibitor of the desktop's session (GNOME's and what follows it, or the freedesktop.org
  *   power management service that KDE Plasma and Xfce have), which ends with the connection that asked for it.
@@ -636,8 +636,8 @@ export type KeepAwakeOptions = {
   setting?: boolean;
   /** Its report changed. */
   changed?(report: KeepAwakeReport | null): void;
-  /** Holds Windows awake from this process, until it is released or the process ends. */
-  windowsHold?(reason: string): SystemHold;
+  /** Holds Windows awake for this process, until it is released or the process ends. */
+  windowsHold?(reason: string): SystemHold | Promise<SystemHold>;
 };
 
 export class KeepAwake {
