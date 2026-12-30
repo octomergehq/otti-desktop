@@ -6,6 +6,7 @@ import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, powerMonitor
 import {
   BRIDGE_VERSION,
   type AppSettings,
+  type ChatNotificationSettings,
   type DesktopCapability,
   type DesktopEvent,
   type DesktopInfo,
@@ -20,6 +21,7 @@ import { APP_NAME, CONNECT_NAME } from "../shared/app-name";
 import { AccountService } from "./auth";
 import { startAutoUpdate, windowInFront } from "./auto-update";
 import { APP_SCHEME, appPath, appUserModelId, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
+import { ChatNotices, type ChatNotice, type ChatNoticeKind } from "./chat-notices";
 import { ComputerAwake } from "./computer-awake";
 import { dialogOpen, showMessageBox, showOpenDialog } from "./dialogs";
 import { ChangeFeed, type NeedsYouSession } from "./feed";
@@ -37,7 +39,7 @@ import { Notifications } from "./notifications";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
 import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./server-info";
 import { hostOf, type ServerChoice } from "./server-menu";
-import { MAX_SERVERS, settings, updateSettings, type AfterRestart } from "./settings";
+import { chatNotificationChange, MAX_SERVERS, settings, updateSettings, type AfterRestart } from "./settings";
 import { Supervisor, type Person } from "./supervisor";
 import { isWorkerKind, WORKER_KINDS } from "./this-computer";
 import { AppTray, assetsDirectory, TRAY_NAME, type TrayServer } from "./tray";
@@ -59,6 +61,7 @@ const CAPABILITIES: DesktopCapability[] = [
   "editor",
   "keep-awake",
   "chrome-when-needed",
+  "chat-notifications",
   "local-remote",
   // Octomerge Connect doesn't run on Windows.
   ...(process.platform === "win32" ? [] : (["start-together"] as const)),
@@ -66,6 +69,8 @@ const CAPABILITIES: DesktopCapability[] = [
   ...(isOfficial ? [] : (["ui-source"] as const)),
 ];
 const CLIENT_KINDS = new Set<LocalClientKind>([...WORKER_KINDS, "browser", "connect"]);
+/** The switch of each kind of notice that a server tells of (chat-notices.ts). */
+const NOTICE_SWITCHES = { message: "messages", finished: "finished", attention: "attention" } as const satisfies Record<ChatNoticeKind, keyof ChatNotificationSettings>;
 
 registerAppScheme();
 
@@ -100,12 +105,13 @@ async function quitTheOther() {
   app.exit();
 }
 
-/** A server the app keeps (or the one the window shows): the clients it runs for it and its change feed, which go on
- * whichever server the window shows. */
+/** A server the app keeps (or the one the window shows): the clients it runs for it, its change feed and what it tells of
+ * the chats, which go on whichever server the window shows. */
 interface ServerRuntime {
   origin: string;
   supervisor: Supervisor;
   feed: ChangeFeed;
+  notices: ChatNotices;
   /** What the server said after sign-in (`GET /api/desktop/bootstrap`). */
   bootstrap: DesktopBootstrap | null;
   /** Whether it was signed in when its sign-in was last checked. */
@@ -294,6 +300,7 @@ async function main() {
             .filter((folder): folder is string | null => folder !== undefined),
       ),
       feed: new ChangeFeed({ origin, token: () => account.token(origin), unauthorized: () => checkSignInSoon(origin) }),
+      notices: new ChatNotices({ origin, token: () => account.token(origin), kinds: noticesWanted, tell: (notice) => notifyNotice(origin, notice) }),
     };
     runtime.supervisor.on("clients", (clients) => {
       if (origin === account.server) send({ type: "clients", clients });
@@ -304,6 +311,7 @@ async function main() {
       renderTray();
     });
     runtime.feed.on("asked", (asked) => notifyAsked(origin, asked));
+    runtime.feed.on("chats", () => runtime.notices.changed());
     runtimes.set(origin, runtime);
     return runtime;
   }
@@ -333,6 +341,7 @@ async function main() {
       ending.map(async (runtime) => {
         runtime.feed.stop(true);
         runtime.feed.removeAllListeners();
+        runtime.notices.stop();
         await runtime.supervisor.stopAll();
         runtime.supervisor.dispose();
         log.info(`No longer running anything for ${runtime.origin}.`);
@@ -390,9 +399,9 @@ async function main() {
   }
 
   /** Opens a chat of `origin`, showing that server first when the window shows another. */
-  async function openSession(origin: string, sessionId: string): Promise<void> {
+  async function openSession(origin: string, sessionId: string, notificationId?: string): Promise<void> {
     if (origin !== account.server) await showServer(origin);
-    navigate({ view: "session", sessionId });
+    navigate({ view: "session", sessionId, ...(notificationId ? { notificationId } : {}) });
   }
 
   /** Remove Server: after the person agrees, the app stops keeping `origin`. Its clients and notifications stop, and
@@ -508,19 +517,31 @@ async function main() {
     setBadge(count);
   }
 
-  /** A chat newly asks the person something: a notification, which names the server while the app keeps several. A
-   * click shows that server and the chat (its link names both). */
+  /** A chat newly asks the person something. */
   function notifyAsked(origin: string, asked: NeedsYouSession): void {
-    if (!settings().notifyQuestions) return;
+    const { enabled, questions } = settings().chatNotifications;
+    if (enabled && questions) notifyChat(origin, asked, asked.asks ? `Asks: ${asked.asks.text}` : "Needs you");
+  }
+
+  /** What else happened in a chat that the person wants to hear of: an agent's message, in its own words, a finished task
+   * or a chat that stopped. */
+  function notifyNotice(origin: string, { kind, sessionId, title, body, notificationId }: ChatNotice): void {
+    notifyChat(origin, { id: sessionId, name: title }, kind === "finished" ? `Finished: ${body}` : kind === "attention" ? `Stopped: ${body}` : body, notificationId);
+  }
+
+  /** The kinds of those that the person wants, which the app asks each server for (chat-notices.ts). */
+  function noticesWanted(): ChatNoticeKind[] {
+    const switches = settings().chatNotifications;
+    return switches.enabled ? (Object.keys(NOTICE_SWITCHES) as ChatNoticeKind[]).filter((kind) => switches[NOTICE_SWITCHES[kind]]) : [];
+  }
+
+  /** A notification from a chat, in the place of the chat's one before. It names the server while the app keeps several,
+   * and a click shows that server and the chat (its link names both), an agent's message in full. */
+  function notifyChat(origin: string, chat: { id: string; name: string }, text: string, notificationId?: string | null): void {
     // The window shows that server's chats and has the focus: the person sees it there.
     if (origin === account.server && mainWindow.isShown() && mainWindow.window?.isFocused()) return;
     const where = activeOrigins().length > 1 ? `${hostOf(origin)} · ` : "";
-    notifications.show({
-      title: asked.name,
-      body: `${where}${asked.asks ? `Asks: ${asked.asks.text}` : "Needs you"}`,
-      tag: `asks:${origin}:${asked.id}`,
-      click: { link: sessionLink(asked.id, origin) },
-    });
+    notifications.show({ title: chat.name, body: `${where}${text}`, tag: `chat:${origin}:${chat.id}`, click: { link: sessionLink(chat.id, origin, notificationId) } });
   }
 
   /** A server refused a sign-in the app sent: it is checked again in a moment. */
@@ -607,7 +628,7 @@ async function main() {
           return;
         }
         log.info(`Opening a chat on ${hostOf(origin)} (a link from ${source}).`);
-        await openSession(origin, link.sessionId);
+        await openSession(origin, link.sessionId, link.notificationId);
         return;
       }
       case "new-chat":
@@ -665,7 +686,8 @@ async function main() {
     return {
       openAtLogin: current.openAtLogin,
       openAtLoginSupported: openAtLoginSupported(),
-      notifyQuestions: current.notifyQuestions,
+      notifyQuestions: current.chatNotifications.enabled && current.chatNotifications.questions,
+      chatNotifications: current.chatNotifications,
       badge: current.badge,
       clientConsent: Object.entries(current.clientConsent).map(([server, given]) => ({ server, registry: given.registry, packages: given.packages })),
       editor: editorSettings(current.editor),
@@ -762,6 +784,7 @@ async function main() {
       void runtime.supervisor.autoStart(again);
     } else {
       runtime.feed.stop(true);
+      runtime.notices.stop();
       runtime.bootstrap = null;
     }
   }
@@ -977,7 +1000,7 @@ async function main() {
       return settings().ui;
     },
     appSettings: () => visibleAppSettings(),
-    setAppSettings: (value: { openAtLogin?: boolean; notifyQuestions?: boolean; badge?: boolean; updateAutomatically?: boolean; editor?: unknown; editorName?: unknown }) => {
+    setAppSettings: (value: { openAtLogin?: boolean; notifyQuestions?: boolean; chatNotifications?: unknown; badge?: boolean; updateAutomatically?: boolean; editor?: unknown; editorName?: unknown }) => {
       if (typeof value?.openAtLogin === "boolean") setOpenAtLogin(value.openAtLogin);
       if (typeof value?.updateAutomatically === "boolean") {
         const updateAutomatically = value.updateAutomatically;
@@ -985,10 +1008,16 @@ async function main() {
           current.updateAutomatically = updateAutomatically;
         });
       }
-      if (typeof value?.notifyQuestions === "boolean" || typeof value?.badge === "boolean")
+      if (typeof value?.badge === "boolean") {
+        const badge = value.badge;
         updateSettings((current) => {
-          if (typeof value.notifyQuestions === "boolean") current.notifyQuestions = value.notifyQuestions;
-          if (typeof value.badge === "boolean") current.badge = value.badge;
+          current.badge = badge;
+        });
+      }
+      const switches = chatNotificationChange(value);
+      if (Object.keys(switches).length)
+        updateSettings((current) => {
+          current.chatNotifications = { ...current.chatNotifications, ...switches };
         });
       // VS Code, or the application chosen before in the app's dialog (never a program the page names).
       if (value?.editor === "vscode" || value?.editor === "application") {

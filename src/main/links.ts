@@ -9,17 +9,18 @@ import { normalizeServerOrigin } from "./http";
  *
  * - `otti-desktop://session/<id>`: the chat on the server the window shows;
  * - `otti-desktop://session/<id>?server=<origin>`: the chat on that server, which must be one the app keeps and is
- *   signed in to (the app's notifications carry these);
+ *   signed in to (the app's notifications carry these). With `&notification=<id>` the chat shows that message of its agent
+ *   in full, as an email's or a phone's link does;
  * - `otti-desktop://new-chat`, `otti-desktop://settings`, `otti-desktop://settings/about`;
  * - anything else of the scheme only shows the app's window (`refused` says why when the link was malformed).
  */
 export type AppLink =
-  | { kind: "session"; sessionId: string; server: string | null }
+  | { kind: "session"; sessionId: string; server: string | null; notificationId?: string }
   | { kind: "new-chat" }
   | { kind: "settings"; section: "about" | null }
   | { kind: "show"; refused: string | null };
 
-const SESSION_ID = /^[A-Za-z0-9_-]{1,200}$/;
+const ID = /^[A-Za-z0-9_-]{1,200}$/;
 /** No link the app makes comes close to this. */
 const MAX_LINK_LENGTH = 2_048;
 
@@ -37,7 +38,7 @@ export function parseAppLink(value: string): AppLink | null {
   switch (url.host) {
     case "session": {
       const sessionId = parts[0];
-      if (!sessionId || !SESSION_ID.test(sessionId)) return { kind: "show", refused: "it names no chat" };
+      if (!sessionId || !ID.test(sessionId)) return { kind: "show", refused: "it names no chat" };
       const named = url.searchParams.get("server");
       if (named === null) return { kind: "session", sessionId, server: null };
       let server: string;
@@ -48,7 +49,8 @@ export function parseAppLink(value: string): AppLink | null {
       }
       // The whole origin, as the app writes it, and nothing more.
       if (named.replace(/\/$/, "") !== server) return { kind: "show", refused: "its server isn't a server's address" };
-      return { kind: "session", sessionId, server };
+      const notificationId = url.searchParams.get("notification");
+      return { kind: "session", sessionId, server, ...(notificationId && ID.test(notificationId) ? { notificationId } : {}) };
     }
     case "new-chat":
       return { kind: "new-chat" };
@@ -59,9 +61,10 @@ export function parseAppLink(value: string): AppLink | null {
   }
 }
 
-/** The link that opens a chat of `server` (an origin as the app keeps it). */
-export function sessionLink(sessionId: string, server: string): string {
-  return `${APP_SCHEME}://session/${encodeURIComponent(sessionId)}?server=${encodeURIComponent(server)}`;
+/** The link that opens a chat of `server` (an origin as the app keeps it), at a message its agent sent the person when
+ * `notificationId` names one. */
+export function sessionLink(sessionId: string, server: string, notificationId?: string | null): string {
+  return `${APP_SCHEME}://session/${encodeURIComponent(sessionId)}?server=${encodeURIComponent(server)}${notificationId ? `&notification=${encodeURIComponent(notificationId)}` : ""}`;
 }
 
 /** The link that shows Settings → This computer's About. */

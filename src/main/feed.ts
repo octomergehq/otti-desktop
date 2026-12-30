@@ -16,6 +16,9 @@ export interface NeedsYou {
 
 /** Families of the change feed whose changes can change the session list's counts. */
 const LIST_FAMILIES = new Set(["sessions", "sessionArchives", "chatViews", "teamSessions", "projects", "branches"]);
+/** Those whose changes can mean something to tell of a chat beside what it asks (chat-notices.ts): what the chats do, and
+ * what their agents write the person while they work on. */
+const NOTICE_FAMILIES = new Set(["sessions", "agentMessages"]);
 
 /** What a row of the chat list is called: its name, or what it is while it has none. */
 const rowName = (row: { name?: string | null; parentSessionId?: string | null }) => row.name || (row.parentSessionId ? "Untitled sub-agent" : "Untitled chat");
@@ -25,7 +28,18 @@ type FeedEvents = {
   connected: [connected: boolean];
   "needs-you": [needsYou: NeedsYou];
   asked: [session: NeedsYouSession];
+  /** Something changed in the chats, or may have while the feed wasn't connected. */
+  chats: [];
 };
+
+type FeedEntry = { family?: string; scope?: string; fingerprint?: string };
+/** What some families say in a stream's first state, to compare with the stream's before. */
+const digestOf = (entries: FeedEntry[], families: ReadonlySet<string>) =>
+  entries
+    .filter((entry) => entry?.family && families.has(entry.family))
+    .map((entry) => `${entry.family}\u0000${entry.scope}\u0000${entry.fingerprint}`)
+    .sort()
+    .join("\n");
 
 /** The server a feed follows, and its sign-in. */
 export interface FeedServer {
@@ -50,6 +64,7 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
   private seeded = false;
   private current: NeedsYou = { count: 0, sessions: [] };
   private helloDigest: string | null = null;
+  private helloNotices: string | null = null;
   /** Whether the current stream sent its first state. */
   private helloSeen = false;
 
@@ -71,6 +86,7 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
     this.knownAsks.clear();
     this.seeded = false;
     this.helloDigest = null;
+    this.helloNotices = null;
     const abort = new AbortController();
     this.abort = abort;
     void this.run(abort.signal);
@@ -206,19 +222,21 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
   private handle(type: string, data: unknown) {
     if (type === "heartbeat") return;
     this.emit("event", type, data);
-    const event = data as { type?: string; changes?: Array<{ family?: string }>; entries?: Array<{ family?: string; scope?: string; fingerprint?: string }> } | null;
+    const event = data as { type?: string; changes?: Array<{ family?: string }>; entries?: FeedEntry[] } | null;
     if (type === "hello" || event?.type === "hello") {
       this.helloSeen = true;
       this.setConnected(true);
-      // Every stream starts with the whole state: read the list again only when its part changed.
-      const digest = (event?.entries ?? [])
-        .filter((entry) => entry?.family && LIST_FAMILIES.has(entry.family))
-        .map((entry) => `${entry.family}\u0000${entry.scope}\u0000${entry.fingerprint}`)
-        .sort()
-        .join("\n");
+      // Every stream starts with the whole state, a few times a minute: only what changed in it is read again.
+      const entries = event?.entries ?? [], digest = digestOf(entries, LIST_FAMILIES), notices = digestOf(entries, NOTICE_FAMILIES);
       if (digest !== this.helloDigest || !this.seeded) this.scheduleListRefresh(0);
+      if (notices !== this.helloNotices) this.emit("chats");
       this.helloDigest = digest;
-    } else if ((type === "invalidate" || event?.type === "invalidate") && event?.changes?.some((change) => change?.family && LIST_FAMILIES.has(change.family))) this.scheduleListRefresh(400);
+      this.helloNotices = notices;
+    } else if (type === "invalidate" || event?.type === "invalidate") {
+      const changed = (families: ReadonlySet<string>) => event?.changes?.some((change) => change?.family && families.has(change.family)) ?? false;
+      if (changed(LIST_FAMILIES)) this.scheduleListRefresh(400);
+      if (changed(NOTICE_FAMILIES)) this.emit("chats");
+    }
   }
 
   private scheduleListRefresh(delayMs: number) {

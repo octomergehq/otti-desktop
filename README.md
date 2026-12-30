@@ -1,8 +1,8 @@
 # Octomerge for macOS, Windows and Linux
 
 The desktop app of [Octomerge](https://octomerge.dev). It shows your server's web app in a window of
-its own, keeps an icon in the tray (the menu bar on macOS) with what needs you, notifies you when a
-chat asks you something, and runs this computer's worker and browser for you, so one download gets
+its own, keeps an icon in the tray (the menu bar on macOS) with what needs you, notifies you of what
+your agents ask and finish, and runs this computer's worker and browser for you, so one download gets
 everything going.
 
 - **The web app** of the server you sign in to, in the app's own window: the same chats, New
@@ -16,8 +16,9 @@ everything going.
 - **Several servers:** sign in to more than one, such as octomerge.dev and your own installation,
   and switch between them in the **Server** menu; each stays active while the window shows another
   ([Several servers at once](#several-servers-at-once)).
-- **Notifications** when a chat asks you something, even while the window is closed. Clicking one
-  shows its chat, on the server it came from ([Notifications and links](#notifications-and-links)).
+- **Notifications** when an agent asks you something or writes to you, a task finishes or a chat
+  stops, even while the window is closed. Clicking one shows its chat, on the server it came from
+  ([Notifications and links](#notifications-and-links)).
 - **This computer's clients:** the app installs and runs the worker and the browser client
   (`otti-worker` and `otti-browser`) for the servers you are signed in to, and keeps them updating
   themselves. On macOS and Linux it can run a remote as well ([A remote beside the
@@ -132,10 +133,19 @@ code is revoked; an API key is only forgotten on this computer, since you may us
 
 ### Notifications and links
 
-The app notifies you when a chat asks you something (Settings → This computer → **Notify me when a
-chat asks me something**) and when a new version of the app is ready. Clicking a chat's notification
-shows its server in the window and opens the chat, from the banner and from the system's
-notification center:
+While its window isn't in front, the app notifies you when:
+
+- an agent asks you something;
+- an agent sends you a notification;
+- a task finishes and you haven't looked at its chat for half a minute;
+- a chat stops unexpectedly.
+
+**This computer** in Settings → Notifications has a switch for each, and one for all of them. A chat
+that you mute in its menu notifies you of nothing. A server older than the app has it notify you only
+of what agents ask. The app also notifies you when a new version of it is ready.
+
+Clicking a chat's notification shows its server in the window and opens the chat, from the banner and
+from the system's notification center:
 
 - **Windows:** the notification's card in the Notification Center opens its chat also after the
   banner went and after you quit the app. The notification carries a link to its chat (below), which

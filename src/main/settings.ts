@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { app } from "electron";
-import type { LocalClientKind, StoppedFromAccount, UiSource } from "../shared/bridge";
+import type { ChatNotificationSettings, LocalClientKind, StoppedFromAccount, UiSource } from "../shared/bridge";
 import { DEFAULT_SERVER } from "../shared/servers";
 import { normalizeServerOrigin } from "./http";
 import { computerLabel } from "./this-computer";
@@ -38,7 +38,8 @@ export interface StoredSettings {
   /** Per server origin: the registry and packages the person allowed it to install and run here. */
   clientConsent: Record<string, { registry: string; packages: string[] }>;
   openAtLogin: boolean;
-  notifyQuestions: boolean;
+  /** What the app notifies of in the chats: everything, until the person turns some or all of it off. */
+  chatNotifications: ChatNotificationSettings;
   badge: boolean;
   /** The one-time hint that closing the window keeps the app in the tray. */
   trayHintShown: boolean;
@@ -72,7 +73,7 @@ const defaults = (): StoredSettings => ({
   knownAccounts: {},
   clientConsent: {},
   openAtLogin: false,
-  notifyQuestions: true,
+  chatNotifications: { enabled: true, questions: true, messages: true, finished: true, attention: true },
   badge: true,
   trayHintShown: false,
   updateNotified: null,
@@ -152,6 +153,25 @@ function storedFolders(value: unknown): Record<string, string> {
   return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length <= 4096 && path.isAbsolute(entry[1])));
 }
 
+const CHAT_SWITCHES = ["enabled", "questions", "messages", "finished", "attention"] as const satisfies ReadonlyArray<keyof ChatNotificationSettings>;
+
+/** The stored switches of the notifications from chats, each on unless it was turned off. The settings of an app that
+ * notified only of what a chat asks have that one switch (`notifyQuestions`): whoever turned it off wants to hear nothing
+ * of the chats. */
+function storedChatNotifications(raw: { chatNotifications?: unknown; notifyQuestions?: unknown }): ChatNotificationSettings {
+  const stored = raw.chatNotifications && typeof raw.chatNotifications === "object" ? (raw.chatNotifications as Record<string, unknown>) : { enabled: raw.notifyQuestions };
+  return Object.fromEntries(CHAT_SWITCHES.map((name) => [name, stored[name] !== false])) as unknown as ChatNotificationSettings;
+}
+
+/** The switches of the notifications from chats that a page changes: those it names, or, from a page that knows only
+ * `notifyQuestions`, whether the app notifies of what a chat asks. */
+export function chatNotificationChange(value: { chatNotifications?: unknown; notifyQuestions?: unknown } | null | undefined): Partial<ChatNotificationSettings> {
+  const named = value?.chatNotifications && typeof value.chatNotifications === "object" ? (value.chatNotifications as Record<string, unknown>) : {};
+  const change: Partial<ChatNotificationSettings> = Object.fromEntries(CHAT_SWITCHES.filter((name) => typeof named[name] === "boolean").map((name) => [name, named[name]]));
+  if (value?.notifyQuestions === true) return { ...change, enabled: true, questions: true };
+  return value?.notifyQuestions === false ? { ...change, questions: false } : change;
+}
+
 const CLIENT_KINDS: readonly LocalClientKind[] = ["worker", "remote", "browser", "connect"];
 
 function storedUpdateWaiting(value: unknown): StoredSettings["updateWaiting"] {
@@ -205,7 +225,7 @@ function sanitize(value: unknown): StoredSettings {
     knownAccounts: raw.knownAccounts && typeof raw.knownAccounts === "object" ? raw.knownAccounts : {},
     clientConsent: raw.clientConsent && typeof raw.clientConsent === "object" ? raw.clientConsent : {},
     openAtLogin: raw.openAtLogin === true,
-    notifyQuestions: raw.notifyQuestions !== false,
+    chatNotifications: storedChatNotifications(raw),
     badge: raw.badge !== false,
     trayHintShown: raw.trayHintShown === true,
     updateNotified: typeof raw.updateNotified === "string" && raw.updateNotified.length <= 50 ? raw.updateNotified : null,
