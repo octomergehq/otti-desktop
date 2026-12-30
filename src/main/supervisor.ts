@@ -1224,11 +1224,12 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     // Node.js itself. The worker's and the browser's launchers start Bun, so the app's executable acting
     // as Node runs them (client-host.cjs removes that setting before the launcher starts the client).
     // On Windows they run as in a terminal instead: on Node.js, each in a console of its own, without
-    // a window, which gives it the Ctrl+C of its stop (client-console.ts).
+    // a window, which gives it the Ctrl+C of its stop (client-console.ts). Bun runs that, and would read
+    // the `.env` files and the bunfig.toml of the home folder first: it gets an empty file for each.
     const inConsole = kind !== "connect" && node !== null && process.platform === "win32";
     const onNode = kind === "connect" && node !== null;
     const [program, programArgs] = inConsole
-      ? [runtime.path, [this.unpackedPath("client-console.mjs"), node.node, bin, ...args]]
+      ? [runtime.path, [`--env-file=${os.devNull}`, `--config=${os.devNull}`, this.unpackedPath("client-console.mjs"), node.node, bin, ...args]]
       : onNode
         ? [node.node, [bin, ...args]]
         : [process.execPath, [this.unpackedPath("client-host.cjs"), bin, ...args]];
