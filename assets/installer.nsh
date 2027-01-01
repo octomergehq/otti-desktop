@@ -16,6 +16,10 @@
 # In the person's home folder: where the app's Octomerge Connect keeps its sign-in and the coding agents that it downloads,
 # in a folder for each server (src/main/supervisor.ts).
 !define CONNECT_FOLDER ".local\share\otti-desktop\connect"
+# Octomerge Connect's usual folder there, where one that somebody starts by hand keeps its own too. The app leaves a note in
+# its AppData folder when it starts Octomerge Connect with that one (src/main/wsl-home.ts).
+!define USUAL_CONNECT_FOLDER ".otti-connect"
+!define USUAL_FOLDER_NOTE "connect-in-usual-folder"
 
 # What electron-builder includes for its own check, which customCheckAppRunning replaces.
 !include "getProcessInfo.nsh"
@@ -121,6 +125,9 @@ Var pid
       SetShellVarContext current
       !insertmacro endClients
       !insertmacro unregister
+      ${if} ${FileExists} "$APPDATA\${APP_DATA_FOLDER}\${USUAL_FOLDER_NOTE}"
+        !insertmacro deleteAgents "$PROFILE\${USUAL_CONNECT_FOLDER}"
+      ${endIf}
       # Without the page (/S), the settings go only when that is asked for.
       ${if} ${isDeleteAppData}
         StrCpy $deleteSettings ${BST_CHECKED}
@@ -227,6 +234,30 @@ Var pid
       ${endIf}
       Sleep 250
     ${next}
+  !macroend
+
+  # Deletes the coding agents in Octomerge Connect's FOLDER, unless one runs with it: it holds the file beside its lock open
+  # for itself alone. A virus scanner may hold that for a moment, so it is tried for a second.
+  !macro deleteAgents FOLDER
+    ${for} $R3 1 5
+      StrCpy $R1 "free"
+      ${if} ${FileExists} "${FOLDER}\connect.lock.open"
+        ClearErrors
+        FileOpen $R2 "${FOLDER}\connect.lock.open" r
+        ${if} ${Errors}
+          StrCpy $R1 "held"
+          Sleep 200
+        ${else}
+          FileClose $R2
+        ${endIf}
+      ${endIf}
+      ${if} $R1 == "free"
+        ${exitFor}
+      ${endIf}
+    ${next}
+    ${if} $R1 == "free"
+      !insertmacro deleteFolder "${FOLDER}\agents"
+    ${endIf}
   !macroend
 
   # Deletes a folder with cmd's rd. The packages in it have longer paths than NSIS's own RMDir can delete (\\?\ lifts that

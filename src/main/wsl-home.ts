@@ -161,15 +161,27 @@ export class WslHome {
   }
 }
 
+/** An empty file in the app's own folder, in Windows and in each distribution: the app started Octomerge Connect with its
+ * usual folder there (`noteUsualFolder` in supervisor.ts). */
+export const USUAL_FOLDER_NOTE = "connect-in-usual-folder";
+
+/** `$1`: the app's folder. In Octomerge Connect's usual folder the agents go if the app started it with that one, and stay
+ * while somebody's runs with it: its lock names a process. One that ended by force left that behind, and its number may be
+ * another program's. */
+const LEAVE = [
+  `if [ -e "$1/programs/${USUAL_FOLDER_NOTE}" ]; then pid=$(sed -n 's/.*"pid":\\([0-9]*\\).*/\\1/p' ~/.otti-connect/connect.lock 2>/dev/null)`,
+  `grep -q otti-connect "/proc/\${pid:-none}/cmdline" 2>/dev/null || rm -rf ~/.otti-connect/agents`,
+  `fi`,
+  `rm -rf "$1/programs" "$1/sign-in" "$1"/connect/*/agents`,
+].join("; ");
+
 /** Deletes what the app runs in WSL, since it is uninstalled: its programs, its sign-ins and the coding agents that Octomerge
  * Connect installed for it. What its worker and its remote kept stays, as in Windows. `folders`: the app's folder in each
  * distribution that it used. */
 export async function leaveWsl(folders: Record<string, string>): Promise<void> {
   const present = await wslDistributions();
   await Promise.allSettled(
-    Object.entries(folders).map(([distribution, folder]) =>
-      present.includes(distribution) ? runIn(distribution, ["/bin/sh", "-c", 'rm -rf "$1/programs" "$1/sign-in" "$1"/connect/*/agents', "sh", folder], { timeoutMs: 60_000 }) : undefined,
-    ),
+    Object.entries(folders).map(([distribution, folder]) => (present.includes(distribution) ? runIn(distribution, ["/bin/sh", "-c", LEAVE, "sh", folder], { timeoutMs: 60_000 }) : undefined)),
   );
 }
 

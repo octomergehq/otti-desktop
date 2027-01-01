@@ -39,7 +39,7 @@ import {
   type WorkerKind,
 } from "./this-computer";
 import { runningWslDistributions, WSL_CLIENT_ENDED, wslBootId, wslDistributions, wslEnvironment, wslLockRuns, wslPath } from "./wsl";
-import { WslHome } from "./wsl-home";
+import { USUAL_FOLDER_NOTE, WslHome } from "./wsl-home";
 
 const KINDS: readonly LocalClientKind[] = [...WORKER_KINDS, "browser", "connect"];
 /** How long, at most, the worker's start after a sign-in waits for the coding agents, which the person authorized along
@@ -548,6 +548,18 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   private workerIsInPlace(): void {
     const place = this.placeOf("worker");
     if (place?.folder && !place.used) this.rememberPlace("worker", place.distribution, { ...this.knownPlace("worker", place.distribution), folder: place.folder, used: true });
+  }
+
+  /** Octomerge Connect starts with its usual folder (`~/.otti-connect`), where one that somebody starts by hand keeps its
+   * agents too: notes it for an uninstall, which deletes those agents only then (assets/installer.nsh, `leaveWsl`). It
+   * installs agents there before it is approved and connected. */
+  private noteUsualFolder(home: WslHome | null): void {
+    if (process.platform !== "win32") return;
+    try {
+      fs.writeFileSync(home ? home.windowsPath(home.folder("programs", USUAL_FOLDER_NOTE)) : path.join(app.getPath("userData"), USUAL_FOLDER_NOTE), "");
+    } catch (error) {
+      log.warn("Can't note Octomerge Connect's folder for the uninstaller:", describeError(error));
+    }
   }
 
   /** What the app knows of `kind` in a distribution that it ran in. */
@@ -1298,6 +1310,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
       if (kind === "connect") {
         process_.folder = this.connectFolder(home);
         if (process_.folder) args.push("--config-dir", process_.folder);
+        else this.noteUsualFolder(home);
       } else if (home && isWorkerKind(kind)) args.push("--config", await this.putSignIn(kind, home));
       // What runs in this worker's state folder from now on is the app's own worker.
       if (isWorkerKind(kind)) state = await this.stateFolder(kind, label!);
