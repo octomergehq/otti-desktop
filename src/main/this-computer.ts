@@ -392,6 +392,7 @@ export async function findWorkersOnThisComputer(input: {
     if (!worker.dataDirectory && worker.liveness === "connected") found.push({ label: worker.label, pid: null, wsl: null, workspace: null });
   }
   const inWsl = await workersInWsl(input.listed, input.wslDistributions ?? wslDistributionsHere);
-  found.push(...inWsl.filter((worker) => !found.some((item) => item.label === worker.label)));
-  return found;
+  // The server's list changes its order from one answer to the next; what was found keeps one.
+  const byLabel = (left: ThisComputersWorker, right: ThisComputersWorker) => left.label.localeCompare(right.label);
+  return [...found.sort(byLabel), ...inWsl.filter((worker) => !found.some((item) => item.label === worker.label)).sort(byLabel)];
 }

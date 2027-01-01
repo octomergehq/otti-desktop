@@ -19,7 +19,7 @@ import {
 } from "../shared/bridge";
 import { APP_NAME, CONNECT_NAME } from "../shared/app-name";
 import { AccountService } from "./auth";
-import { startAutoUpdate, windowInFront } from "./auto-update";
+import { nobodyThere, startAutoUpdate, windowInFront } from "./auto-update";
 import { APP_SCHEME, appPath, appUserModelId, appVersion, BUILD, isDevelopment, isOfficial, UPDATE_FEED } from "./build-info";
 import { ChatNotices, type ChatNotice, type ChatNoticeKind } from "./chat-notices";
 import { ComputerAwake } from "./computer-awake";
@@ -1276,6 +1276,7 @@ async function main() {
       at: new Date().toISOString(),
       clients: Object.fromEntries([...runtimes.values()].map((runtime) => [runtime.origin, runtime.supervisor.resumable()])),
       window: mainWindow.isShown(),
+      front: windowInFront(),
       page: mainWindow.target.kind === "server" && mainWindow.trustedUrl(page) ? page : null,
       automatic,
     };
@@ -1294,8 +1295,9 @@ async function main() {
 
   /** Why the app's windows keep it from restarting by itself now; null when they don't. */
   async function windowsInUse(): Promise<string | null> {
-    // Also after a long download: the person may be back.
-    if (windowInFront()) return "a window of the app is in front";
+    // Also after a long download: the person may be back. A window left in front on a computer that nobody uses is no use
+    // of the app.
+    if (windowInFront() && !nobodyThere()) return "a window of the app is in front";
     // Windows disables a window under a modal dialog, also the file chooser of a page.
     if (dialogOpen() || (process.platform === "win32" && BrowserWindow.getAllWindows().some((window) => !window.isEnabled()))) return "a dialog is open";
     if (await mainWindow.holdsUnsavedWork()) return "a page of the app holds unsaved work, or doesn't answer";
@@ -1338,8 +1340,8 @@ async function main() {
 
   await app.whenReady();
   // macOS brings an app it restarted to the front. One that restarted by itself gives the focus back at once; its window
-  // then shows, where it showed, without taking it.
-  if (process.platform === "darwin" && afterRestart?.automatic) app.hide();
+  // then shows, where it showed, without taking it. One that was in front, on a computer that nobody used, stays there.
+  if (process.platform === "darwin" && afterRestart?.automatic && !afterRestart.front) app.hide();
   log.info(`${APP_NAME} ${appVersion()} (${BUILD}) on ${process.platform} ${process.arch}, Electron ${process.versions.electron}`);
   // The clients need the person's own Bun, Node.js and Git.
   if (process.platform !== "win32") void loadLoginShellPath(process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash"));
@@ -1433,10 +1435,10 @@ async function main() {
   renderMenus();
   mainWindow.target = await chooseUi();
   // A restart into an update puts the window back as it was: the page it showed, and behind the others where the app
-  // restarted by itself.
+  // restarted by itself from there.
   const page = afterRestart?.page;
   if (page && mainWindow.target.kind === "server" && sameOrigin(page, mainWindow.target.origin)) mainWindow.target = { ...mainWindow.target, url: page };
-  if (afterRestart) mainWindow.create(afterRestart.window, !afterRestart.automatic);
+  if (afterRestart) mainWindow.create(afterRestart.window, !afterRestart.automatic || afterRestart.front);
   else mainWindow.create(!startHidden());
   starting = false;
   // Also while the window was made: Windows hands such an opening over in the middle of that.

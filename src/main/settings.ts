@@ -120,8 +120,10 @@ export interface AfterRestart {
   /** Whether the window showed, and the page it showed. */
   window: boolean;
   page: string | null;
-  /** The app restarted by itself: the window comes back without taking the focus. */
+  /** The app restarted by itself: the window comes back without taking the focus, unless it was in front. */
   automatic: boolean;
+  /** A window of the app was in front. */
+  front: boolean;
 }
 
 function settingsFile(): string {
@@ -171,7 +173,7 @@ function storedAfterRestart(value: unknown): AfterRestart | null {
   const clients: AfterRestart["clients"] = {};
   for (const [origin, kinds] of Object.entries(raw.clients && typeof raw.clients === "object" ? raw.clients : {}))
     if (Array.isArray(kinds)) clients[origin] = CLIENT_KINDS.filter((kind) => kinds.includes(kind));
-  return { at: raw.at, clients, window: raw.window === true, page: typeof raw.page === "string" && raw.page.length <= 2048 ? raw.page : null, automatic: raw.automatic === true };
+  return { at: raw.at, clients, window: raw.window === true, page: typeof raw.page === "string" && raw.page.length <= 2048 ? raw.page : null, automatic: raw.automatic === true, front: raw.front === true };
 }
 
 /** The stored folders of the app's worker, per server: absolute paths only. */
