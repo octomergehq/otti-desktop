@@ -440,7 +440,7 @@ export type DesktopEvent =
   | { type: "macos-vms"; macosVms: MacosVms }
   | { type: "keep-awake"; keepAwake: KeepAwake }
   /** The tray, a notification, the app menu or a deep link asks the UI to show something. */
-  | { type: "navigate"; to: { view: "session"; sessionId: string; notificationId?: string; todoId?: string } | { view: "new-chat" } | { view: "settings"; section?: "about" } | { view: "home" } }
+  | { type: "navigate"; to: { view: "session"; sessionId: string; notificationId?: string } | { view: "new-chat" } | { view: "settings"; section?: "about" } | { view: "home" } }
   /** An item of the app menu or tray menu that the UI handles. */
   | { type: "command"; command: "new-chat" | "find" | "settings" | "reload-data" };
 

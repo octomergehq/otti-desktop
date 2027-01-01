@@ -74,10 +74,7 @@ const CAPABILITIES: DesktopCapability[] = [
 ];
 const CLIENT_KINDS = new Set<LocalClientKind>([...WORKER_KINDS, "browser", "connect"]);
 /** The switch of each kind of notice that a server tells of (chat-notices.ts). */
-const NOTICE_SWITCHES = { question: "questions", message: "messages", finished: "finished", attention: "attention", todo: "questions" } as const satisfies Record<
-  ChatNoticeKind,
-  keyof ChatNotificationSettings
->;
+const NOTICE_SWITCHES = { question: "questions", message: "messages", finished: "finished", attention: "attention" } as const satisfies Record<ChatNoticeKind, keyof ChatNotificationSettings>;
 /** What a notification says before a notice's text. The rest say what they are themselves. */
 const NOTICE_WORDS: Partial<Record<ChatNoticeKind, string>> = { question: "Asks: ", finished: "Finished: ", attention: "Stopped: " };
 
@@ -179,7 +176,7 @@ async function main() {
     startClient: (origin, kind) => void runtimes.get(origin)?.supervisor.start(kind, {}, { person: true }),
     stopClient: (origin, kind) => void runtimes.get(origin)?.supervisor.stop(kind),
     showThisComputer: (origin) => void showServer(origin).then(() => navigate({ view: "settings" })),
-    openSession: (origin, sessionId, todoId) => void openSession(origin, sessionId, { todoId }),
+    openSession: (origin, sessionId) => void openSession(origin, sessionId),
     newChat: () => navigate({ view: "new-chat" }),
     showWindow: () => mainWindow.show(),
     openServerInBrowser: () => {
@@ -416,9 +413,9 @@ async function main() {
   }
 
   /** Opens a chat of `origin`, showing that server first when the window shows another. */
-  async function openSession(origin: string, sessionId: string, { notificationId, todoId }: SessionPlace = {}): Promise<void> {
+  async function openSession(origin: string, sessionId: string, { notificationId }: SessionPlace = {}): Promise<void> {
     if (origin !== account.server) await showServer(origin);
-    navigate({ view: "session", sessionId, ...(notificationId ? { notificationId } : {}), ...(todoId ? { todoId } : {}) });
+    navigate({ view: "session", sessionId, ...(notificationId ? { notificationId } : {}) });
   }
 
   /** Remove Server: after the person agrees, the app stops keeping `origin`. Its clients and notifications stop, and
@@ -534,9 +531,9 @@ async function main() {
     setBadge(count);
   }
 
-  /** What a server says happened in a chat. A finished task that left something to do says that first, in the words of a to-do. */
-  function notifyNotice(origin: string, { kind, sessionId, title, body, notificationId, todoId }: ChatNotice): void {
-    notifyChat(origin, { id: sessionId, name: title }, `${todoId ? "" : (NOTICE_WORDS[kind] ?? "")}${body}`, { notificationId, todoId });
+  /** What a server says happened in a chat. */
+  function notifyNotice(origin: string, { kind, sessionId, title, body, notificationId }: ChatNotice): void {
+    notifyChat(origin, { id: sessionId, name: title }, `${NOTICE_WORDS[kind] ?? ""}${body}`, { notificationId });
   }
 
   /** The kinds of those that the person wants, which the app asks each server for (chat-notices.ts). */
@@ -553,7 +550,7 @@ async function main() {
   }
 
   /** A notification from a chat, in the place of the chat's one before. It names the server while the app keeps several,
-   * and a click shows that server and the chat (its link names both), an agent's message in full and a to-do unfolded. */
+   * and a click shows that server and the chat (its link names both), and an agent's message in full. */
   function notifyChat(origin: string, chat: { id: string; name: string }, text: string, at: SessionPlace = {}): void {
     // The window shows that server's chats and has the focus: the person sees it there.
     if (origin === account.server && mainWindow.isShown() && mainWindow.window?.isFocused()) return;

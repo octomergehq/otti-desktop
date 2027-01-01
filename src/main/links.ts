@@ -10,7 +10,7 @@ import { normalizeServerOrigin } from "./http";
  * - `otti-desktop://session/<id>`: the chat on the server the window shows;
  * - `otti-desktop://session/<id>?server=<origin>`: the chat on that server, which must be one the app keeps and is
  *   signed in to (the app's notifications carry these). With `&notification=<id>` the chat shows that message of its agent
- *   in full, as an email's or a phone's link does, and with `&todo=<id>` that to-do unfolded;
+ *   in full, as an email's or a phone's link does;
  * - `otti-desktop://new-chat`, `otti-desktop://settings`, `otti-desktop://settings/about`;
  * - anything else of the scheme only shows the app's window (`refused` says why when the link was malformed).
  */
@@ -20,10 +20,9 @@ export type AppLink =
   | { kind: "settings"; section: "about" | null }
   | { kind: "show"; refused: string | null };
 
-/** What a chat shows when it is opened: a message its agent sent the person, or a to-do. */
+/** What a chat shows when it is opened: a message its agent sent the person. */
 export interface SessionPlace {
   notificationId?: string | null;
-  todoId?: string | null;
 }
 
 const ID = /^[A-Za-z0-9_-]{1,200}$/;
@@ -55,11 +54,8 @@ export function parseAppLink(value: string): AppLink | null {
       }
       // The whole origin, as the app writes it, and nothing more.
       if (named.replace(/\/$/, "") !== server) return { kind: "show", refused: "its server isn't a server's address" };
-      const id = (key: string) => {
-        const value = url.searchParams.get(key);
-        return value !== null && ID.test(value) ? value : null;
-      };
-      return { kind: "session", sessionId, server, notificationId: id("notification"), todoId: id("todo") };
+      const notificationId = url.searchParams.get("notification");
+      return { kind: "session", sessionId, server, notificationId: notificationId !== null && ID.test(notificationId) ? notificationId : null };
     }
     case "new-chat":
       return { kind: "new-chat" };
@@ -71,8 +67,8 @@ export function parseAppLink(value: string): AppLink | null {
 }
 
 /** The link that opens a chat of `server` (an origin as the app keeps it), at what `place` names. */
-export function sessionLink(sessionId: string, server: string, { notificationId, todoId }: SessionPlace = {}): string {
-  const query = new URLSearchParams({ server, ...(notificationId ? { notification: notificationId } : {}), ...(todoId ? { todo: todoId } : {}) });
+export function sessionLink(sessionId: string, server: string, { notificationId }: SessionPlace = {}): string {
+  const query = new URLSearchParams({ server, ...(notificationId ? { notification: notificationId } : {}) });
   return `${APP_SCHEME}://session/${encodeURIComponent(sessionId)}?${query}`;
 }
 

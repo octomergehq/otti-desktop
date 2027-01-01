@@ -1,19 +1,17 @@
 import { EventEmitter } from "node:events";
 import { clientHeaders, describeError, requestJson, sleep } from "./http";
 import { log } from "./log";
-import { chatsThatNeedYou, listedSessions, needsYouOf, type ListedSession, type NeedsYou } from "./needs-you";
+import { chatsThatNeedYou, listedSessions, type ListedSession, type NeedsYou } from "./needs-you";
 
 /** Families of the change feed whose changes can change what needs the person. */
 const NEEDS_FAMILIES = new Set(["sessions", "sessionArchives", "chatViews", "teamSessions", "projects", "branches"]);
 /** Those whose changes can mean something to tell of a chat (chat-notices.ts): what the chats do and ask, what their agents
- * write the person while they work on, and what the person has to do in them. */
+ * write the person while they work on, and which of them they flag. */
 const NOTICE_FAMILIES = new Set(["sessions", "agentMessages", "chatViews"]);
 // Waiting times are counted by `performance.now()`: the computer's clock may be set meanwhile, and one set back would stretch them.
 
 /** However much changes, what needs the person is read again after this at the earliest. */
 const INTERVAL_MS = 3_000;
-/** When a server that didn't have the to-do list is asked for it again: it may have a newer version by then. */
-const NOT_THERE_MS = 60 * 60_000;
 
 type FeedEvents = {
   event: [type: string, data: unknown];
@@ -64,7 +62,6 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
   private readAgain = false;
   /** Whether the last reading succeeded. */
   private upToDate = false;
-  private noTodosUntil = 0;
   /** What each session asked when the app last saw it in the chat list; null until its first look, which only learns that. */
   private knownAsks: Map<string, string> | null = null;
   private helloDigest: string | null = null;
@@ -272,21 +269,19 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
     if (this.readAgain && this.abort === live) this.readIn(400);
   }
 
-  /** What there is to do (`GET /api/todos`). The chat list is read beside it where the app finds out itself what agents newly
-   * ask, and instead of it on a server that has no to-do list. */
+  /** The chats that need the person, and what agents newly ask where the app finds that out itself. */
   private async refresh(live: AbortController): Promise<void> {
     const token = this.server.token();
     if (!token) return;
     try {
-      const todos = await this.todoList(token);
       const findsAsks = this.server.findsAsks();
-      const list = !todos || findsAsks !== false ? await this.chatList(token) : null;
-      // Stopped meanwhile (signed out, or the server removed): the answers change nothing.
+      const list = await this.chatList(token);
+      // Stopped meanwhile (signed out, or the server removed): the answer changes nothing.
       if (this.abort !== live) return;
-      if (list && findsAsks !== false) this.learnAsks(listedSessions(list), findsAsks === true);
+      if (findsAsks !== false) this.learnAsks(listedSessions(list), findsAsks === true);
       else this.knownAsks = null;
       this.upToDate = true;
-      this.publish(todos ?? chatsThatNeedYou(list));
+      this.publish(chatsThatNeedYou(list));
     } catch (error) {
       if (this.abort !== live) return;
       // Read again with the next stream, also when nothing changes until then.
@@ -295,24 +290,9 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
     }
   }
 
-  private async get(path: string, token: string) {
-    return await requestJson(`${this.server.origin}${path}`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 20_000 });
-  }
-
-  /** The server's to-do list, its words without their Markdown; null where it has none. */
-  private async todoList(token: string): Promise<NeedsYou | null> {
-    if (performance.now() < this.noTodosUntil) return null;
-    const result = await this.get("/api/todos?plain=true", token);
-    if (result.ok) return needsYouOf(result.body);
-    if (result.status !== 404) throw new Error(`the to-do list answered ${result.status}`);
-    this.noTodosUntil = performance.now() + NOT_THERE_MS;
-    log.info(`${this.server.origin} has no to-do list: the app lists the chats that need you there.`);
-    return null;
-  }
-
   /** The chat list's first conversations, those that need the person before the others. */
   private async chatList(token: string): Promise<unknown> {
-    const result = await this.get("/api/chats/list?open=*:0&limit=10&statusFirst=true", token);
+    const result = await requestJson(`${this.server.origin}/api/chats/list?open=*:0&limit=10&statusFirst=true`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 20_000 });
     if (!result.ok) throw new Error(`the chat list answered ${result.status}`);
     return result.body;
   }

@@ -1,8 +1,8 @@
 import { describeError, requestJson } from "./http";
 import { log } from "./log";
 
-/** What a server says happened in a chat: its agent asks the person something or wrote them, it finished its task, it stopped
- * without being asked to, or the person has something to do in it. */
+/** What a server says happened in a chat: its agent asks the person something, wrote them or flagged the chat for them, it
+ * finished its task, or it stopped without being asked to. */
 export interface ChatNotice {
   /** The same whenever the server says it again. */
   id: string;
@@ -13,11 +13,9 @@ export interface ChatNotice {
   body: string;
   /** The agent's message, which the chat can show in full. */
   notificationId?: string | null;
-  /** The to-do it tells of, which the chat can show unfolded. */
-  todoId?: string | null;
 }
-export type ChatNoticeKind = "question" | "message" | "finished" | "attention" | "todo";
-const KINDS: ReadonlySet<unknown> = new Set<ChatNoticeKind>(["question", "message", "finished", "attention", "todo"]);
+export type ChatNoticeKind = "question" | "message" | "finished" | "attention";
+const KINDS: ReadonlySet<unknown> = new Set<ChatNoticeKind>(["question", "message", "finished", "attention"]);
 
 // Waiting times are counted by `performance.now()`: the computer's clock may be set meanwhile, and one set back would stretch them.
 
@@ -33,8 +31,7 @@ const REMEMBERED = 200;
 
 /**
  * What happened in a server's chats: `GET /api/desktop/notices`. The server decides what is worth telling, as it does for the
- * phones: a finished task once nobody has looked at it for half a minute, a new to-do that nobody ticked off by then, nothing
- * of a muted chat. It is asked when something in the chats changed, as the change feed says, and when the next notice is due,
+ * phones: a finished task or a flagged chat once nobody has looked at it for half a minute, nothing of a muted chat. It is asked when something in the chats changed, as the change feed says, and when the next notice is due,
  * as its answer says. Its answer also names the kinds it tells of. An older server leaves out some, and one without the route
  * all: the app then still finds what agents ask, in the chat list (feed.ts).
  */
@@ -154,6 +151,6 @@ function isNotice(value: unknown): value is ChatNotice {
     !!notice &&
     typeof notice === "object" &&
     KINDS.has(notice.kind) &&
-    [notice.id, notice.sessionId, notice.title, notice.body, notice.notificationId ?? "", notice.todoId ?? ""].every((text) => typeof text === "string")
+    [notice.id, notice.sessionId, notice.title, notice.body, notice.notificationId ?? ""].every((text) => typeof text === "string")
   );
 }

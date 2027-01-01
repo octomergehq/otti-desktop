@@ -14,9 +14,8 @@ export interface TrayActions extends ServerMenuActions {
   stopClient(origin: string, kind: LocalClientKind): void;
   /** Opens the page of the server's web app with this computer's clients. */
   showThisComputer(origin: string): void;
-  /** Opens a chat of the server (showing that server first when the window shows another), at what there is to do in it when
-   * `todoId` names it. */
-  openSession(origin: string, sessionId: string, todoId?: string): void;
+  /** Opens a chat of the server (showing that server first when the window shows another). */
+  openSession(origin: string, sessionId: string): void;
   newChat(): void;
   showWindow(): void;
   openServerInBrowser(): void;
@@ -154,7 +153,7 @@ export class AppTray {
   /** What needs the person at the server: what they select opens there, showing that server first. */
   private needsYouItem(server: TrayServer | null): MenuItemConstructorOptions {
     return needsYouItem(server?.needsYou ?? { count: 0, chats: [] }, {
-      open: (sessionId, todoId) => server && this.actions.openSession(server.origin, sessionId, todoId),
+      open: (sessionId) => server && this.actions.openSession(server.origin, sessionId),
       showApp: () => server && this.actions.switchServer(server.origin),
     });
   }
