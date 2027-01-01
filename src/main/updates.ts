@@ -48,11 +48,41 @@ type Mode = { mode: "automatic" | "manual" | "none"; reason: string | null; inst
  * gone, with everything it runs, until somebody opened it. This one quits only once the installer runs.
  */
 class WindowsUpdater extends NsisUpdater {
+  /** An update without questions, which starts the app at its end. */
+  private static readonly INSTALL = ["--updated", "/S", "--force-run"];
+  /** The installer runs already (`startAsAdministrator`). */
+  private running = false;
+
+  /**
+   * Starts the installer as an administrator, whom an installation for everyone who uses the computer needs. Windows asks
+   * the person, and the app waits for the answer. The installer would ask too, but only once the app has quit: whoever
+   * says no then, or doesn't know the password, is left without the app.
+   */
+  async startAsAdministrator(): Promise<void> {
+    const installer = this.installerPath;
+    if (!installer) throw new Error("No update is ready to install.");
+    if (!fs.existsSync(installer)) throw Object.assign(new Error(`spawn ${installer} ENOENT`), { code: "ENOENT" });
+    // electron-builder's helper beside the app: it ends once Windows started the installer, or didn't.
+    const elevate = path.join(process.resourcesPath, "elevate.exe");
+    if (!fs.existsSync(elevate)) return;
+    await new Promise<void>((resolve, reject) => {
+      execFile(elevate, [installer, ...WindowsUpdater.INSTALL], { windowsHide: true }, (error, stdout, stderr) => {
+        if (!error) return resolve();
+        const why = `${stderr || stdout || error.message}`.trim();
+        log.warn("Updates: the installer didn't start as an administrator:", why);
+        // 1223: the person said no, or Windows' question closed by itself. Else Windows refused the installer after a yes.
+        reject(/\b1223$/.test(why) ? new Error("An administrator has to allow this update.") : Object.assign(new Error(`spawn ${installer} EPERM`), { code: "EPERM" }));
+      });
+    });
+    this.running = true;
+  }
+
   protected override doInstall(): boolean {
+    if (this.running) return true;
     const installer = this.installerPath;
     if (!installer) throw new Error("No update is ready to install.");
     // Throws where Windows refuses it, or has no process ID and says why in an event. Either way the app stays.
-    const started = spawn(installer, ["--updated", "/S", "--force-run"], { detached: true, stdio: "ignore" });
+    const started = spawn(installer, WindowsUpdater.INSTALL, { detached: true, stdio: "ignore" });
     started.once("error", (error) => this.dispatchError(error));
     started.unref();
     return started.pid !== undefined;
@@ -160,6 +190,8 @@ export class Updates extends EventEmitter<UpdateEvents> {
     let failed: ((error: Error) => void) | null = null;
     try {
       await beforeQuit();
+      // Installed for everyone who uses the computer.
+      if (updater instanceof WindowsUpdater && !this.mode.unattended) await updater.startAsAdministrator();
       return await new Promise<never>((_resolve, reject) => {
         failed = reject;
         updater.once("error", reject);
