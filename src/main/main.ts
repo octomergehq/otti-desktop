@@ -37,6 +37,7 @@ import { MacosVmWindow } from "./macos-vm-window";
 import { MacosVms } from "./macos-vms";
 import { installAppMenu, type MenuActions } from "./menu";
 import { Notifications } from "./notifications";
+import { followOpenAtLogin, HIDDEN_SWITCH, openAtLoginSupported, opensAtLogin, setOpenAtLogin } from "./open-at-login";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
 import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./server-info";
 import { hostOf, type ServerChoice } from "./server-menu";
@@ -89,7 +90,7 @@ if (isDevelopment || !app.commandLine.hasSwitch("user-data-dir"))
   app.setPath("userData", path.join(app.getPath("appData"), isDevelopment ? "Otti Desktop (development)" : "Otti Desktop"));
 
 /** Started at login: only the tray, no window. */
-const startHidden = () => process.argv.includes("--hidden") || (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin === true);
+const startHidden = () => process.argv.includes(HIDDEN_SWITCH) || (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin === true);
 
 /** How the Windows uninstaller closes the app before it deletes it (assets/installer.nsh): this start tells the app that
  * runs to quit, waits for its end, and does nothing else. With the other switch it deletes the app's programs in WSL then,
@@ -170,7 +171,7 @@ async function main() {
     });
     notifications.show({
       title: `${APP_NAME} is still running`,
-      body: `It stays in the ${TRAY_NAME}, so your worker, browser and notifications keep going. Quit it from its menu there.`,
+      body: `It stays in the ${TRAY_NAME}${opensAtLogin() ? ", and opens there when you log in" : ""}, so your worker, browser and notifications keep going. Quit it from its menu there.`,
       click: { link: SHOW_LINK },
     });
   });
@@ -702,7 +703,8 @@ async function main() {
   function appSettings(): AppSettings {
     const current = settings();
     return {
-      openAtLogin: current.openAtLogin,
+      openAtLogin: opensAtLogin(),
+      openAtLoginUndecided: openAtLoginSupported() && current.openAtLogin === null,
       openAtLoginSupported: openAtLoginSupported(),
       notifyQuestions: current.chatNotifications.enabled && current.chatNotifications.questions,
       chatNotifications: current.chatNotifications,
@@ -1148,29 +1150,6 @@ async function main() {
     });
   }
 
-  function openAtLoginSupported(): boolean {
-    if (process.platform === "darwin" || process.platform === "win32") return app.isPackaged;
-    return process.platform === "linux" && (!!process.env.APPIMAGE || app.isPackaged);
-  }
-
-  function setOpenAtLogin(enabled: boolean) {
-    updateSettings((current) => {
-      current.openAtLogin = enabled;
-    });
-    if (!openAtLoginSupported()) return;
-    if (process.platform === "linux") {
-      // Linux desktops start what ~/.config/autostart names.
-      const file = path.join(app.getPath("home"), ".config", "autostart", "otti-desktop.desktop");
-      if (enabled) {
-        const executable = process.env.APPIMAGE || process.execPath;
-        fs.mkdirSync(path.dirname(file), { recursive: true });
-        fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=${APP_NAME}\nExec="${desktopEntryQuoted(executable)}" --hidden\nX-GNOME-Autostart-enabled=true\n`);
-      } else fs.rmSync(file, { force: true });
-      return;
-    }
-    app.setLoginItemSettings({ openAtLogin: enabled, args: ["--hidden"] });
-  }
-
   /** Whether the app still starts, without its window so far, and whether somebody opened it meanwhile, as with a click
    * beside its start at login: a window made then would be a second one, which stays empty. */
   let starting = true;
@@ -1479,7 +1458,7 @@ async function main() {
   } catch (error) {
     log.warn("The tray icon can't be shown here:", describeError(error));
   }
-  if (settings().openAtLogin) setOpenAtLogin(true);
+  followOpenAtLogin(() => send({ type: "app-settings", settings: visibleAppSettings() }));
 
   tray.update({ badge: settings().badge });
   // A runtime for each server the app keeps: their clients and feeds go on whichever server the window shows.
@@ -1516,12 +1495,6 @@ async function main() {
     overdue: (version) => announceUpdate(version, true),
   });
   if (isDevelopment) watchShellForReload(mainWindow, () => setupWindow?.reload());
-}
-
-/** A path inside an Exec line's double quotes (Desktop Entry spec): ", `, $ and \ escaped for the
- * quoting rule, then backslashes again for the string rule; % written as %%. */
-function desktopEntryQuoted(value: string): string {
-  return value.replace(/[\\"`$]/g, (character) => `\\\\${character === "\\" ? "\\\\" : character}`).replace(/%/g, "%%");
 }
 
 /** `bun run dev`: reload the shell page, and the setup window's (`reloadSetup`), when their build changes. */

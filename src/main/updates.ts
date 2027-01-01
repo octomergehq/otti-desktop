@@ -7,7 +7,7 @@ import { AppImageUpdater, MacUpdater, NsisUpdater, type AppUpdater, type Progres
 import { APP_NAME } from "../shared/app-name";
 import type { UpdateStatus } from "../shared/bridge";
 import { compareVersions, isLoopbackHttp, isReleaseVersion, parseReleaseManifest, RELEASE_MANIFEST, RELEASES_BASE, releaseDownload, releaseFileUrl, type InstallKind } from "../shared/releases";
-import { appVersion, isOfficial, UPDATE_FEED, UPDATE_RELEASES_BASE } from "./build-info";
+import { appVersion, isOfficial, runsFromDiskImage, UPDATE_FEED, UPDATE_RELEASES_BASE } from "./build-info";
 import { msSince, NEVER, thisMoment } from "./elapsed";
 import { describeError, requestJson } from "./http";
 import { log } from "./log";
@@ -371,7 +371,7 @@ async function detectMode(): Promise<Mode> {
   if (!app.isPackaged) return manual("This copy runs from its source folder, so it can't replace itself.", null);
   if (process.platform === "darwin") {
     const bundle = path.resolve(process.execPath, "..", "..", "..");
-    if (bundle.includes("/AppTranslocation/") || bundle.startsWith("/Volumes/"))
+    if (runsFromDiskImage())
       return manual(`It runs from a disk image or a quarantined folder: move ${APP_NAME} to Applications, and it updates itself.`, "dmg");
     return (await signingTeam(bundle)) ? automatic("dmg") : manual("This copy isn't signed, so it can't update itself.", "dmg");
   }

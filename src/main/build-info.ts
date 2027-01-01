@@ -58,6 +58,10 @@ export function appUserModelId(): string {
   return app.isPackaged ? "dev.octomerge.desktop" : "dev.octomerge.desktop.source";
 }
 
+/** Whether a Mac runs this copy from a disk image, or from the folder where it puts a quarantined app for a run: it won't be
+ * there for long. */
+export const runsFromDiskImage = (): boolean => process.platform === "darwin" && (process.execPath.startsWith("/Volumes/") || process.execPath.includes("/AppTranslocation/"));
+
 /** A path inside the app: the package folder when run from source, the app archive when packaged. */
 export function appPath(...segments: string[]): string {
   return path.join(app.getAppPath(), ...segments);

@@ -65,12 +65,13 @@
  *   that the person has to do in the chat, to show unfolded.
  * - 16: on Windows, the worker, the remote and Octomerge Connect can run in a WSL distribution (capability "wsl":
  *   `LocalClientStatus.place`, `chooseClientPlace`).
+ * - 17: until the person chooses, the app opens at login while a client starts with it (`AppSettings.openAtLoginUndecided`).
  *
  * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
  * app, the shell page). Change it only together.
  */
 
-export const BRIDGE_VERSION = 16;
+export const BRIDGE_VERSION = 17;
 
 /** The capabilities this app offers; UIs feature-check against them. */
 export type DesktopCapability =
@@ -136,8 +137,11 @@ export interface DesktopInfo {
 
 /** The app's own settings, kept by the main process. */
 export interface AppSettings {
-  /** Start the app (in the tray) when the person signs in to this computer. */
+  /** Whether the system opens the app (in the tray) when the person logs in to this computer. */
   openAtLogin: boolean;
+  /** Nobody chose that yet, here or in the system's own settings: the app opens at login while a client starts with it, and
+   * not otherwise. Absent from earlier apps, which open at login only where the person turned it on. */
+  openAtLoginUndecided?: boolean;
   /** Whether this platform and build can start the app at login. */
   openAtLoginSupported: boolean;
   /** Whether the app notifies of what a chat newly asks: `chatNotifications`' `questions`, while its `enabled` is on.

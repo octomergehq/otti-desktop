@@ -58,8 +58,9 @@ Open the app and choose **Sign in with your browser**: it signs in to Octomerge
 (`https://octomerge.dev`). Your browser asks whether to authorize the app. Choose **Authorize**, and
 the app is signed in, with full access to your account. With **Let my agents work on this
 computer** ticked, as it is at first, the app also starts a worker on this computer ([What the
-clients need](#what-the-clients-need)). It never asks for your password itself, and its window never
-holds a web session. The sign-in is saved in the computer's shared otti configuration
+clients need](#what-the-clients-need)), now and [whenever you log in](#opening-at-login) to it. It
+never asks for your password itself, and its window never holds a web session. The sign-in is saved
+in the computer's shared otti configuration
 (`~/.config/otti/config.json`), which `otti`, `otti-worker` and `otti-browser` on the same
 computer use too: if one of them is signed in already, the app uses that sign-in. A sign-in saved
 in the earlier format (`r5d_…`) is exchanged in place for one in the current format (`otti_…`)
@@ -286,6 +287,17 @@ Start it in Settings → **This computer**, or under **This computer** in the wo
 it once you have a worker on another machine. Its label is this computer's name followed by
 `-remote`, and its state is in `~/.local/share/otti-desktop/remote`. Its commands get what a
 worker's get: your secrets and your account's full access.
+
+### Opening at login
+
+While something starts with the app, the app opens when you log in to this computer, in the tray
+without its window, so that your worker and agents are there again after a restart. It doesn't if you
+only use the app for your chats. Turn it off with **Open at login** in Settings → This computer, or
+where your system lists what it opens: **Startup apps** in Windows' settings, **Login Items** on a Mac,
+or your Linux desktop's autostart settings. Once you have chosen, here or there, only that counts.
+
+After an update from a version that didn't do this yet, an app in which something already ran for your
+agents stays as it was. A copy that runs with `--user-data-dir`, or from a disk image, can't open at login.
 
 ### Staying awake
 

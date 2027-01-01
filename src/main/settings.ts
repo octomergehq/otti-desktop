@@ -40,7 +40,11 @@ export interface StoredSettings {
   knownAccounts: Record<string, unknown>;
   /** Per server origin: what the person lets it install and run here, by its packages, and the registry they come from. */
   clientConsent: Record<string, { registry: string; packages: string[] }>;
-  openAtLogin: boolean;
+  /** Whether the person wants the app to open at login; null until they chose: then it does while a client starts with it
+   * (open-at-login.ts). */
+  openAtLogin: boolean | null;
+  /** The program that the app put into the system's list of what opens at login; null while it isn't there. */
+  loginItem: string | null;
   /** What the app notifies of in the chats: everything, until the person turns some or all of it off. */
   chatNotifications: ChatNotificationSettings;
   badge: boolean;
@@ -76,7 +80,8 @@ const defaults = (): StoredSettings => ({
   places: {},
   knownAccounts: {},
   clientConsent: {},
-  openAtLogin: false,
+  openAtLogin: null,
+  loginItem: null,
   chatNotifications: { enabled: true, questions: true, messages: true, finished: true, attention: true },
   badge: true,
   trayHintShown: false,
@@ -234,6 +239,14 @@ function storedStops(value: unknown): StoredSettings["stoppedFromAccount"] {
   return stops;
 }
 
+/** The stored choice whether the app opens at login. An app from before `loginItem` kept `false` for no choice too: where
+ * it ran something for agents, that stays, and elsewhere nobody has chosen yet. */
+function storedOpenAtLogin(raw: Partial<StoredSettings>): boolean | null {
+  if (typeof raw.openAtLogin !== "boolean") return null;
+  const ranHere = [raw.clientConsent, raw.workerLabels].some((kept) => Object.keys(kept ?? {}).length > 0);
+  return raw.openAtLogin || "loginItem" in raw || ranHere ? raw.openAtLogin : null;
+}
+
 function sanitize(value: unknown): StoredSettings {
   const base = defaults();
   if (!value || typeof value !== "object") return base;
@@ -266,7 +279,8 @@ function sanitize(value: unknown): StoredSettings {
     places: storedPlaces(raw.places),
     knownAccounts: raw.knownAccounts && typeof raw.knownAccounts === "object" ? raw.knownAccounts : {},
     clientConsent: raw.clientConsent && typeof raw.clientConsent === "object" ? raw.clientConsent : {},
-    openAtLogin: raw.openAtLogin === true,
+    openAtLogin: storedOpenAtLogin(raw),
+    loginItem: typeof raw.loginItem === "string" ? raw.loginItem : null,
     chatNotifications: storedChatNotifications(raw),
     badge: raw.badge !== false,
     trayHintShown: raw.trayHintShown === true,
@@ -324,6 +338,13 @@ export function foldersInWsl(): Record<string, string> {
   return Object.fromEntries(places.flatMap(({ known }) => Object.entries(known).map(([distribution, { folder }]) => [distribution, folder])));
 }
 
+let listener: (() => void) | null = null;
+
+/** Calls `changed` after every change of the settings from now on. */
+export function onSettings(changed: () => void): void {
+  listener = changed;
+}
+
 /** Changes the settings and saves them at once (atomically: a temporary file renamed into place). */
 export function updateSettings(change: (current: StoredSettings) => void): StoredSettings {
   const next = structuredClone(settings());
@@ -338,7 +359,8 @@ export function updateSettings(change: (current: StoredSettings) => void): Store
   } catch {
     // The app keeps working with the settings in memory.
   }
-  return next;
+  listener?.();
+  return settings();
 }
 
 /** Whether the person let `origin` install and run `packages` here from `registry`: they started a client that installs
