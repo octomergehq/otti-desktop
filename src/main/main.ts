@@ -1162,6 +1162,15 @@ async function main() {
     app.setLoginItemSettings({ openAtLogin: enabled, args: ["--hidden"] });
   }
 
+  /** Whether the app still starts, without its window so far, and whether somebody opened it meanwhile, as with a click
+   * beside its start at login: a window made then would be a second one, which stays empty. */
+  let starting = true;
+  let openedMeanwhile = false;
+  const openWindow = () => {
+    if (starting) openedMeanwhile = true;
+    else mainWindow.show();
+  };
+
   let quitAsked = false;
   app.on("second-instance", (_event, argv) => {
     if (argv.includes(QUIT_SWITCH)) {
@@ -1171,7 +1180,7 @@ async function main() {
     }
     const link = argv.find((value) => value.startsWith(`${APP_SCHEME}://`));
     if (link) void openLink(link, "system");
-    else mainWindow.show();
+    else openWindow();
   });
   app.on("open-url", (event, url) => {
     event.preventDefault();
@@ -1338,7 +1347,10 @@ async function main() {
   });
   // The app keeps running in the tray when its window closes.
   app.on("window-all-closed", () => undefined);
-  app.on("activate", () => mainWindow.show());
+  // One that comes before the app is ready opens nothing.
+  app.on("activate", () => {
+    if (app.isReady()) openWindow();
+  });
   process.on("uncaughtException", (error) => log.error("Uncaught exception:", error));
   process.on("unhandledRejection", (error) => log.error("Unhandled rejection:", error));
 
@@ -1443,6 +1455,9 @@ async function main() {
   if (page && mainWindow.target.kind === "server" && sameOrigin(page, mainWindow.target.origin)) mainWindow.target = { ...mainWindow.target, url: page };
   if (afterRestart) mainWindow.create(afterRestart.window, !afterRestart.automatic);
   else mainWindow.create(!startHidden());
+  starting = false;
+  // Also while the window was made: Windows hands such an opening over in the middle of that.
+  if (openedMeanwhile) mainWindow.show();
   const keepRetrying = () => {
     if (withoutUi()) retryWithoutUi();
   };
