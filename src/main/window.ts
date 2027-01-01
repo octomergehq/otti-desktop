@@ -69,21 +69,27 @@ export function shellTarget(state: ShellState): UiTarget {
   return { kind: "shell", url: `${SHELL_ORIGIN}/?${query}`, origin: SHELL_ORIGIN, notice };
 }
 
-/** How long a page may take to say whether it holds unsaved work. */
+/** How long a page may take to say whether it holds unsaved work, and how long while the person waits for that. */
 const ASK_PAGE_MS = 10_000;
+const ASK_PAGE_WAITING_MS = 3_000;
 
-function askPage(contents: WebContents): Promise<boolean> {
+/** Whether the page holds unsaved work, as it says when it would close. One that doesn't answer counts as one that does.
+ * `waiting`: the person waits for the answer, so the page is asked at once, also while it still loads. */
+function askPage(contents: WebContents, waiting = false): Promise<boolean> {
   // A page that ended has nothing left to lose.
   if (contents.isDestroyed() || contents.isCrashed()) return Promise.resolve(false);
   let timer: NodeJS.Timeout;
   // A function of its own: a name declared at a script's top level stays, and the next question would fail.
   const question = '(() => { const event = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(event); return event.defaultPrevented; })()';
+  // The contents' own call answers only once the page has loaded. Asking a frame that is going away throws.
+  const ask = async (): Promise<unknown> => (waiting ? contents.mainFrame.executeJavaScript(question) : contents.executeJavaScript(question));
   return Promise.race([
-    contents.executeJavaScript(question).then(
+    ask().then(
       (prevented) => prevented !== false,
-      () => true,
+      // The page went away meanwhile, with nothing left to lose. The app by itself takes no chance.
+      () => !waiting,
     ),
-    new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(true), ASK_PAGE_MS))),
+    new Promise<boolean>((resolve) => (timer = setTimeout(() => resolve(true), waiting ? ASK_PAGE_WAITING_MS : ASK_PAGE_MS))),
   ]).finally(() => clearTimeout(timer));
 }
 
@@ -136,6 +142,14 @@ export class MainWindow {
    */
   async holdsUnsavedWork(): Promise<boolean> {
     return (await Promise.all(this.windows().map((window) => askPage(window.webContents)))).includes(true);
+  }
+
+  /** The windows whose unsaved work would go with a change of server, the main one first. The main window's page doesn't
+   * count once the app is replacing it. */
+  async unsavedWindows(): Promise<BrowserWindow[]> {
+    const windows = this.windows().filter((window) => window !== this.window || (this.target.kind !== "shell" && !this.arriving));
+    const unsaved = await Promise.all(windows.map((window) => askPage(window.webContents, true)));
+    return windows.filter((window, index) => unsaved[index] && !window.isDestroyed());
   }
 
   /** Ends every window's title with `suffix` (the shown server's host), or with nothing. */
@@ -347,6 +361,11 @@ export class MainWindow {
       if (this.target.kind === "server") void this.load(shellTarget({ state: "unreachable", server: this.target.origin, detail: description }));
       else if (this.target.kind === "local") void this.load(shellTarget({ state: "local", detail: `The local UI didn't load (${description}).` }));
     });
+    // The person was asked before (`agreeToLeave` in main.ts), and the page has lost the bridge and the sign-in by now: it
+    // can't refuse to go.
+    contents.on("will-prevent-unload", (event) => {
+      if (this.arriving) event.preventDefault();
+    });
     contents.on("did-start-navigation", ({ isMainFrame, url }) => {
       if (isMainFrame && originOf(url) !== this.target.origin) this.crossed = true;
     });
@@ -457,11 +476,9 @@ export class MainWindow {
   }
 
   /** Whether Back and Forward may take a step in `contents` now. In the main window they stay within the UI that it shows:
-   * they lead nowhere from the app's own page, nor while the app's next page loads. (One that never comes, since the page
-   * shown has unsaved edits and refuses to go, leaves that page its steps.) */
+   * they lead nowhere from the app's own page, nor while the app's next page is on its way. */
   takesSteps(contents: WebContents): boolean {
-    if (contents !== this.window?.webContents) return true;
-    return this.target.kind !== "shell" && !(this.arriving && contents.isLoadingMainFrame());
+    return contents !== this.window?.webContents || (this.target.kind !== "shell" && !this.arriving);
   }
 
   /** Loads the main window's page again. One that the app is replacing doesn't come back: the next one's load starts over. */

@@ -101,7 +101,8 @@ installation or a test deployment. To choose one:
 
 Each opens the server picker: Octomerge and the servers this computer used, and a field for another
 server's `https://` address (plain `http://` only for `localhost`). The window then shows that
-server's web app, signed in or not.
+server's web app, signed in or not. If you have unsaved changes in a window, the app asks before it
+discards them.
 
 ### Several servers at once
 

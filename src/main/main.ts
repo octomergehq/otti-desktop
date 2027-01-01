@@ -175,7 +175,7 @@ async function main() {
   const tray = new AppTray({
     startClient: (origin, kind) => void runtimes.get(origin)?.supervisor.start(kind, {}, { person: true }),
     stopClient: (origin, kind) => void runtimes.get(origin)?.supervisor.stop(kind),
-    showThisComputer: (origin) => void showServer(origin).then(() => navigate({ view: "settings" })),
+    showThisComputer: (origin) => void showServer(origin).then((shown) => shown && navigate({ view: "settings" })),
     openSession: (origin, sessionId) => void openSession(origin, sessionId),
     newChat: () => navigate({ view: "new-chat" }),
     showWindow: () => mainWindow.show(),
@@ -242,7 +242,7 @@ async function main() {
    * server goes back to the page it showed. */
   async function showServerPicker(): Promise<void> {
     mainWindow.show();
-    if (mainWindow.showsShell("choose")) return;
+    if (mainWindow.showsShell("choose") || !(await agreeToLeave("Choosing another server"))) return;
     if (mainWindow.target.kind !== "shell") mainWindow.dropTrust();
     await mainWindow.load(shellTarget({ state: "choose", server: account.server ?? "" }), "over");
   }
@@ -252,6 +252,50 @@ async function main() {
       return new URL(url).origin === new URL(origin).origin;
     } catch {
       return false;
+    }
+  }
+
+  /** While `agreeToLeave` asks: the window that its question stands on, once a page needs one. */
+  let leaveQuestion: { on: BrowserWindow | null } | null = null;
+
+  /**
+   * Asks before the app leaves a page with unsaved changes: for another server (`what`) the main window's page goes, and
+   * so do the windows beside it. Resolves with whether to go ahead. It comes before anything else of such a change: a page
+   * that stays keeps its bridge and its sign-in.
+   */
+  async function agreeToLeave(what: string): Promise<boolean> {
+    const toFront = (window: BrowserWindow) => {
+      if (window.isMinimized()) window.restore();
+      window.show();
+      window.focus();
+    };
+    // One question at a time, for the choice that it names. Another choice only brings it forward again: each shows the
+    // main window first, which would cover a question on another one.
+    if (leaveQuestion) {
+      if (leaveQuestion.on && !leaveQuestion.on.isDestroyed()) toFront(leaveQuestion.on);
+      return false;
+    }
+    const question: { on: BrowserWindow | null } = { on: null };
+    leaveQuestion = question;
+    try {
+      const [window, ...others] = await mainWindow.unsavedWindows();
+      if (!window) return true;
+      question.on = window;
+      toFront(window);
+      const also = others.length === 0 ? "" : others.length === 1 ? " and another window with unsaved changes" : ` and ${others.length} other windows with unsaved changes`;
+      const { response } = await showMessageBox(window, {
+        type: "warning",
+        buttons: ["Discard", "Cancel"],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        title: APP_NAME,
+        message: "Discard your unsaved changes?",
+        detail: `${what} closes this page${also}.`,
+      });
+      return response === 0;
+    } finally {
+      leaveQuestion = null;
     }
   }
 
@@ -373,9 +417,16 @@ async function main() {
   /**
    * Shows `origin` in the window: its web app, signed in or not. Nothing stops: the servers the app keeps go on in
    * the background, the one the window showed among them. The UI showing loses the bridge and the sign-in first.
+   * Resolves with whether the window shows it: a person with unsaved changes may stay (`agreeToLeave`).
    */
-  async function switchServer(origin: string): Promise<void> {
-    if (origin === account.server) return;
+  async function switchServer(origin: string): Promise<boolean> {
+    if (origin !== account.server && !(await agreeToLeave(`Showing ${hostOf(origin)}`))) {
+      // The click has checked it in the Server menu already.
+      menuServers = "";
+      renderMenus();
+      return false;
+    }
+    if (origin === account.server) return true;
     // The page never acts with another server's sign-in, and what waits for the page to load waits for the new one.
     mainWindow.dropTrust();
     const known = account.account(origin).signedIn;
@@ -389,20 +440,22 @@ async function main() {
     setTimeout(() => void reloadUi(true), 50);
     renderMenus();
     await syncRuntimes();
+    return true;
   }
 
   /** The tray's and the menus' choice of a server: the window shows it. Choosing the server it shows already, while
    * the app's own page is in the window (the server picker, or why the server can't be shown), shows its web app
-   * again, as the picker's Cancel does. */
-  async function showServer(origin: string): Promise<void> {
+   * again, as the picker's Cancel does. Resolves with whether the window shows it (`switchServer`). */
+  async function showServer(origin: string): Promise<boolean> {
     mainWindow.show();
     if (origin !== account.server) return switchServer(origin);
     if (mainWindow.target.kind === "shell") await reloadUi(true);
+    return true;
   }
 
   /** Opens a chat of `origin`, showing that server first when the window shows another. */
   async function openSession(origin: string, sessionId: string, { notificationId }: SessionPlace = {}): Promise<void> {
-    if (origin !== account.server) await showServer(origin);
+    if (origin !== account.server && !(await showServer(origin))) return;
     navigate({ view: "session", sessionId, ...(notificationId ? { notificationId } : {}) });
   }
 
@@ -1012,6 +1065,7 @@ async function main() {
       const local = typeof value?.local === "string" && value.local.trim() ? value.local.trim() : null;
       if (source === "local" && !parseUiHostSource(local))
         throw new Error("A local UI is a folder with index.html (its full path), an http://localhost address, or a server's https:// address.");
+      if (!(await agreeToLeave("Showing another UI"))) return settings().ui;
       updateSettings((current) => {
         current.ui = { source, local };
       });
