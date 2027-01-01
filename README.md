@@ -452,10 +452,10 @@ else a build does:
   sign-in (see [Security](#security)). Fork builds never update themselves.
 - **Development builds** (`bun run dev`) behave like fork builds, with developer tools.
 
-The app's own small page appears only for the server picker, when the server can't be reached (the
-app tries again by itself), when its address now redirects elsewhere, or when its web app doesn't
-start in the app (a server older than the app). Fork and development builds connect to
-`https://octomerge.dev` at first too, and offer the same server picker.
+The app's own small page appears only for the server picker, when the server can't be reached, when
+its web app doesn't start in the app (it is being updated, or older than the app), or when its
+address now redirects elsewhere. In the first two cases the app tries again by itself. Fork and
+development builds connect to `https://octomerge.dev` at first too, and offer the same server picker.
 
 ## Releases and updates
 

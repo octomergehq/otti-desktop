@@ -562,20 +562,22 @@ async function main() {
     );
   }
 
-  // While the server can't be reached, the app tries again, waiting longer each time (at most five minutes).
-  let unreachableTimer: NodeJS.Timeout | null = null;
-  let unreachableDelayMs = 15_000;
-  function retryWhileUnreachable() {
-    if (unreachableTimer) return;
-    unreachableTimer = setTimeout(() => {
-      unreachableTimer = null;
-      if (!mainWindow.showsShell("unreachable")) {
-        unreachableDelayMs = 15_000;
+  // While the server can't be reached, or its web app didn't start here (it was being updated, say), the app tries again,
+  // waiting longer each time (at most five minutes).
+  const withoutUi = () => mainWindow.showsShell("unreachable") || mainWindow.showsShell("unsupported");
+  let retryTimer: NodeJS.Timeout | null = null;
+  let retryDelayMs = 15_000;
+  function retryWithoutUi() {
+    if (retryTimer) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!withoutUi()) {
+        retryDelayMs = 15_000;
         return;
       }
-      unreachableDelayMs = Math.min(unreachableDelayMs * 2, 300_000);
-      void reloadUi(true).then(() => retryWhileUnreachable());
-    }, unreachableDelayMs);
+      retryDelayMs = Math.min(retryDelayMs * 2, 300_000);
+      void reloadUi(true).then(() => retryWithoutUi());
+    }, retryDelayMs);
   }
 
   function send(event: DesktopEvent) {
@@ -1433,7 +1435,7 @@ async function main() {
   if (afterRestart) mainWindow.create(afterRestart.window, !afterRestart.automatic);
   else mainWindow.create(!startHidden());
   const keepRetrying = () => {
-    if (mainWindow.showsShell("unreachable")) retryWhileUnreachable();
+    if (withoutUi()) retryWithoutUi();
   };
   setInterval(keepRetrying, 5_000).unref();
   void computerAwake.start();

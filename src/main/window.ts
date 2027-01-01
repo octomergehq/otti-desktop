@@ -83,10 +83,13 @@ function askPage(contents: WebContents): Promise<boolean> {
   ]).finally(() => clearTimeout(timer));
 }
 
-/** How long a UI has to call the bridge before the app takes it for one that doesn't run in the app. */
-const START_TIMEOUT_MS = 15_000;
-/** The same, once its page has loaded with its scripts: the web app calls the bridge as its scripts start, so a page
- * that loaded without calling it (a server whose web app predates the app shows its landing page) is known sooner. */
+/** How long the answer to the UI's page may take: without one, the server counts as out of reach. */
+const ANSWER_TIMEOUT_MS = 30_000;
+/** How long the page may load after that. After each release of the web app its scripts are a few megabytes, which take a
+ * slow line or a busy computer a while: a load that is cut off starts over, and would never end there. */
+const LOADING_TIMEOUT_MS = 180_000;
+/** How long a UI whose page has loaded has to call the bridge before the app takes it for one that doesn't run in the
+ * app: the web app calls it as its scripts start. A server whose web app predates the app shows its landing page. */
 const LOADED_TIMEOUT_MS = 5_000;
 
 /** The app's windows: the main one, which hides to the tray, and those it opens for the web app's own pages (a tab's
@@ -103,8 +106,6 @@ export class MainWindow {
   /** Whether the loaded UI has called the bridge yet. */
   private uiAlive = false;
   private aliveTimer: NodeJS.Timeout | null = null;
-  /** When the running `aliveTimer` fires (ms since the epoch). */
-  private aliveDue = 0;
   private readyListeners: Array<() => void> = [];
   private loaded = false;
   /** What the windows' titles end with: the shown server's host, while the app keeps more than one server. */
@@ -338,10 +339,12 @@ export class MainWindow {
       if (this.target.kind === "server") void this.load(shellTarget({ state: "unreachable", server: this.target.origin, detail: description }));
       else if (this.target.kind === "local") void this.load(shellTarget({ state: "local", detail: `The local UI didn't load (${description}).` }));
     });
-    // The server answered the UI's own page with an error (a deploy, an outage): say so instead of its error page.
     contents.on("did-navigate", (_event, url, status) => {
-      if (this.target.kind !== "server" || status < 500 || originOf(url) !== this.target.origin) return;
-      void this.load(shellTarget({ state: "unreachable", server: this.target.origin, detail: `it answered ${status}` }));
+      if (this.target.kind === "shell" || originOf(url) !== this.target.origin) return;
+      // The server answered the UI's own page with an error (a deploy, an outage): say so instead of its error page.
+      if (this.target.kind === "server" && status >= 500) void this.load(shellTarget({ state: "unreachable", server: this.target.origin, detail: `it answered ${status}` }));
+      // The page is there, and its scripts load.
+      else if (!this.uiAlive) this.expectBridge(this.target, LOADING_TIMEOUT_MS);
     });
     contents.on("render-process-gone", (_event, details) => {
       log.error(`The UI's process ended: ${details.reason} (${details.exitCode})`);
@@ -395,7 +398,7 @@ export class MainWindow {
     // didn't load during a deploy): say so instead of leaving a page that can't sign in.
     if (this.aliveTimer) clearTimeout(this.aliveTimer);
     this.aliveTimer = null;
-    if (target.kind !== "shell") this.expectBridge(target, START_TIMEOUT_MS);
+    if (target.kind !== "shell") this.expectBridge(target, ANSWER_TIMEOUT_MS);
     const window = this.window;
     if (!window || window.isDestroyed()) return;
     log.info(`Loading the ${target.kind} UI from ${target.kind === "shell" ? SHELL_ORIGIN : target.url}${target.notice ? ` (${target.notice})` : ""}`);
@@ -407,18 +410,17 @@ export class MainWindow {
     }
   }
 
-  /** Shows the shell page that says `target` doesn't run in the app unless it calls the bridge within `ms` (the
-   * sooner of the two deadlines, the start's and the loaded page's, decides). */
-  private expectBridge(target: UiTarget, ms: number): void {
-    const due = Date.now() + ms;
-    if (this.aliveTimer && this.aliveDue <= due) return;
+  /** Shows the shell page that says why `target` doesn't run in the app unless it calls the bridge within `ms`: from its
+   * start to the server's answer, then while it loads, then once it has loaded, each in the place of the one before. */
+  private expectBridge(target: UiTarget, ms: typeof ANSWER_TIMEOUT_MS | typeof LOADING_TIMEOUT_MS | typeof LOADED_TIMEOUT_MS): void {
     if (this.aliveTimer) clearTimeout(this.aliveTimer);
-    this.aliveDue = due;
     this.aliveTimer = setTimeout(() => {
       this.aliveTimer = null;
       if (this.target !== target || this.uiAlive) return;
-      log.warn(`The UI at ${target.origin} didn't call the bridge (${ms === START_TIMEOUT_MS ? `within ${ms / 1000} s` : `${ms / 1000} s after it loaded`}).`);
-      void this.load(target.kind === "server" ? shellTarget({ state: "unsupported", server: target.origin }) : shellTarget({ state: "local", detail: "The local UI didn't start in the app." }));
+      const answered = ms !== ANSWER_TIMEOUT_MS, since = !answered ? "without an answer" : ms === LOADED_TIMEOUT_MS ? "after it loaded" : "while it loaded";
+      log.warn(`The UI at ${target.origin} didn't call the bridge (${ms / 1000} s ${since}).`);
+      if (target.kind === "local") void this.load(shellTarget({ state: "local", detail: "The local UI didn't start in the app." }));
+      else void this.load(shellTarget(answered ? { state: "unsupported", server: target.origin } : { state: "unreachable", server: target.origin, detail: `no answer within ${ms / 1000} seconds` }));
     }, ms);
   }
 

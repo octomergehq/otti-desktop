@@ -190,7 +190,7 @@ function render() {
     }
     case "unsupported":
       title.textContent = `${host}'s web app didn't start here`;
-      message.textContent = "The server may be older than this version of the app, or it is being updated.";
+      message.textContent = "The server may be older than this version of the app, or it is being updated. The app tries again by itself.";
       button("Try again", () => useServer(server), true);
       button("Open in browser", () => otti.openExternal(server));
       break;
