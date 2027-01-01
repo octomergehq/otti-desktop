@@ -8,6 +8,7 @@
  * null), the app opens at login while a client starts with it, such as the worker of somebody who signed in with "Let my
  * agents work on this computer". It doesn't for somebody who only reads their chats in it.
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { app } from "electron";
@@ -29,7 +30,15 @@ export function openAtLoginSupported(): boolean {
 }
 
 /** Whether the system opens the app at login now. */
-export const opensAtLogin = (): boolean => openAtLoginSupported() && listed() === "on";
+export function opensAtLogin(): boolean {
+  if (!openAtLoginSupported()) return false;
+  try {
+    return listed() === "on";
+  } catch {
+    // As the app last knew it.
+    return settings().openAtLogin !== false && settings().loginItem !== null;
+  }
+}
 
 /** The program that the system starts: an AppImage is the file itself, not where it is mounted while it runs. */
 const program = () => process.env.APPIMAGE || process.execPath;
@@ -42,7 +51,7 @@ function listed(): "on" | "off" | "absent" {
   if (process.platform === "win32") {
     const items = app.getLoginItemSettings({ path: loginItem ?? process.execPath }).launchItems;
     const item = items.find(({ name, scope }) => scope === "user" && name === appUserModelId());
-    return !item ? "absent" : item.enabled ? "on" : "off";
+    return !item ? "absent" : item.enabled || !switchedOffInWindows() ? "on" : "off";
   }
   // Windows' list has a switch for each app. In the others people also take an app out, which is off too.
   if (process.platform === "darwin") {
@@ -56,6 +65,18 @@ function listed(): "on" | "off" | "absent" {
   } catch {
     return loginItem ? "off" : "absent";
   }
+}
+
+/** Whether Windows' note about the app says that somebody switched it off: its first byte is odd then. Electron (`enabled`)
+ * reads that in every note whose first byte isn't 0 or 2, but Windows 11 also gives an app that is on a 4 or a 6. Throws
+ * where Windows doesn't answer, which says nothing about the person. */
+function switchedOffInWindows(): boolean {
+  const reg = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "reg.exe");
+  const key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+  const { stdout } = spawnSync(reg, ["query", key, "/v", appUserModelId()], { encoding: "utf8", windowsHide: true, timeout: 5_000 });
+  const digit = /REG_BINARY\s+[0-9A-F]([0-9A-F])/i.exec(stdout ?? "")?.[1];
+  if (!digit) throw new Error("Windows doesn't say whether somebody switched it off.");
+  return Number.parseInt(digit, 16) % 2 === 1;
 }
 
 function putInList(): void {
