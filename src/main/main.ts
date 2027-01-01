@@ -227,32 +227,24 @@ async function main() {
     return { kind: "server", url: `${server}/`, origin: server, notice: null };
   }
 
-  /** The page of the UI the server picker replaced, to show again when the person keeps the server (Cancel). */
-  let pickerReturnUrl: string | null = null;
-
-  /** Chooses the UI again (a new server, new settings, a retry) and loads it when it changed (always with `force`).
-   * `returnTo` is a page of that UI to show instead of its start, when it is on the chosen UI's own origin. */
-  async function reloadUi(force = false, returnTo: string | null = null): Promise<void> {
-    let next = await chooseUi();
-    if (returnTo && next.kind !== "shell" && sameOrigin(returnTo, next.origin)) next = { ...next, url: returnTo };
+  /** Chooses the UI again (a new server, new settings, a retry) and loads it when it changed (always with `force`): at its
+   * start, or at the page that the server picker lies over, when the person leaves that without another server. */
+  async function reloadUi(force = false): Promise<void> {
+    const fromPicker = mainWindow.showsShell("choose");
+    const next = await chooseUi();
     if (!force && next.url === mainWindow.target.url) return;
-    await mainWindow.load(next);
+    await mainWindow.load(next, fromPicker ? "back" : "instead");
   }
 
   /** The server picker: the shell page's, which lists the servers this computer used (a server's web app sees only its
    * own). The Server menu's Other Server… opens it, and so does the web app (`chooseServer`: a long press on the
    * sign-in's logo, Settings → This computer). The UI showing loses the bridge and the sign-in first; keeping the
-   * server shows it again. */
+   * server goes back to the page it showed. */
   async function showServerPicker(): Promise<void> {
     mainWindow.show();
     if (mainWindow.showsShell("choose")) return;
-    if (mainWindow.target.kind !== "shell") {
-      // Cancel shows this page again, rather than the UI's start.
-      const current = mainWindow.window && !mainWindow.window.isDestroyed() ? mainWindow.window.webContents.getURL() : "";
-      pickerReturnUrl = current && sameOrigin(current, mainWindow.target.origin) ? current : null;
-      mainWindow.dropTrust();
-    }
-    await mainWindow.load(shellTarget({ state: "choose", server: account.server ?? "" }));
+    if (mainWindow.target.kind !== "shell") mainWindow.dropTrust();
+    await mainWindow.load(shellTarget({ state: "choose", server: account.server ?? "" }), "over");
   }
 
   function sameOrigin(url: string, origin: string): boolean {
@@ -384,7 +376,6 @@ async function main() {
    */
   async function switchServer(origin: string): Promise<void> {
     if (origin === account.server) return;
-    pickerReturnUrl = null;
     // The page never acts with another server's sign-in, and what waits for the page to load waits for the new one.
     mainWindow.dropTrust();
     const known = account.account(origin).signedIn;
@@ -406,10 +397,7 @@ async function main() {
   async function showServer(origin: string): Promise<void> {
     mainWindow.show();
     if (origin !== account.server) return switchServer(origin);
-    if (mainWindow.target.kind !== "shell") return;
-    const returnTo = mainWindow.showsShell("choose") ? pickerReturnUrl : null;
-    pickerReturnUrl = null;
-    await reloadUi(true, returnTo);
+    if (mainWindow.target.kind === "shell") await reloadUi(true);
   }
 
   /** Opens a chat of `origin`, showing that server first when the window shows another. */
@@ -483,6 +471,11 @@ async function main() {
 
   /** What the app menu's items do. */
   const focusedContents = () => (BrowserWindow.getFocusedWindow() ?? mainWindow.window)?.webContents;
+  /** That window's history, while Back and Forward may take a step in it. */
+  const focusedSteps = () => {
+    const contents = focusedContents();
+    return contents && mainWindow.takesSteps(contents) ? contents.navigationHistory : null;
+  };
   const menuActions: MenuActions = {
     newChat: () => navigate({ view: "new-chat" }),
     settings: () => navigate({ view: "settings" }),
@@ -494,16 +487,17 @@ async function main() {
     reload: () => {
       const contents = focusedContents();
       if (!contents || contents.isDestroyed()) return;
+      if (contents !== mainWindow.window?.webContents) contents.reload();
       // The shell page chooses again (a retry); the web app reloads the page it shows.
-      if (contents === mainWindow.window?.webContents && mainWindow.target.kind === "shell") void reloadUi(true);
-      else contents.reload();
+      else if (mainWindow.target.kind === "shell") void reloadUi(true);
+      else mainWindow.reload();
     },
     back: () => {
-      const history = focusedContents()?.navigationHistory;
+      const history = focusedSteps();
       if (history?.canGoBack()) history.goBack();
     },
     forward: () => {
-      const history = focusedContents()?.navigationHistory;
+      const history = focusedSteps();
       if (history?.canGoForward()) history.goForward();
     },
     toggleDevTools: () => focusedContents()?.toggleDevTools(),
@@ -854,12 +848,8 @@ async function main() {
       const origin = normalizeServerOrigin(String(baseUrl));
       const previous = account.server;
       if (origin === previous) {
-        // The same server again: from the shell page, a retry, or the picker's Cancel, which shows the page it replaced.
-        if (mainWindow.target.kind === "shell") {
-          const returnTo = mainWindow.showsShell("choose") ? pickerReturnUrl : null;
-          pickerReturnUrl = null;
-          setTimeout(() => void reloadUi(true, returnTo), 50);
-        }
+        // The same server again: from the shell page, a retry, or the picker's Cancel.
+        if (mainWindow.target.kind === "shell") setTimeout(() => void reloadUi(true), 50);
         return visibleAccount(await account.refresh());
       }
       // Another server is the person's own choice, since they let it run programs here: only the app's own page switches.

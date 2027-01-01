@@ -28,6 +28,10 @@ export type ShellState =
   | { state: "unsupported"; server: string }
   | { state: "local"; detail: string };
 
+/** How a page that the app loads comes into the window (`MainWindow.load`): in the place of all that it showed, over the page
+ * it shows (the server picker), or as a step back to the page that the picker lies over (its Cancel). */
+type Arrival = "instead" | "over" | "back";
+
 /** An http(s) URL that may be handed to the system browser. */
 export function externalUrl(value: string): string | null {
   try {
@@ -108,6 +112,10 @@ export class MainWindow {
   private aliveTimer: NodeJS.Timeout | null = null;
   private readyListeners: Array<() => void> = [];
   private loaded = false;
+  /** How the page that the app loads comes, while it is on its way; null once it is there. */
+  private arriving: Arrival | null = null;
+  /** Another step or page began in the window since the app began to load that one. */
+  private crossed = false;
   /** What the windows' titles end with: the shown server's host, while the app keeps more than one server. */
   private titleSuffix: string | null = null;
 
@@ -339,8 +347,13 @@ export class MainWindow {
       if (this.target.kind === "server") void this.load(shellTarget({ state: "unreachable", server: this.target.origin, detail: description }));
       else if (this.target.kind === "local") void this.load(shellTarget({ state: "local", detail: `The local UI didn't load (${description}).` }));
     });
+    contents.on("did-start-navigation", ({ isMainFrame, url }) => {
+      if (isMainFrame && originOf(url) !== this.target.origin) this.crossed = true;
+    });
     contents.on("did-navigate", (_event, url, status) => {
-      if (this.target.kind === "shell" || originOf(url) !== this.target.origin) return;
+      if (originOf(url) !== this.target.origin) return;
+      this.arrived(contents.navigationHistory);
+      if (this.target.kind === "shell") return;
       // The server answered the UI's own page with an error (a deploy, an outage): say so instead of its error page.
       if (this.target.kind === "server" && status >= 500) void this.load(shellTarget({ state: "unreachable", server: this.target.origin, detail: `it answered ${status}` }));
       // The page is there, and its scripts load.
@@ -348,7 +361,12 @@ export class MainWindow {
     });
     contents.on("render-process-gone", (_event, details) => {
       log.error(`The UI's process ended: ${details.reason} (${details.exitCode})`);
-      if (details.reason !== "clean-exit" && !this.quitting) setTimeout(() => this.window && !this.window.isDestroyed() && this.window.webContents.reload(), 1_000);
+      if (details.reason !== "clean-exit" && !this.quitting) setTimeout(() => this.reload(), 1_000);
+    });
+    // Chromium follows a mouse's side buttons through the history by itself. (Electron's types leave these two out.)
+    contents.on("before-mouse-event", (event, mouse) => {
+      const button: string | undefined = mouse.button;
+      if ((button === "back" || button === "forward") && !this.takesSteps(contents)) event.preventDefault();
     });
     contents.on("console-message", (details) => {
       if (details.level === "error") log.warn(`[page] ${details.message} (${details.sourceId}:${details.lineNumber})`);
@@ -389,7 +407,7 @@ export class MainWindow {
   }
 
   /** Loads `target` into the main window. */
-  async load(target: UiTarget): Promise<void> {
+  async load(target: UiTarget, arrival: Arrival = "instead"): Promise<void> {
     if (target.kind === "shell" && !shellAvailable()) log.error("The shell page is missing: build it with `bun run build`.");
     this.target = target;
     this.loaded = false;
@@ -401,13 +419,57 @@ export class MainWindow {
     if (target.kind !== "shell") this.expectBridge(target, ANSWER_TIMEOUT_MS);
     const window = this.window;
     if (!window || window.isDestroyed()) return;
-    log.info(`Loading the ${target.kind} UI from ${target.kind === "shell" ? SHELL_ORIGIN : target.url}${target.notice ? ` (${target.notice})` : ""}`);
+    // The UI's page under the server picker: none where the picker opened over the app's own page, or Cancel leads to one.
+    const history = window.webContents.navigationHistory;
+    const beneath = arrival === "back" && target.kind !== "shell" ? history.getAllEntries().findLastIndex((entry) => originOf(entry.url) === target.origin) : -1;
+    const url = beneath < 0 ? target.url : history.getEntryAtIndex(beneath).url;
+    this.arriving = arrival === "back" && beneath < 0 ? "instead" : arrival;
+    this.crossed = false;
+    log.info(`Loading the ${target.kind} UI from ${target.kind === "shell" ? SHELL_ORIGIN : url}${target.notice ? ` (${target.notice})` : ""}`);
     try {
-      await window.loadURL(target.url);
+      if (beneath < 0) await window.loadURL(url);
+      // Nothing lies over it: the picker isn't there yet, and that page still shows.
+      else if (beneath === history.length() - 1) window.webContents.reload();
+      else history.goToIndex(beneath);
     } catch (error) {
       // did-fail-load handles the rest.
-      if (target.kind === "shell") log.error("The shell page didn't load:", error instanceof Error ? error.message : String(error));
+      if (target.kind === "shell" && !this.crossed) log.error("The shell page didn't load:", error instanceof Error ? error.message : String(error));
     }
+    // A step that the person took just before can begin after this load and take its place: a mouse's side button and the
+    // page's own Back count only once the page has got to them. The app's page still has to come.
+    if (this.crossed && this.arriving && this.target === target && !window.isDestroyed()) await this.load(target, arrival);
+  }
+
+  /**
+   * The page that the app loaded is there, and what it replaced leaves the window's history. Back would bring back a page
+   * without the bridge and the sign-in: another server's, or one of the app's own. Only the page under the server picker
+   * stays, for Cancel. The entries go one by one: `clear()` also sets the page's own count of them, and a page that took a
+   * step of its own just then couldn't go back from it any more.
+   */
+  private arrived(history: Electron.NavigationHistory): void {
+    const { arriving } = this;
+    this.arriving = null;
+    if (!arriving) return;
+    for (let index = history.length() - 1; index >= 0; index--) {
+      const shown = history.getActiveIndex();
+      if (index > shown || (index < shown && arriving === "instead")) history.removeEntryAtIndex(index);
+    }
+  }
+
+  /** Whether Back and Forward may take a step in `contents` now. In the main window they stay within the UI that it shows:
+   * they lead nowhere from the app's own page, nor while the app's next page loads. (One that never comes, since the page
+   * shown has unsaved edits and refuses to go, leaves that page its steps.) */
+  takesSteps(contents: WebContents): boolean {
+    if (contents !== this.window?.webContents) return true;
+    return this.target.kind !== "shell" && !(this.arriving && contents.isLoadingMainFrame());
+  }
+
+  /** Loads the main window's page again. One that the app is replacing doesn't come back: the next one's load starts over. */
+  reload(): void {
+    const window = this.window;
+    if (!window || window.isDestroyed()) return;
+    if (this.arriving) void this.load(this.target, this.arriving);
+    else window.webContents.reload();
   }
 
   /** Shows the shell page that says why `target` doesn't run in the app unless it calls the bridge within `ms`: from its
