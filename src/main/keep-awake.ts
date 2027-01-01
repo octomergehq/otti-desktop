@@ -160,9 +160,9 @@ function pidsAre(): string {
   }
 }
 
-/** Whether a note's program still runs, as far as this one can tell. */
-function stillRuns(note: Note): boolean {
-  if (note.where !== pidsAre() || !Number.isSafeInteger(note.pid) || note.pid <= 0) return true;
+/** Whether a note's program runs; null where this one can't tell, as of a program in another system. */
+function programRuns(note: Note): boolean | null {
+  if (note.where !== pidsAre() || !Number.isSafeInteger(note.pid) || note.pid <= 0) return null;
   try {
     process.kill(note.pid, 0);
     return true;
@@ -170,6 +170,18 @@ function stillRuns(note: Note): boolean {
     // EPERM: it runs, as another user.
     return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
+}
+
+/** Each note as this program saw it last, and since when it stands still, by this program's own time: its own time says
+ * nothing once the computer's clock was set, nor does that of a program in WSL, whose clock isn't Windows'. */
+const notesSeen = new Map<string, { time: number; since: number }>();
+
+/** How long a note stands still: one that is new to this program as long as it says itself. */
+function stoodStill(file: string, time: number, now: number): number {
+  const own = performance.now(), before = notesSeen.get(file);
+  const seen = before?.time === time ? before : { time, since: before ? own : own - Math.max(0, now - time) };
+  notesSeen.set(file, seen);
+  return own - seen.since;
 }
 
 /** Since when the computer is kept awake, by the oldest note of a program that does; null while none does. */
@@ -185,12 +197,15 @@ export function readAwakeSince(folder: string, now = Date.now()): string | null 
   for (const name of names) {
     const file = path.join(notes, name);
     try {
-      const age = now - statSync(file).mtimeMs;
-      const note = JSON.parse(readFileSync(file, "utf8")) as Note;
-      if (age > NOTE_FORGET_MS || !stillRuns(note)) rmSync(file, { force: true });
-      else if (age <= NOTE_STALE_MS && Number.isFinite(Date.parse(note.since)) && (!oldest || Date.parse(note.since) < Date.parse(oldest))) oldest = note.since;
+      const time = statSync(file).mtimeMs, still = stoodStill(file, time, now);
+      const note = JSON.parse(readFileSync(file, "utf8")) as Note, runs = programRuns(note);
+      // A program of an earlier version leaves a note from ahead of now as it is until the clock, set back, has caught up.
+      const fresh = still <= NOTE_STALE_MS || (runs === true && time - now > NOTE_STALE_MS);
+      if (still > NOTE_FORGET_MS || runs === false) rmSync(file, { force: true });
+      else if (fresh && Number.isFinite(Date.parse(note.since)) && (!oldest || Date.parse(note.since) < Date.parse(oldest))) oldest = note.since;
     } catch {
       // Its program removed it just now, or is writing it.
+      notesSeen.delete(file);
     }
   }
   return oldest;
@@ -645,6 +660,8 @@ export class KeepAwake {
   private hold: SystemHold | null = null;
   private taking = false;
   private since: string | null = null;
+  // Its waits are counted by how long this program runs: the computer's clock may be set meanwhile, by hours where Windows
+  // starts with the time that another system left it.
   private lastWork = Number.NEGATIVE_INFINITY;
   /** When a poll's answer last said that chats are in the middle of a step here. */
   private chatsAt = Number.NEGATIVE_INFINITY;
@@ -696,7 +713,7 @@ export class KeepAwake {
   /** Takes what a poll's answer says: whether chats are in the middle of a step here, and the setting asked for. */
   observe(answer: Record<string, unknown>): void {
     const chats = answer[AGENTS_AT_WORK_POLL_FIELD], asked = answer[KEEP_AWAKE_POLL_FIELD] as { on?: unknown; at?: unknown } | null | undefined;
-    if (typeof chats === "boolean") this.chatsAt = chats ? Date.now() : Number.NEGATIVE_INFINITY;
+    if (typeof chats === "boolean") this.chatsAt = chats ? performance.now() : Number.NEGATIVE_INFINITY;
     if (typeof asked?.on === "boolean" && typeof asked.at === "string") this.set(asked.on, asked.at);
   }
 
@@ -704,10 +721,9 @@ export class KeepAwake {
   check(): void {
     const { computer } = this;
     if (!computer || this.stopped) return;
-    const now = Date.now(), on = readKeepAwake(computer.folder), work = on ? this.options.working() ?? (now - this.chatsAt < AGENTS_AT_WORK_MS ? "agents work" : null) : null;
+    const now = performance.now(), on = readKeepAwake(computer.folder), work = on ? this.options.working() ?? (now - this.chatsAt < AGENTS_AT_WORK_MS ? "agents work" : null) : null;
     this.lastWork = work ? now : on ? this.lastWork : Number.NEGATIVE_INFINITY;
-    // A clock that was set back must not hold the computer for longer.
-    const wanted = on && Math.abs(now - this.lastWork) < LET_GO_AFTER_MS;
+    const wanted = on && now - this.lastWork < LET_GO_AFTER_MS;
     if (this.hold && !this.hold.held()) {
       this.hold = null;
       this.removeNote();
@@ -755,19 +771,19 @@ export class KeepAwake {
   }
 
   private async take(work: string): Promise<void> {
-    if (this.taking || Date.now() < this.retryAt) return;
+    if (this.taking || performance.now() < this.retryAt) return;
     this.taking = true;
     try {
       const hold = await this.computer!.take!();
       if (this.stopped) return hold.release();
       this.hold = hold;
-      this.renewedAt = Date.now();
+      this.renewedAt = performance.now();
       this.since = new Date().toISOString();
       this.problem = null;
       this.note();
       this.options.log(`keeping this computer awake: ${work}`);
     } catch (error) {
-      this.retryAt = Date.now() + RETRY_MS;
+      this.retryAt = performance.now() + RETRY_MS;
       const problem = error instanceof Error ? error.message : String(error);
       if (problem !== this.problem) this.options.log(`could not keep this computer awake while agents work: ${problem}`);
       this.problem = problem;
@@ -791,7 +807,7 @@ export class KeepAwake {
   }
 
   private note(): void {
-    this.notedAt = Date.now();
+    this.notedAt = performance.now();
     const file = this.noteFile;
     try {
       if (existsSync(file)) return utimesSync(file, new Date(), new Date());
