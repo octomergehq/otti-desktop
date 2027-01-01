@@ -102,11 +102,12 @@ export interface ConnectSignIn {
   /** Whether Octomerge Connect can use one at `origin`: it runs on this system, and isn't signed in there yet. */
   wanted(origin: string): boolean;
   /** Keeps the approved one where Octomerge Connect reads it, and starts Octomerge Connect. Throws when it can't be kept. */
-  save(origin: string, token: string): void;
+  save(origin: string, token: string): Promise<void>;
   /** The person left it out, and approved the app alone. */
   leftOut(origin: string): void;
-  /** Forgets the one the app keeps, once Octomerge Connect stopped, and answers its token; null when there is none. */
-  end(origin: string): string | null;
+  /** Forgets those the app keeps, once Octomerge Connect stopped, and answers their tokens. The app's own sign-in in WSL goes
+   * with them. */
+  end(origin: string): Promise<string[]>;
 }
 
 /** What the app knows of one server's sign-in. */
@@ -724,7 +725,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
         return;
       }
       try {
-        this.connect.save(origin, state.token);
+        await this.connect.save(origin, state.token);
         log.info(`${CONNECT_NAME} was signed in to ${origin} with the app.`);
       } catch (error) {
         // Nothing keeps it: it is revoked again rather than left behind.
@@ -772,8 +773,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     const token = this.token(origin);
     const apiKey = this.isApiKey(origin);
     if (origin === this.server) this.cancelSignIn();
-    const connectToken = origin ? this.connect.end(origin) : null;
-    if (origin && connectToken) await revoke(origin, connectToken);
+    if (origin) for (const connectToken of await this.connect.end(origin)) await revoke(origin, connectToken);
     if (origin && token) {
       if (!apiKey) {
         try {

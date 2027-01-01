@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -31,6 +30,7 @@ import { computerFolder, readAwakeSince } from "./keep-awake";
 import { ABOUT_LINK, parseAppLink, sessionLink, SHOW_LINK, type SessionPlace } from "./links";
 import { chooseEditorApplication, editorSettings, openFolderInEditor, revealPath } from "./local-folders";
 import { log } from "./log";
+import { loadLoginShellPath } from "./login-shell";
 import { MacosVmSetup } from "./macos-vm";
 import { MacosVmCli, macosVmSupported } from "./macos-vm-cli";
 import { MacosVmWindow } from "./macos-vm-window";
@@ -40,7 +40,7 @@ import { Notifications } from "./notifications";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
 import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./server-info";
 import { hostOf, type ServerChoice } from "./server-menu";
-import { chatNotificationChange, MAX_SERVERS, settings, updateSettings, withdrawConsent, type AfterRestart } from "./settings";
+import { chatNotificationChange, foldersInWsl, MAX_SERVERS, settings, updateSettings, withdrawConsent, type AfterRestart } from "./settings";
 import { Supervisor, type Person } from "./supervisor";
 import { isWorkerKind, WORKER_KINDS } from "./this-computer";
 import { AppTray, assetsDirectory, TRAY_NAME, type TrayServer } from "./tray";
@@ -49,6 +49,7 @@ import { installUiSession } from "./ui-session";
 import { acceptedDownloadUrl, Updates } from "./updates";
 import { externalUrl, MainWindow, shellTarget, type UiTarget } from "./window";
 import { CHOOSES_WORKER_FOLDER, noteWorkerFolders } from "./worker-folder";
+import { leaveWsl } from "./wsl-home";
 
 const CAPABILITIES: DesktopCapability[] = [
   "local-clients",
@@ -66,6 +67,7 @@ const CAPABILITIES: DesktopCapability[] = [
   "local-remote",
   "start-at-sign-in",
   ...(CHOOSES_WORKER_FOLDER ? (["worker-folder"] as const) : []),
+  ...(process.platform === "win32" ? (["wsl"] as const) : []),
   ...(macosVmSupported() ? (["macos-vms"] as const) : []),
   ...(isOfficial ? [] : (["ui-source"] as const)),
 ];
@@ -90,8 +92,10 @@ if (isDevelopment || !app.commandLine.hasSwitch("user-data-dir"))
 const startHidden = () => process.argv.includes("--hidden") || (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin === true);
 
 /** How the Windows uninstaller closes the app before it deletes it (assets/installer.nsh): this start tells the app that
- * runs to quit, waits for its end, and does nothing else. */
+ * runs to quit, waits for its end, and does nothing else. With the other switch it deletes the app's programs in WSL then,
+ * which the uninstaller can't reach. */
 const QUIT_SWITCH = "--quit";
+const LEAVE_WSL_SWITCH = "--leave-wsl";
 /** The clients have 25 s to stop (`before-quit`); an app that takes much longer hangs. */
 const QUIT_TIMEOUT_MS = 40_000;
 /** How long after a restart into an update the next start still puts back what it stopped. */
@@ -108,6 +112,7 @@ async function quitTheOther() {
   const deadline = Date.now() + QUIT_TIMEOUT_MS;
   // Each request that is refused passes this start's arguments on (`second-instance`). The lock is free once the app ended.
   while (!app.requestSingleInstanceLock() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 500));
+  if (process.argv.includes(LEAVE_WSL_SWITCH)) await leaveWsl(foldersInWsl());
   app.exit();
 }
 
@@ -132,7 +137,7 @@ async function main() {
     wanted: (origin) => runtimeOf(origin).supervisor.wantsConnectSignIn(),
     save: (origin, token) => runtimeOf(origin).supervisor.saveConnectSignIn(token),
     leftOut: (origin) => runtimeOf(origin).supervisor.leaveConnectOut(),
-    end: (origin) => runtimeOf(origin).supervisor.endConnectSignIn(),
+    end: (origin) => runtimeOf(origin).supervisor.endSignIns(),
   });
   /** What the person chose beside the button of the sign-in under way: whether their agents work on this computer. */
   let chosenAtSignIn: { origin: string; agentsWorkHere: boolean } | null = null;
@@ -307,7 +312,7 @@ async function main() {
           [...runtimes.values()]
             .filter((other) => other.origin !== origin)
             .map((other) => other.supervisor.connectFolderInUse())
-            .filter((folder): folder is string | null => folder !== undefined),
+            .filter((folder) => folder !== undefined),
       ),
       feed: new ChangeFeed({ origin, token: () => account.token(origin), unauthorized: () => checkSignInSoon(origin), findsAsks: () => findsAsks(runtime) }),
       notices: new ChatNotices({ origin, token: () => account.token(origin), kinds: noticesWanted, tell: (notice) => notifyNotice(origin, notice) }),
@@ -931,6 +936,10 @@ async function main() {
       return shownRuntime().supervisor.setAutoStart(kind, autoStart === true, clicked === true);
     },
     chooseWorkerFolder: () => shownRuntime().supervisor.chooseWorkerFolder(),
+    chooseClientPlace: (kinds: LocalClientKind[], wsl: string | null, clicked: boolean) => {
+      if (clicked !== true || !Array.isArray(kinds) || !kinds.every((kind) => CLIENT_KINDS.has(kind)) || (wsl !== null && typeof wsl !== "string")) throw new Error("Choose where it runs.");
+      return shownRuntime().supervisor.choosePlace([...new Set(kinds)], wsl);
+    },
     clientLog: (kind: LocalClientKind) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
       return shownRuntime().supervisor.clientLog(kind);
@@ -1359,7 +1368,8 @@ async function main() {
   // then shows, where it showed, without taking it.
   if (process.platform === "darwin" && afterRestart?.automatic) app.hide();
   log.info(`${APP_NAME} ${appVersion()} (${BUILD}) on ${process.platform} ${process.arch}, Electron ${process.versions.electron}`);
-  void loadLoginShellPath();
+  // The clients need the person's own Bun, Node.js and Git.
+  if (process.platform !== "win32") void loadLoginShellPath(process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash"));
   noteWorkerFolders();
 
   // The default session shows nothing: every permission it might be asked for is refused.
@@ -1512,35 +1522,6 @@ async function main() {
  * quoting rule, then backslashes again for the string rule; % written as %%. */
 function desktopEntryQuoted(value: string): string {
   return value.replace(/[\\"`$]/g, (character) => `\\\\${character === "\\" ? "\\\\" : character}`).replace(/%/g, "%%");
-}
-
-/**
- * Apps started from the Dock, Finder or a desktop launcher get a minimal PATH. The clients
- * need the person's own (Bun, Node.js, Git): read it from their login shell once.
- */
-async function loadLoginShellPath(): Promise<void> {
-  if (process.platform === "win32") return;
-  const shellPath = process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/bash");
-  const marker = "__OTTI_DESKTOP_PATH__";
-  await new Promise<void>((resolve) => {
-    let output = "";
-    const child = spawn(shellPath, ["-ilc", `printf '${marker}%s${marker}' "$PATH"`], { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, DISABLE_AUTO_UPDATE: "true" } });
-    const timer = setTimeout(() => child.kill(), 5_000);
-    child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString("utf8")));
-    child.once("error", () => {
-      clearTimeout(timer);
-      resolve();
-    });
-    child.once("exit", () => {
-      clearTimeout(timer);
-      const found = output.split(marker)[1];
-      if (found) {
-        const merged = [...new Set([...found.split(path.delimiter), ...(process.env.PATH ?? "").split(path.delimiter)].filter(Boolean))];
-        process.env.PATH = merged.join(path.delimiter);
-      }
-      resolve();
-    });
-  });
 }
 
 /** `bun run dev`: reload the shell page, and the setup window's (`reloadSetup`), when their build changes. */

@@ -98,33 +98,44 @@ async function download(url: string): Promise<Buffer> {
   return Buffer.from(await response.arrayBuffer());
 }
 
+/** Bun's release archive `archive` (such as `bun-windows-x64-baseline`), from Bun's GitHub releases, checked against both the
+ * checksum pinned in this app and the SHASUMS256.txt published with that release. */
+export async function downloadBunArchive(archive: string, onProgress?: (message: string) => void): Promise<Buffer> {
+  const pinned = PINNED_BUN_ARCHIVES[archive];
+  if (!pinned) throw new Error(`Bun has no release named ${archive}.`);
+  const base = `https://github.com/oven-sh/bun/releases/download/bun-v${PINNED_BUN_VERSION}`;
+  onProgress?.(`Downloading Bun ${PINNED_BUN_VERSION}…`);
+  log.info(`Downloading ${base}/${archive}.zip`);
+  const [zip, sums] = await Promise.all([download(`${base}/${archive}.zip`), download(`${base}/SHASUMS256.txt`).then((buffer) => buffer.toString("utf8"))]);
+  checkArchive("Bun", `${archive}.zip`, zip, sums, pinned);
+  return zip;
+}
+
+/** Throws where a downloaded archive isn't the one this app expects, or `sums`, the release's list of checksums, names
+ * another one. */
+function checkArchive(product: string, name: string, archive: Buffer, sums: string, pinned: string): void {
+  const published = sums
+    .split(/\r?\n/)
+    .map((line) => line.trim().split(/\s+/))
+    .find((parts) => parts[1]?.replace(/^\*/, "") === name)?.[0];
+  if (!published) throw new Error(`${product}'s SHASUMS256.txt lists no ${name}.`);
+  if (published !== pinned) throw new Error(`${product}'s published checksum for ${name} differs from the one this app expects; nothing was installed.`);
+  if (createHash("sha256").update(archive).digest("hex") !== pinned) throw new Error(`The downloaded ${name} doesn't match its checksum; nothing was installed.`);
+}
+
 let pending: Promise<BunRuntime> | null = null;
 
 /**
- * A Bun to run the clients: this computer's when it is new enough, else Bun's official release
- * archive, downloaded from Bun's GitHub releases and checked against both the checksum pinned in
- * this app and the SHASUMS256.txt published with that release, then unpacked into
- * `<userData>/runtime/bun-<version>/`.
+ * A Bun to run the clients: this computer's when it is new enough, else Bun's official release (`downloadBunArchive`),
+ * unpacked into `<userData>/runtime/bun-<version>/`.
  */
 export async function ensureRuntime(onProgress?: (message: string) => void): Promise<BunRuntime> {
   const found = await findRuntime();
   if (found) return found;
   pending ??= (async () => {
     const archive = bunArchiveName();
-    const pinned = archive ? PINNED_BUN_ARCHIVES[archive] : undefined;
-    if (!archive || !pinned) throw new Error(`Bun has no release for ${process.platform} ${process.arch}.`);
-    const base = `https://github.com/oven-sh/bun/releases/download/bun-v${PINNED_BUN_VERSION}`;
-    onProgress?.(`Downloading Bun ${PINNED_BUN_VERSION}…`);
-    log.info(`Downloading ${base}/${archive}.zip`);
-    const [zip, sums] = await Promise.all([download(`${base}/${archive}.zip`), download(`${base}/SHASUMS256.txt`).then((buffer) => buffer.toString("utf8"))]);
-    const actual = createHash("sha256").update(zip).digest("hex");
-    const published = sums
-      .split(/\r?\n/)
-      .map((line) => line.trim().split(/\s+/))
-      .find((parts) => parts[1]?.replace(/^\*/, "") === `${archive}.zip`)?.[0];
-    if (!published) throw new Error(`Bun's SHASUMS256.txt lists no ${archive}.zip.`);
-    if (published !== pinned) throw new Error(`Bun's published checksum for ${archive}.zip differs from the one this app expects; nothing was installed.`);
-    if (actual !== pinned) throw new Error(`The downloaded ${archive}.zip doesn't match its checksum; nothing was installed.`);
+    if (!archive) throw new Error(`Bun has no release for ${process.platform} ${process.arch}.`);
+    const zip = await downloadBunArchive(archive, onProgress);
     const target = path.dirname(downloadedBunPath());
     const staging = `${target}.partial-${process.pid}`;
     fs.rmSync(staging, { recursive: true, force: true });
@@ -213,12 +224,25 @@ export async function findNodeRuntime(own = false): Promise<NodeRuntime | null> 
   return null;
 }
 
+/** The official release archive of Node.js for `platform` (such as `linux-x64.tar.gz`) from nodejs.org, checked against both
+ * the checksum pinned in this app and the release's SHASUMS256.txt, and its name. */
+export async function downloadNodeArchive(platform: string, onProgress?: (message: string) => void): Promise<{ name: string; archive: Buffer }> {
+  const pinned = PINNED_NODE_ARCHIVES[platform];
+  if (!pinned) throw new Error(`Node.js has no release for ${platform}.`);
+  const name = `node-v${PINNED_NODE_VERSION}-${platform}`;
+  const base = `https://nodejs.org/dist/v${PINNED_NODE_VERSION}`;
+  onProgress?.(`Downloading Node.js ${PINNED_NODE_VERSION}…`);
+  log.info(`Downloading ${base}/${name}`);
+  const [archive, sums] = await Promise.all([download(`${base}/${name}`), download(`${base}/SHASUMS256.txt`).then((buffer) => buffer.toString("utf8"))]);
+  checkArchive("Node.js", name, archive, sums, pinned);
+  return { name, archive };
+}
+
 let pendingNode: Promise<NodeRuntime> | null = null;
 
 /**
  * Node.js for the clients: this computer's when it is new enough, else the official release
- * archive from nodejs.org, checked against both the checksum pinned in this app and the
- * release's SHASUMS256.txt, then unpacked into `<userData>/runtime/node-<version>/`.
+ * (`downloadNodeArchive`), unpacked into `<userData>/runtime/node-<version>/`.
  */
 export async function ensureNodeRuntime(onProgress?: (message: string) => void, own = false): Promise<NodeRuntime> {
   const found = await findNodeRuntime(own);
@@ -226,21 +250,8 @@ export async function ensureNodeRuntime(onProgress?: (message: string) => void, 
   pendingNode ??= (async () => {
     const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "x64" : null;
     const platform = process.platform === "darwin" ? "darwin" : process.platform === "linux" ? "linux" : process.platform === "win32" ? "win" : null;
-    const suffix = arch && platform ? `${platform}-${arch}.${platform === "win" ? "zip" : "tar.gz"}` : null;
-    const pinned = suffix ? PINNED_NODE_ARCHIVES[suffix] : undefined;
-    if (!suffix || !pinned) throw new Error(`Node.js has no release for ${process.platform} ${process.arch}.`);
-    const name = `node-v${PINNED_NODE_VERSION}-${suffix}`;
-    const base = `https://nodejs.org/dist/v${PINNED_NODE_VERSION}`;
-    onProgress?.(`Downloading Node.js ${PINNED_NODE_VERSION}…`);
-    log.info(`Downloading ${base}/${name}`);
-    const [archive, sums] = await Promise.all([download(`${base}/${name}`), download(`${base}/SHASUMS256.txt`).then((buffer) => buffer.toString("utf8"))]);
-    const published = sums
-      .split(/\r?\n/)
-      .map((line) => line.trim().split(/\s+/))
-      .find((parts) => parts[1] === name)?.[0];
-    if (!published) throw new Error(`Node.js's SHASUMS256.txt lists no ${name}.`);
-    if (published !== pinned) throw new Error(`Node.js's published checksum for ${name} differs from the one this app expects; nothing was installed.`);
-    if (createHash("sha256").update(archive).digest("hex") !== pinned) throw new Error(`The downloaded ${name} doesn't match its checksum; nothing was installed.`);
+    if (!arch || !platform) throw new Error(`Node.js has no release for ${process.platform} ${process.arch}.`);
+    const { name, archive } = await downloadNodeArchive(`${platform}-${arch}.${platform === "win" ? "zip" : "tar.gz"}`, onProgress);
     const target = downloadedNodeDirectory();
     const staging = `${target}.partial-${process.pid}`;
     fs.rmSync(staging, { recursive: true, force: true });

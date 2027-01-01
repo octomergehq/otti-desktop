@@ -10,7 +10,8 @@
 !define SETTINGS_FILE "settings.json"
 # The folder of the app's worker in LocalAppData, with its copy of the projects (src/main/this-computer.ts).
 !define WORKER_FOLDER "otti"
-# In the app's folder: the folders that the person chose for it instead, numbered from 0 (src/main/worker-folder.ts).
+# In the app's folder: the folders that the person chose for it instead, and those in WSL, numbered from 0
+# (src/main/worker-folder.ts).
 !define WORKER_FOLDERS_FILE "worker-folders.ini"
 # In the person's home folder: where the app's Octomerge Connect keeps its sign-in and the coding agents that it downloads,
 # in a folder for each server (src/main/supervisor.ts).
@@ -28,7 +29,8 @@ Var pid
     ${ifNot} ${isUpdated}
       DetailPrint "$(appClosing)"
       SetDetailsPrint listonly
-      ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" --quit'
+      # The app also deletes its programs in WSL then: only it knows where they are.
+      ExecWait '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" --quit --leave-wsl'
       SetDetailsPrint lastused
     ${endIf}
   !endif
@@ -75,6 +77,16 @@ Var pid
         !insertmacro addProjects "$R3"
         IntOp $R2 $R2 + 1
       ${loop}
+      # Those in WSL, in words. A look at them would start the Linux that they are in.
+      StrCpy $R2 0
+      ${do}
+        ReadINIStr $R3 "$R0\${APP_DATA_FOLDER}\${WORKER_FOLDERS_FILE}" "wsl" "$R2"
+        ${if} $R3 == ""
+          ${exitDo}
+        ${endIf}
+        !insertmacro addPlace "$R3"
+        IntOp $R2 $R2 + 1
+      ${loop}
       ${if} $R1 != ""
         ${NSD_CreateLabel} 0 20u 100% 40u "Your projects stay in $R1."
         Pop $0
@@ -92,11 +104,15 @@ Var pid
   # Adds FOLDER to those in $R1, if it holds a copy of the projects.
   !macro addProjects FOLDER
     ${if} ${FileExists} "${FOLDER}\personal\*.*"
-      ${if} $R1 != ""
-        StrCpy $R1 "$R1 and "
-      ${endIf}
-      StrCpy $R1 "$R1${FOLDER}"
+      !insertmacro addPlace "${FOLDER}"
     ${endIf}
+  !macroend
+
+  !macro addPlace PLACE
+    ${if} $R1 != ""
+      StrCpy $R1 "$R1 and "
+    ${endIf}
+    StrCpy $R1 "$R1${PLACE}"
   !macroend
 
   !macro customUnInstall

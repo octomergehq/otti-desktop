@@ -52,8 +52,8 @@ export function rememberWorkerFolder(origin: string, folder: string): void {
   noteWorkerFolders();
 }
 
-/** Tells the uninstaller (assets/installer.nsh), which reads no JSON, where projects lie beside the app's own folder. A
- * folder that the person changed for another one still has its copy of them, until somebody deletes it. In UTF-16, which
+/** Tells the uninstaller (assets/installer.nsh), which reads no JSON, where projects lie beside the app's own folder: other
+ * folders, and WSL. A folder that the person changed for another one still has its copy of them, until somebody deletes it. In UTF-16, which
  * Windows takes an INI file for only with its mark: else it would read other letters than English ones wrongly. */
 export function noteWorkerFolders(): void {
   if (!CHOOSES_WORKER_FOLDER) return;
@@ -61,7 +61,10 @@ export function noteWorkerFolders(): void {
   try {
     const before = fs.existsSync(file) ? [...fs.readFileSync(file).toString("utf16le").matchAll(/^\d+=(.+?)\r?$/gm)].map(([, folder]) => folder!).filter((folder) => contentsOf(folder) === "worker") : [];
     const folders = [...new Set([...before, ...Object.values(settings().workerFolders)])].filter((folder) => folder !== appWorkerRoot());
-    if (folders.length) fs.writeFileSync(file, Buffer.from(`\ufeff[folders]\r\n${folders.map((folder, index) => `${index}=${folder}\r\n`).join("")}`, "utf16le"));
+    const inWsl = Object.values(settings().places).flatMap(({ worker }) => Object.entries(worker?.known ?? {}).map(([distribution, { folder }]) => `${folder}/worker in ${distribution}`));
+    const section = (name: string, lines: string[]) => (lines.length ? `[${name}]\r\n${lines.map((line, index) => `${index}=${line}\r\n`).join("")}` : "");
+    const text = section("folders", folders) + section("wsl", [...new Set(inWsl)]);
+    if (text) fs.writeFileSync(file, Buffer.from(`\ufeff${text}`, "utf16le"));
     else fs.rmSync(file, { force: true });
   } catch (error) {
     // The uninstaller names those of before then.

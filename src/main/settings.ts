@@ -32,6 +32,9 @@ export interface StoredSettings {
   /** Per server origin, on Windows: the folder where the app's worker keeps the projects, once the person chose it or the
    * worker started there (worker-folder.ts). */
   workerFolders: Record<string, string>;
+  /** Per server origin, on Windows: where the clients run for which the person ever chose WSL. The others run in Windows
+   * itself. */
+  places: Record<string, Partial<Record<LocalClientKind, ClientPlace>>>;
   /** Per server origin: who the sign-in was the last time the server answered (no secrets), so the
    * app shows the person as signed in while the server is out of reach. */
   knownAccounts: Record<string, unknown>;
@@ -70,6 +73,7 @@ const defaults = (): StoredSettings => ({
   workerLabels: {},
   remoteLabels: {},
   workerFolders: {},
+  places: {},
   knownAccounts: {},
   clientConsent: {},
   openAtLogin: false,
@@ -83,6 +87,24 @@ const defaults = (): StoredSettings => ({
   afterRestart: null,
   editor: { use: "vscode", application: null },
 });
+
+/** Where a client runs that can run in WSL: in the distribution `chosen`, or in Windows itself (null). `known`: what the app
+ * last found in each distribution that it ran in, since one that doesn't run isn't started only to ask. */
+export interface ClientPlace {
+  chosen: string | null;
+  known: Record<string, KnownPlace>;
+}
+
+export interface KnownPlace {
+  /** The app's folder there. */
+  folder: string;
+  /** The version of the client that is installed there. */
+  version?: string;
+  /** The worker connected from there: its folder holds the projects. */
+  used?: true;
+  /** The app keeps a sign-in there: its own, for the worker and the remote, or Octomerge Connect's. It goes with a sign-out. */
+  signIn?: true;
+}
 
 /** What a restart into an update left to put back. */
 export interface AfterRestart {
@@ -151,6 +173,25 @@ function storedAfterRestart(value: unknown): AfterRestart | null {
 function storedFolders(value: unknown): Record<string, string> {
   if (!value || typeof value !== "object") return {};
   return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length <= 4096 && path.isAbsolute(entry[1])));
+}
+
+/** The stored places of the clients, per server: distributions with an absolute path of the app's folder there. */
+function storedPlaces(value: unknown): StoredSettings["places"] {
+  const places: StoredSettings["places"] = {};
+  if (!value || typeof value !== "object") return places;
+  const nameOf = (name: unknown): name is string => typeof name === "string" && !!name && name.length <= 100;
+  for (const [origin, kinds] of Object.entries(value as Record<string, Partial<Record<LocalClientKind, Partial<ClientPlace>>> | null>))
+    for (const kind of CLIENT_KINDS) {
+      const place = kinds?.[kind];
+      if (!place || typeof place !== "object") continue;
+      const known = Object.entries(place.known && typeof place.known === "object" ? place.known : {}).flatMap(([name, found]): Array<[string, KnownPlace]> =>
+        nameOf(name) && typeof found?.folder === "string" && found.folder.startsWith("/")
+          ? [[name, { folder: found.folder, ...(typeof found.version === "string" ? { version: found.version } : {}), ...(found.used === true ? { used: true } : {}), ...(found.signIn === true ? { signIn: true } : {}) }]]
+          : [],
+      );
+      (places[origin] ??= {})[kind] = { chosen: nameOf(place.chosen) ? place.chosen : null, known: Object.fromEntries(known) };
+    }
+  return places;
 }
 
 const CHAT_SWITCHES = ["enabled", "questions", "messages", "finished", "attention"] as const satisfies ReadonlyArray<keyof ChatNotificationSettings>;
@@ -222,6 +263,7 @@ function sanitize(value: unknown): StoredSettings {
     workerLabels: raw.workerLabels && typeof raw.workerLabels === "object" ? raw.workerLabels : {},
     remoteLabels: raw.remoteLabels && typeof raw.remoteLabels === "object" ? raw.remoteLabels : {},
     workerFolders: storedFolders(raw.workerFolders),
+    places: storedPlaces(raw.places),
     knownAccounts: raw.knownAccounts && typeof raw.knownAccounts === "object" ? raw.knownAccounts : {},
     clientConsent: raw.clientConsent && typeof raw.clientConsent === "object" ? raw.clientConsent : {},
     openAtLogin: raw.openAtLogin === true,
@@ -274,6 +316,12 @@ export function settings(): StoredSettings {
     updateSettings(() => undefined);
   }
   return cached;
+}
+
+/** The app's folder in every WSL distribution that a client ran in. */
+export function foldersInWsl(): Record<string, string> {
+  const places = Object.values(settings().places).flatMap((kinds) => Object.values(kinds));
+  return Object.fromEntries(places.flatMap(({ known }) => Object.entries(known).map(([distribution, { folder }]) => [distribution, folder])));
 }
 
 /** Changes the settings and saves them at once (atomically: a temporary file renamed into place). */

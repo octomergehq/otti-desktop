@@ -20,6 +20,7 @@ const METHODS = [
   "stopClient",
   "setClientAutoStart",
   "chooseWorkerFolder",
+  "chooseClientPlace",
   "clientLog",
   "keepAwake",
   "setKeepAwake",
@@ -58,7 +59,7 @@ for (const method of METHODS) bridge[method] = (...args: unknown[]) => ipcRender
  * the main process gets whether a click or key press of the person's asked for it, which is what lets a program in that
  * they never started here. The page can't make it up: this script reads the frame's own activation, and drops what the
  * page adds. */
-const MAY_INSTALL = { signIn: 1, startClient: 2, setClientAutoStart: 2, startMacosVm: 1, stopMacosVm: 2, deleteMacosVm: 1 } as const satisfies Partial<Record<(typeof METHODS)[number], number>>;
+const MAY_INSTALL = { signIn: 1, startClient: 2, setClientAutoStart: 2, chooseClientPlace: 2, startMacosVm: 1, stopMacosVm: 2, deleteMacosVm: 1 } as const satisfies Partial<Record<(typeof METHODS)[number], number>>;
 for (const [method, count] of Object.entries(MAY_INSTALL))
   bridge[method] = (...args: unknown[]) => ipcRenderer.invoke("otti:invoke", method, [...Array.from({ length: count }, (_, index) => args[index]), navigator.userActivation.isActive]);
 bridge.on = (listener: (event: DesktopEvent) => void) => {

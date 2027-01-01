@@ -1,7 +1,7 @@
 /**
  * Builds the desktop app into dist/:
  * - dist/main/main.cjs and dist/main/client-host.cjs: the main process (Node, CommonJS), and dist/main/client-console.mjs,
- *   which runs the worker and the browser on Windows (Bun);
+ *   which runs the clients on Windows (Bun), and dist/main/wsl-host.mjs, which runs them in WSL (Node);
  * - dist/preload/preload.cjs: the preload script (sandboxed, CommonJS), and dist/preload/setup.cjs, the macOS VM setup
  *   window's own;
  * - dist/shell/: the shell page (src/shell), the app's own small page: the server picker, and why the server's web
@@ -72,6 +72,17 @@ async function buildMain() {
     tsconfig: path.join(root, "tsconfig.json"),
   });
   check(inConsole, "clients' console");
+  // For the clients that a person has in WSL: the app writes it into the distribution, where its Node.js runs it (src/main/wsl-host.ts).
+  const inWsl = await Bun.build({
+    entrypoints: [path.join(root, "src/main/wsl-host.ts")],
+    outdir: path.join(dist, "main"),
+    target: "node",
+    format: "esm",
+    naming: "[name].mjs",
+    minify: false,
+    tsconfig: path.join(root, "tsconfig.json"),
+  });
+  check(inWsl, "program for WSL");
 }
 
 async function buildPreload() {

@@ -7,15 +7,17 @@ import path from "node:path";
 import { app } from "electron";
 import { CONNECT_NAME } from "../shared/app-name";
 import type { ClientStartOptions, LocalClientKind, LocalClientState, LocalClientStatus, StoppedFromAccount } from "../shared/bridge";
+import type { LockProcess } from "@ricsam/r5d-api/client-update";
 import { appPath } from "./build-info";
 import { clientEnd, failureText, failureWords, stoppedFromAccountIn } from "./client-exit";
 import { describeError, requestJson, sleep } from "./http";
 import { log, RotatingLog } from "./log";
-import { binIn, clientEnvironment, installedVersionIn, installVerifiedPackages } from "./install";
+import { binIn, installedVersionIn, installVerifiedPackages } from "./install";
+import { clientEnvironment } from "./install-archives";
 import { ensureGit, ensureNodeRuntime, ensureRuntime, hasGitBash, ownGitDirectory, type BunRuntime, type NodeRuntime } from "./runtime";
 import type { ClientRelease } from "./server-info";
-import { consentCovers, rememberConsent, settings, updateSettings, withdrawConsent } from "./settings";
-import { CHOOSES_WORKER_FOLDER, folderIn, folderProblem, otherFolderFrom, rememberWorkerFolder, statesIn, workerFolder, workerFolderSettled } from "./worker-folder";
+import { consentCovers, rememberConsent, settings, updateSettings, withdrawConsent, type KnownPlace } from "./settings";
+import { CHOOSES_WORKER_FOLDER, folderIn, folderProblem, noteWorkerFolders, otherFolderFrom, rememberWorkerFolder, statesIn, workerFolder, workerFolderSettled } from "./worker-folder";
 import {
   appStateFolder,
   appWorkerRoot,
@@ -35,6 +37,8 @@ import {
   type ThisComputersWorker,
   type WorkerKind,
 } from "./this-computer";
+import { runningWslDistributions, WSL_CLIENT_ENDED, wslBootId, wslDistributions, wslEnvironment, wslLockRuns, wslPath } from "./wsl";
+import { WslHome } from "./wsl-home";
 
 const KINDS: readonly LocalClientKind[] = [...WORKER_KINDS, "browser", "connect"];
 /** How long, at most, the worker's start after a sign-in waits for the coding agents, which the person authorized along
@@ -76,6 +80,26 @@ interface HeldWorker {
   pid: number;
 }
 type HeldWorkers = Record<WorkerKind, HeldWorker | null>;
+
+/** The state folder of the app's worker, or its remote, as this computer reaches it. For one in WSL, `runs` says whether a
+ * process that its locks name runs there. */
+interface StateFolder {
+  directory: string;
+  runs?: (lock: LockProcess) => boolean;
+}
+
+/** The worker's helper for terminals, in its install. */
+const PTY_HELPER = ["node_modules", "@ricsam", "r5d-worker", "dist", "mjs", "runtime", "pty-host.mjs"];
+
+/** A client's place in WSL, and what the app knows of it (`KnownPlace`). */
+type WslPlace = { distribution: string } & Partial<KnownPlace>;
+
+/** The clients that can run in WSL. The browser is the person's Google Chrome, in Windows. */
+const IN_WSL: readonly LocalClientKind[] = [...WORKER_KINDS, "connect"];
+/** How long after its distribution was shut down the app starts a client again that starts with the app, each time that it
+ * happens in a row: WSL shuts them all down to update itself, and when it crashes. Whoever shuts one down again and again
+ * wants it to stay so. A client that ran for longer than the last of these begins anew. */
+const SHUT_DOWN_AGAIN_MS = [30_000, 2 * 60_000, 10 * 60_000];
 
 /** Why the app doesn't start its worker (or remote) while another process holds its state; `waiting`: the app starts its
  * own once that process stops (it is set to start with the app). */
@@ -154,6 +178,24 @@ export interface ClientServer {
   connectSignedIn(): Promise<void>;
 }
 
+/** How a client that is installed runs: what the app starts for its arguments, and how the log says it. In a WSL
+ * distribution, `home` is where. */
+interface Installed {
+  command(args: string[]): [program: string, args: string[]];
+  env: NodeJS.ProcessEnv;
+  /** It takes "stop" on its input: in a console of its own on Windows (client-console.ts), or in WSL (wsl-host.ts). */
+  takesStop: boolean;
+  bin: string;
+  with: string;
+  home: WslHome | null;
+}
+
+/** A folder that Octomerge Connect keeps its sign-in in: null for its own. In a WSL distribution, `wsl` is its name. */
+export interface ConnectFolder {
+  wsl: string | null;
+  folder: string | null;
+}
+
 /** Octomerge Connect's own folder, where it keeps its sign-in unless it is told another, and its settings in a folder. */
 const SHARED_CONNECT_FOLDER = path.join(os.homedir(), ".otti-connect");
 const CONNECT_SETTINGS = "connect.json";
@@ -215,6 +257,10 @@ interface ClientProcess {
   startedTimer: NodeJS.Timeout | null;
   stopTimers: NodeJS.Timeout[];
   exited: Promise<void> | null;
+  /** How often in a row the WSL distribution it ran in was shut down, and the app's next start after that, with the time
+   * until then in words (`SHUT_DOWN_AGAIN_MS`). */
+  shutDowns: number;
+  again: { timer: NodeJS.Timeout; in: string } | null;
   /** Octomerge Connect's: the folder it keeps its sign-in in while it runs (null: its own, `~/.otti-connect`). */
   folder: string | null;
 }
@@ -265,7 +311,12 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   /** The state folders of the worker and the remote the app runs (or ran): while one runs, and after it stopped until
    * its locks are released (at most OWN_WORKER_GRACE_MS), what runs there is the app's own, never one started without
    * it. */
-  private readonly ownWorkers = new Map<WorkerKind, { directory: string; stoppedAt: number | null }>();
+  private readonly ownWorkers = new Map<WorkerKind, StateFolder & { stoppedAt: number | null }>();
+  /** This computer's WSL distributions that the clients can run in, as the last look found them. */
+  private distributions: string[] = [];
+  private distributionsAt = 0;
+  /** The state folder of the app's worker in WSL, as the last look found it. */
+  private workerInWsl: string | null = null;
   /** When the server was last asked for the running browser's label. */
   private browserLookupAt = 0;
 
@@ -293,7 +344,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     private readonly loadRelease: (origin: string, token: string) => Promise<ClientRelease | null>,
     private readonly person: Person,
     /** Where another server's Octomerge Connect keeps its sign-in now, if one runs (`connectFolder`). */
-    private readonly connectFoldersInUse: () => Array<string | null>,
+    private readonly connectFoldersInUse: () => ConnectFolder[],
   ) {
     super();
     this.origin = server.origin;
@@ -316,9 +367,12 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
         startedTimer: null,
         stopTimers: [],
         exited: null,
+        shutDowns: 0,
+        again: null,
         folder: null,
       });
     this.refreshInstalled();
+    void this.lookForDistributions();
     // Clients an earlier run left are the app's own: adopt them before looking at what holds the app's worker's state.
     this.adopted = this.adoptOrphans().catch((error: unknown) => log.warn("Can't look for the clients an earlier run started:", describeError(error)));
     void this.adopted.then(() => this.checkThisComputer());
@@ -329,7 +383,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   /** The app no longer keeps the server (its clients stopped first): the supervisor stops looking and reporting. */
   dispose(): void {
     this.disposed = true;
-    this.waitingToStart.clear();
+    for (const kind of KINDS) this.callOffStart(kind);
     clearInterval(this.checkTimer);
     this.removeAllListeners();
   }
@@ -425,11 +479,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     try {
       this.set(kind, { state: "starting", startedAt: null, lastError: null, stoppedFromAccount: null });
       if (isWorkerKind(kind)) {
-        const directory = workerStateDirectory(this.rootOf(kind), this.origin, this.workerLabel(kind));
         for (const until = Date.now() + EARLIER_RUN_RELEASE_MS; Date.now() < until; ) {
           let holder: number | null;
           try {
-            holder = await workerRunningIn(directory);
+            const state = await this.stateFolder(kind, this.workerLabel(kind));
+            holder = state && (await workerRunningIn(state.directory, state.runs));
           } catch {
             holder = null;
           }
@@ -470,7 +524,47 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   }
 
   private installedVersion(kind: LocalClientKind, name: string | null): string | null {
+    const place = this.placeOf(kind);
+    if (place) return place.version ?? null;
     return name ? installedVersionIn(this.prefix(kind), name) : null;
+  }
+
+  /** Where `kind` runs in WSL; null where it runs on this computer itself. */
+  private placeOf(kind: LocalClientKind): WslPlace | null {
+    const { chosen = null, known = {} } = settings().places[this.origin]?.[kind] ?? {};
+    return chosen === null ? null : { distribution: chosen, ...known[chosen] };
+  }
+
+  /** Keeps what the app found of `kind` in a distribution. */
+  private rememberPlace(kind: LocalClientKind, distribution: string, found: KnownPlace): void {
+    updateSettings((current) => {
+      const places = (current.places[this.origin] ??= {}), place = (places[kind] ??= { chosen: null, known: {} });
+      place.known[distribution] = found;
+    });
+  }
+
+  /** The worker connected: the app's folder in the distribution that it runs in, if it does, holds the projects from now on. */
+  private workerIsInPlace(): void {
+    const place = this.placeOf("worker");
+    if (place?.folder && !place.used) this.rememberPlace("worker", place.distribution, { ...this.knownPlace("worker", place.distribution), folder: place.folder, used: true });
+  }
+
+  /** What the app knows of `kind` in a distribution that it ran in. */
+  private knownPlace(kind: LocalClientKind, distribution: string): KnownPlace | undefined {
+    return settings().places[this.origin]?.[kind]?.known[distribution];
+  }
+
+  /** The state folder of the worker, or the remote, `label`; null for one in a WSL distribution that doesn't run now, where
+   * nothing else runs either. Reaching its files would start it. */
+  private async stateFolder(kind: WorkerKind, label: string): Promise<StateFolder | null> {
+    const place = this.placeOf(kind);
+    if (!place) return { directory: workerStateDirectory(this.rootOf(kind), this.origin, label) };
+    if (!place.folder) return null;
+    const distribution = (await runningWslDistributions()).find(({ name }) => name === place.distribution);
+    const root = distribution && wslPath(distribution.root, `${place.folder}/${kind}`);
+    if (!root) return null;
+    const bootId = wslBootId(distribution.root);
+    return { directory: workerStateDirectory(root, this.origin, label), runs: (lock) => wslLockRuns(distribution.root, bootId, lock) };
   }
 
   /** Updates what each idle client shows from what is installed for the server. */
@@ -488,7 +582,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   private letIn(kind: LocalClientKind): boolean {
     const given = settings().clientConsent[this.origin];
     const name = this.packageOf(kind, this.release?.value ?? null);
-    return !!given && ((name !== null && given.packages.includes(name)) || fs.existsSync(this.prefix(kind))) && (kind !== "worker" || workerFolderSettled(this.origin));
+    return !!given && ((name !== null && given.packages.includes(name)) || fs.existsSync(this.prefix(kind))) && (kind !== "worker" || !!this.placeOf(kind) || workerFolderSettled(this.origin));
   }
 
   /** Whether `kind` starts with the app: it is set to, and the person let it in here. */
@@ -527,8 +621,19 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     return !!entry.child || !!entry.adoptedPid || entry.launching;
   }
 
-  status(kind: LocalClientKind): LocalClientStatus {
+  /** Whether the client runs but can't start: its life vest tries again and again, and it shows as failed, without Stop. */
+  private failing(entry: ClientProcess): boolean {
+    return !!entry.child && entry.state === "failed" && !entry.launching;
+  }
+
+  /** Whether `kind` must be stopped before it can run somewhere else. */
+  private mustStop(kind: LocalClientKind): boolean {
     const entry = this.processes.get(kind)!;
+    return (this.active(entry) && !this.failing(entry)) || this.startingWhenFree.has(kind) || (isWorkerKind(kind) && !!this.held[kind]);
+  }
+
+  status(kind: LocalClientKind): LocalClientStatus {
+    const entry = this.processes.get(kind)!, place = this.placeOf(kind);
     // While the app doesn't run its worker, another process may hold the worker's state: the app shows that one.
     const held = isWorkerKind(kind) && !this.active(entry) ? this.held[kind] : null;
     // The app's own worker and remote are marked by their labels; the lists mark the account's other workers here besides.
@@ -543,14 +648,15 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
       // Of a worker that doesn't run, the label it starts with: a list shows its row all the same.
       label: held ? held.label : (entry.label ?? (isWorkerKind(kind) ? this.workerLabel(kind) : null)),
       startedAt: held ? null : entry.startedAt,
-      lastError: held && isWorkerKind(kind) ? heldReason(kind, held, this.waitingToStart.has(kind)) : entry.lastError,
+      lastError: held && isWorkerKind(kind) ? heldReason(kind, held, this.waitingToStart.has(kind)) : entry.again ? `${entry.lastError} ${kind === "connect" ? CONNECT_NAME : `The ${kind}`} starts again in ${entry.again.in}.` : entry.lastError,
       stoppedFromAccount: !held && entry.state === "stopped" ? entry.stoppedFromAccount : null,
       autoStart: this.autoStartOf(kind),
+      ...(IN_WSL.includes(kind) && (place || this.distributions.length) ? { place: { wsl: place?.distribution ?? null, choices: this.distributions } } : {}),
       ...(kind === "worker"
         ? {
             workspace: this.ownWorkspace(entry, held),
             startAtSignIn: this.startsAtSignIn(entry),
-            ...(CHOOSES_WORKER_FOLDER ? { folder: { path: workerFolder(this.origin), used: this.workerWasHere() } } : {}),
+            ...(place ? (place.folder ? { folder: { path: `${place.folder}/worker`, used: !!place.used } } : {}) : CHOOSES_WORKER_FOLDER ? { folder: { path: workerFolder(this.origin), used: this.workerWasHere() } } : {}),
           }
         : {}),
       ...(others ? { otherWorkersHere: others.map(({ label, wsl, workspace }) => ({ label, wsl, workspace })) } : {}),
@@ -570,7 +676,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   private ownWorkspace(entry: ClientProcess, held: HeldWorker | null): string | null {
     const label = held ? held.label : entry.state === "running" && this.active(entry) ? entry.label : null;
     if (!label) return null;
-    const directory = workerStateDirectory(this.rootOf("worker"), this.origin, label);
+    // In WSL, as the start or the last look at it found it.
+    const directory = this.placeOf("worker") ? this.workerInWsl : workerStateDirectory(this.rootOf("worker"), this.origin, label);
+    if (!directory) return null;
     const cached = this.ownWorkspaceRead;
     // A folder found is kept a moment; none is looked for again at once (it appears at the worker's first start).
     if (cached && cached.workspace && cached.directory === directory && Date.now() - cached.at < OWN_WORKSPACE_READ_MS) return cached.workspace;
@@ -583,7 +691,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
    * the folders the web app may show and open in an editor. */
   workspaces(): Array<{ root: string; wsl: string | null }> {
     const own = this.status("worker").workspace;
-    const found = [...(own ? [{ root: own, wsl: null }] : []), ...this.here.flatMap((worker) => (worker.workspace ? [{ root: worker.workspace, wsl: worker.wsl }] : []))];
+    const found = [...(own ? [{ root: own, wsl: this.placeOf("worker")?.distribution ?? null }] : []), ...this.here.flatMap((worker) => (worker.workspace ? [{ root: worker.workspace, wsl: worker.wsl }] : []))];
     return found.filter((item, index) => found.findIndex((other) => other.root === item.root) === index);
   }
 
@@ -612,14 +720,14 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
       if (!fromPerson) return this.status(kind);
       const release = await this.currentRelease(true);
       if (!release) throw new Error(`${origin} didn't say which client release to install.`);
-      if (kind === "worker") await this.settleWorkerFolder();
+      if (kind === "worker" && !this.placeOf(kind)) await this.settleWorkerFolder();
       this.allow(kind, release);
     }
     updateSettings((current) => {
       current.autoStart[origin] = { ...current.autoStart[origin], [kind]: autoStart };
     });
     // No longer set to start with the app: it doesn't start once an earlier run's copy stops either.
-    if (!autoStart) this.waitingToStart.delete(kind);
+    if (!autoStart) this.callOffStart(kind);
     this.emitStatuses();
     return this.status(kind);
   }
@@ -650,6 +758,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
 
   /** Whether the worker has its state in the folder it uses now, and with it the projects: it started there before. */
   private workerWasHere(label?: string): boolean {
+    const place = this.placeOf("worker");
+    if (place) return !!place.used;
     return fs.existsSync(workerStateDirectory(this.rootOf("worker"), this.origin, this.workerLabel("worker", label)));
   }
 
@@ -665,16 +775,18 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   /** Lets the person choose the folder where the worker keeps their projects, in the app's own dialog, while it doesn't
    * run. One that can't work is refused there with why, and they choose again. */
   async chooseWorkerFolder(): Promise<LocalClientStatus> {
-    if (!CHOOSES_WORKER_FOLDER) throw new Error("The worker's folder can't be chosen on this system.");
+    if (!CHOOSES_WORKER_FOLDER || this.placeOf("worker")) throw new Error("The worker's folder can't be chosen here.");
     const entry = this.processes.get("worker")!;
     const mustStop = () => {
-      if (this.active(entry) || this.startingWhenFree.has("worker") || this.held.worker) throw new Error("Stop the worker first.");
+      if (this.mustStop("worker")) throw new Error("Stop the worker first.");
     };
     mustStop();
     const before = workerFolder(this.origin);
     for (let start = await otherFolderFrom(before); ; ) {
       const chosen = await this.person.chooseFolder(start);
       if (chosen === null) return this.status("worker");
+      // One that keeps failing holds the folder that it fails in.
+      if (this.failing(entry)) await this.stop("worker");
       const folder = folderIn(chosen), problem = await folderProblem(this.origin, folder);
       if (!problem) {
         // It may have been started meanwhile, such as from the tray.
@@ -698,10 +810,62 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
         "Your projects go to the new folder",
         others
           ? `The worker copies them to ${now} when it starts. This server's projects in ${before} no longer synchronize. Copy what is only there, such as .env files.`
-          : `The worker copies them to ${now} when it starts. ${before} no longer synchronizes. Before you delete it, copy what is only there, such as .env files.`,
+          : `The worker copies them to ${now} when it starts. ${before} no longer synchronizes. Before you delete it, copy what is only there, such as .env files and files that chats saved for you.`,
       );
     }
     return this.status("worker");
+  }
+
+  /** Looks which WSL distributions the clients can run in here. */
+  private async lookForDistributions(): Promise<string[]> {
+    this.distributionsAt = Date.now();
+    const found = await wslDistributions();
+    if (found.join("\n") === this.distributions.join("\n")) return found;
+    this.distributions = found;
+    this.emitStatuses();
+    return found;
+  }
+
+  /** Has `kinds` run in the WSL distribution `wsl`, or in Windows itself (null), from their next start on. Only while they
+   * don't run. The worker copies the projects to its new place then: the app says what stays in the one before. */
+  async choosePlace(kinds: readonly LocalClientKind[], wsl: string | null): Promise<LocalClientStatus[]> {
+    if (!kinds.length || !kinds.every((kind) => IN_WSL.includes(kind))) throw new Error("That one runs in Windows only.");
+    const here = await this.lookForDistributions();
+    if (wsl !== null && !here.includes(wsl)) throw new Error(`${wsl} isn't in WSL on this computer.`);
+    const running = kinds.find((kind) => this.mustStop(kind));
+    if (running) throw new Error(`Stop ${running === "connect" ? CONNECT_NAME : `the ${running}`} first.`);
+    await Promise.all(kinds.filter((kind) => this.failing(this.processes.get(kind)!)).map((kind) => this.stop(kind)));
+    const before = this.placeOf("worker")?.distribution ?? null, gone = before !== null && here.length > 0 && !here.includes(before);
+    const left = kinds.includes("worker") && before !== wsl && !gone && this.workerWasHere() ? this.projectsPlace() : null;
+    updateSettings((current) => {
+      const places = (current.places[this.origin] ??= {});
+      for (const kind of kinds) {
+        const place = (places[kind] ??= { chosen: null, known: {} });
+        place.chosen = wsl;
+        // What was known of a distribution that somebody deleted.
+        if (here.length) for (const name of Object.keys(place.known)) if (!here.includes(name)) delete place.known[name];
+      }
+    });
+    if (kinds.includes("worker")) noteWorkerFolders();
+    // A start that failed may have done so for the place before.
+    for (const kind of kinds) {
+      this.callOffStart(kind);
+      Object.assign(this.processes.get(kind)!, { lastError: null, state: "stopped" });
+    }
+    this.refreshInstalled();
+    void this.checkThisComputer();
+    if (left)
+      await this.person.tell(
+        `Your projects go to ${wsl ?? "Windows"}`,
+        `The worker copies them there when it starts. ${left} no longer synchronizes. Before you delete it, copy what is only there, such as .env files and files that chats saved for you.`,
+      );
+    return kinds.map((kind) => this.status(kind));
+  }
+
+  /** Where the worker keeps the projects now, for a sentence. */
+  private projectsPlace(): string {
+    const place = this.placeOf("worker");
+    return place ? `${place.folder ?? "The app's folder"}/worker in ${place.distribution}` : workerFolder(this.origin);
   }
 
   /** Starts `kind`, which the person agreed to as they signed in, now (once `after` is there) and from then on with the
@@ -795,7 +959,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
       node: systemOrOwnNode,
       env: (node) => this.clientEnvironment(runtime, node),
       log,
-      ...(isWorkerKind(kind) ? { ptyHelper: path.join("node_modules", "@ricsam", "r5d-worker", "dist", "mjs", "runtime", "pty-host.mjs") } : {}),
+      ...(isWorkerKind(kind) ? { ptyHelper: path.join(...PTY_HELPER) } : {}),
     });
     for (const { name, version } of wanted) if (this.installedVersion(kind, name) !== version) throw new Error(`${name}@${version} didn't install.`);
   }
@@ -815,9 +979,12 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
    * it in (`allow`). Without that, one that they never started here stays as it is: a page can't install anything by
    * itself. */
   async start(kind: LocalClientKind, options: ClientStartOptions = {}, by: StartedBy = {}): Promise<LocalClientStatus> {
-    // The person's start answers now, and a start the app waited to make is no longer needed.
-    if (by.person) this.waitingToStart.delete(kind);
     const process_ = this.processes.get(kind);
+    // The person's start answers now, and a start the app waited to make is no longer needed.
+    if (by.person && process_) {
+      this.callOffStart(kind);
+      process_.shutDowns = 0;
+    }
     if (!process_) throw new Error("Unknown client.");
     if (this.disposed) return this.status(kind);
     if (!by.person && !this.letIn(kind)) {
@@ -864,7 +1031,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
    * asks when it shows them); what it finds follows as a "clients" event. A running browser whose label the server
    * hasn't told yet is looked up again. */
   statusesChecked(): LocalClientStatus[] {
-    if (!this.checking && Date.now() - this.checkedAt > 3_000) void this.checkThisComputer(true);
+    if (!this.checking && Date.now() - this.checkedAt > 3_000) {
+      void this.checkThisComputer(true);
+      if (Date.now() - this.distributionsAt > THIS_COMPUTER_CHECK_MS) void this.lookForDistributions();
+    }
     const browser = this.processes.get("browser")!;
     if (this.active(browser) && browser.state === "running" && !browser.label && Date.now() - this.browserLookupAt > BROWSER_LOOKUP_MS) void this.learnBrowserLabel();
     return this.statuses();
@@ -913,7 +1083,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   private async ownWorkerDirectory(kind: WorkerKind): Promise<string | null> {
     const own = this.ownWorkers.get(kind);
     if (!own) return null;
-    if (own.stoppedAt !== null && (Date.now() - own.stoppedAt > OWN_WORKER_GRACE_MS || (await workerRunningIn(own.directory)) === null)) {
+    if (own.stoppedAt !== null && (Date.now() - own.stoppedAt > OWN_WORKER_GRACE_MS || (await workerRunningIn(own.directory, own.runs)) === null)) {
       if (this.ownWorkers.get(kind) === own) this.ownWorkers.delete(kind);
       return null;
     }
@@ -988,9 +1158,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     const entry = this.processes.get(kind)!;
     if (entry.child || entry.adoptedPid) return null;
     const name = this.workerLabel(kind, label);
-    const directory = workerStateDirectory(this.rootOf(kind), this.origin, name);
-    if ((await this.ownWorkerDirectory(kind)) === directory) return null;
-    const pid = await workerRunningIn(directory);
+    const state = await this.stateFolder(kind, name);
+    if (kind === "worker") this.workerInWsl = this.placeOf(kind) ? (state?.directory ?? null) : null;
+    if (!state || (await this.ownWorkerDirectory(kind)) === state.directory) return null;
+    const pid = await workerRunningIn(state.directory, state.runs);
     return pid === null ? null : { label: name, pid };
   }
 
@@ -1065,9 +1236,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     process_.recent = [];
     this.set(kind, { state: "installing", lastError: null });
 
-    let bin: string;
-    let runtime: BunRuntime;
-    let node: NodeRuntime | null = null;
+    let installed: Installed;
     try {
       if (after) await after;
       // Called off while it waited.
@@ -1080,24 +1249,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
         log.info(message);
         process_.log.write(`${new Date().toISOString()} [otti-desktop] ${message}\n`);
       };
-      if (kind === "worker") await this.settleWorkerFolder(options.label);
+      const place = this.placeOf(kind);
+      if (kind === "worker" && !place) await this.settleWorkerFolder(options.label);
       if (release) this.allow(kind, release);
-      runtime = await ensureRuntime(progress);
-      // npm installs the verified packages; the worker's keeper opens terminals with Node.js, Octomerge Connect's agents need
-      // it, and on Windows the browser's launcher runs on it (`spawnClient`).
-      const nodeRuntime = await ensureNodeRuntime(progress);
-      node = kind === "browser" && process.platform !== "win32" ? null : nodeRuntime;
-      // The worker's repositories need Git for Windows, and its Git Bash runs the agents' commands.
-      if (kind === "worker" && process.platform === "win32") await ensureGit(progress);
-      if (release) {
-        // One install at a time: a fresh client folder each, swapped in once it installed.
-        const install = this.installing.then(() => this.install(kind, release, runtime, nodeRuntime));
-        this.installing = install.catch(() => undefined);
-        await install;
-      } else progress(`${origin} is out of reach: starting the installed ${installedBefore}.`);
+      else progress(`${origin} is out of reach: starting the installed ${installedBefore}.`);
       const name = this.packageOf(kind, release);
       if (!name) throw new Error(`This server offers no ${CONNECT_NAME}.`);
-      bin = this.binOf(kind, name);
+      installed = place ? await this.installInWsl(kind, name, place, release, progress) : await this.installHere(kind, name, release, progress);
       this.set(kind, { version: this.installedVersion(kind, name) });
     } catch (error) {
       if (process_.stopRequested) {
@@ -1126,19 +1284,127 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
       });
     const args = ["start", "--base-url", origin];
     let warning: string | null = null;
+    const { home } = installed;
     // The app's worker keeps its state in a root of its own, and so does its remote.
-    if (isWorkerKind(kind)) args.push(...(kind === "remote" ? ["--remote"] : []), "--root", this.rootOf(kind), "--label", label!);
+    if (isWorkerKind(kind)) args.push(...(kind === "remote" ? ["--remote"] : []), "--root", home ? home.folder(kind) : this.rootOf(kind), "--label", label!);
     // Without Git Bash a remote doesn't start by itself. Every Windows has PowerShell.
-    if (kind === "remote" && process.platform === "win32" && !hasGitBash()) {
+    if (kind === "remote" && process.platform === "win32" && !home && !hasGitBash()) {
       args.push("--shell", "powershell");
       warning = POWERSHELL_NOTE;
     }
-    if (kind === "connect") {
-      process_.folder = this.connectFolder();
-      if (process_.folder) args.push("--config-dir", process_.folder);
+    let state: StateFolder | null = null;
+    try {
+      if (kind === "connect") {
+        process_.folder = this.connectFolder(home);
+        if (process_.folder) args.push("--config-dir", process_.folder);
+      } else if (home && isWorkerKind(kind)) args.push("--config", await this.putSignIn(kind, home));
+      // What runs in this worker's state folder from now on is the app's own worker.
+      if (isWorkerKind(kind)) state = await this.stateFolder(kind, label!);
+      if (kind === "worker" && home) this.workerInWsl = state?.directory ?? null;
+    } catch (error) {
+      this.set(kind, { state: "failed", lastError: describeError(error) });
+      return this.status(kind);
     }
-    this.spawnClient(kind, bin, args, runtime, node, label, warning);
+    if (process_.stopRequested || this.disposed) {
+      this.set(kind, { state: "stopped" });
+      return this.status(kind);
+    }
+    this.spawnClient(kind, installed, args, label, warning, state);
     return this.status(kind);
+  }
+
+  /** One install at a time: a fresh client folder each, swapped in once it installed. */
+  private installNext(install: () => Promise<void>): Promise<void> {
+    const next = this.installing.then(install);
+    this.installing = next.catch(() => undefined);
+    return next;
+  }
+
+  /** Installs `kind`, whose front door is `name`, on this computer at the server's release (null: what is installed stays),
+   * with the Bun, Node.js and, on Windows, Git that it needs. */
+  private async installHere(kind: LocalClientKind, name: string, release: ClientRelease | null, progress: (message: string) => void): Promise<Installed> {
+    const runtime = await ensureRuntime(progress);
+    // npm installs the verified packages; the worker's keeper opens terminals with Node.js, Octomerge Connect's agents need
+    // it, and on Windows the browser's launcher runs on it.
+    const nodeRuntime = await ensureNodeRuntime(progress);
+    const node = kind === "browser" && process.platform !== "win32" ? null : nodeRuntime;
+    // The worker's repositories need Git for Windows, and its Git Bash runs the agents' commands.
+    if (kind === "worker" && process.platform === "win32") await ensureGit(progress);
+    if (release) await this.installNext(() => this.install(kind, release, runtime, nodeRuntime));
+    const bin = this.binOf(kind, name);
+    // Octomerge Connect is a Node program that starts copies of itself with its own executable: it runs on
+    // Node.js itself. The worker's and the browser's launchers start Bun, so the app's executable acting
+    // as Node runs them (client-host.cjs removes that setting before the launcher starts the client).
+    // On Windows all of them run as in a terminal instead: on Node.js, each in a console of its own, without
+    // a window, which gives it the Ctrl+C of its stop (client-console.ts). Bun runs that, and would read
+    // the `.env` files and the bunfig.toml of the home folder first: it gets an empty file for each.
+    const inConsole = node !== null && process.platform === "win32";
+    const onNode = kind === "connect" && node !== null;
+    return {
+      command: (args) =>
+        inConsole
+          ? [runtime.path, [`--env-file=${os.devNull}`, `--config=${os.devNull}`, this.unpackedPath("client-console.mjs"), node.node, bin, ...args]]
+          : onNode
+            ? [node.node, [bin, ...args]]
+            : [process.execPath, [this.unpackedPath("client-host.cjs"), bin, ...args]],
+      env: {
+        ...this.clientEnvironment(runtime, node),
+        ...(inConsole || onNode ? {} : { ELECTRON_RUN_AS_NODE: "1" }),
+        // The browser starts with the app, often at login: its Chrome opens when an agent first needs it. An earlier release
+        // of otti-browser doesn't know this and opens Chrome at once.
+        ...(kind === "browser" ? { OTTI_BROWSER_OPEN_WHEN_NEEDED: "1" } : {}),
+      },
+      takesStop: inConsole,
+      bin,
+      with: `Bun ${runtime.version}, ${runtime.source}${node ? `; Node.js ${node.version}, ${node.source}` : ""}`,
+      home: null,
+    };
+  }
+
+  /** Installs `kind`, whose front door is `name`, in the WSL distribution that the person chose for it, which starts for
+   * that, and keeps what a look at it takes a start for (`WslPlace`). */
+  private async installInWsl(kind: LocalClientKind, name: string, place: WslPlace, release: ClientRelease | null, progress: (message: string) => void): Promise<Installed> {
+    progress(`Starting ${place.distribution}…`);
+    const home = await WslHome.open(place.distribution);
+    // The worker's repositories need it. On Windows the app brings its own; here it is the distribution's to install.
+    if (kind === "worker" && !home.hasGit) throw new Error(`There is no Git in ${place.distribution}, which the worker needs. Install it there, on Ubuntu and Debian with "sudo apt install git", then start the worker again.`);
+    await home.ensurePrograms(progress);
+    const prefix = home.folder("programs", serverKey(this.origin), kind);
+    if (release)
+      await this.installNext(async () => {
+        const packages = this.offered(kind, release);
+        if (packages.every(({ name: wanted, version }) => home.installedVersion(prefix, wanted) === version)) return;
+        const processLog = this.processes.get(kind)!.log;
+        await home.install({
+          target: prefix,
+          registry: release.registry,
+          packages,
+          expected: release.integrity,
+          revision: release.revision,
+          log: (text) => processLog.write(text.endsWith("\n") ? text : `${text}\n`),
+          ...(isWorkerKind(kind) ? { ptyHelper: PTY_HELPER.join("/") } : {}),
+        });
+      });
+    const version = home.installedVersion(prefix, name);
+    if (!version) throw new Error(`${name} isn't installed in ${place.distribution}.`);
+    this.rememberPlace(kind, place.distribution, { ...this.knownPlace(kind, place.distribution), folder: home.folder(), version });
+    if (kind === "worker") noteWorkerFolders();
+    const bin = home.binOf(prefix, name);
+    // The worker reads the PATH of the person's terminal itself. Octomerge Connect looks there for the agents they use.
+    return { command: (args) => home.client(bin, args, { terminalPath: kind === "connect" }), env: wslEnvironment(), takesStop: true, bin, with: `in ${place.distribution}`, home };
+  }
+
+  /** Gives the clients in a WSL distribution the app's sign-in for the server, in a file of its own that only the person can
+   * read there: what they signed in to there themselves stays theirs. Answers its path. */
+  private signInFile(home: WslHome): string {
+    return home.folder("sign-in", `${serverKey(this.origin)}.json`);
+  }
+
+  private async putSignIn(kind: WorkerKind, home: WslHome): Promise<string> {
+    const file = this.signInFile(home);
+    this.rememberPlace(kind, home.distribution, { ...this.knownPlace(kind, home.distribution), folder: home.folder(), signIn: true });
+    await home.put(file, `${JSON.stringify({ baseUrl: this.origin, token: this.server.token() }, null, 2)}\n`);
+    return file;
   }
 
   /**
@@ -1148,12 +1414,20 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
    * with its agents in it: one Octomerge Connect runs per folder, and one that starts removes the agent versions its folder
    * no longer needs. A server whose sign-in is in the app's folder already keeps it.
    */
-  private connectFolder(): string | null {
-    const own = this.ownConnectFolder();
-    const shared = this.connectSignInIn(SHARED_CONNECT_FOLDER);
-    if (shared === "this") return null;
-    if (shared === "another" || this.connectSignInIn(own) === "this") return own;
-    return this.connectFoldersInUse().includes(null) ? own : null;
+  private connectFolder(home: WslHome | null): string | null {
+    const { shared, own, path: ownPath } = this.connectFolders(home);
+    const holds = this.connectSignInIn(shared);
+    if (holds === "this") return null;
+    if (holds === "another" || this.connectSignInIn(own) === "this") return ownPath;
+    return this.connectFoldersInUse().some((used) => used.wsl === (home?.distribution ?? null) && used.folder === null) ? ownPath : null;
+  }
+
+  /** The two folders of `connectFolder` as this computer reaches them, and the path of the app's own where Octomerge Connect
+   * runs. */
+  private connectFolders(home: WslHome | null): { shared: string; own: string; path: string } {
+    if (!home) return { shared: SHARED_CONNECT_FOLDER, own: this.ownConnectFolder(), path: this.ownConnectFolder() };
+    const own = home.folder("connect", serverKey(this.origin));
+    return { shared: home.windowsPath(home.inHome(".otti-connect")), own: home.windowsPath(own), path: own };
   }
 
   /** The folder of the app's own, for this server, of `connectFolder`. */
@@ -1172,6 +1446,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
    * now. */
   wantsConnectSignIn(): boolean {
     if (this.disposed || this.connectFolderInUse() !== undefined) return false;
+    // Asked before the page opens: a distribution isn't started for it. `saveConnectSignIn` looks there.
+    const place = this.placeOf("connect");
+    if (place) return !place.signIn;
     return this.connectSignInIn(SHARED_CONNECT_FOLDER) !== "this" && this.connectSignInIn(this.ownConnectFolder()) !== "this";
   }
 
@@ -1182,18 +1459,30 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
    * can't be kept, or when Octomerge Connect has a sign-in there by now. The approval was for running their coding agents
    * here, so Octomerge Connect starts.
    */
-  saveConnectSignIn(token: string): void {
-    if (!this.wantsConnectSignIn()) throw new Error(`${CONNECT_NAME} doesn't need it any more`);
-    const folder = this.ownConnectFolder();
-    fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-    const file = path.join(folder, CONNECT_SETTINGS);
-    const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    try {
-      fs.writeFileSync(temporary, `${JSON.stringify({ baseUrl: this.origin, token }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-      fs.renameSync(temporary, file);
-    } catch (error) {
-      fs.rmSync(temporary, { force: true });
-      throw error;
+  async saveConnectSignIn(token: string): Promise<void> {
+    const wanted = () => {
+      if (!this.wantsConnectSignIn()) throw new Error(`${CONNECT_NAME} doesn't need it any more`);
+    };
+    wanted();
+    const text = `${JSON.stringify({ baseUrl: this.origin, token }, null, 2)}\n`, place = this.placeOf("connect");
+    if (place) {
+      const home = await WslHome.open(place.distribution), { shared, own, path: folder } = this.connectFolders(home);
+      wanted();
+      if ([shared, own].some((there) => this.connectSignInIn(there) === "this")) throw new Error(`${CONNECT_NAME} is signed in there already`);
+      await home.put(`${folder}/${CONNECT_SETTINGS}`, text);
+      this.rememberPlace("connect", place.distribution, { ...this.knownPlace("connect", place.distribution), folder: home.folder(), signIn: true });
+    } else {
+      const folder = this.ownConnectFolder();
+      fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+      const file = path.join(folder, CONNECT_SETTINGS);
+      const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      try {
+        fs.writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+        fs.renameSync(temporary, file);
+      } catch (error) {
+        fs.rmSync(temporary, { force: true });
+        throw error;
+      }
     }
     this.agentsStart = this.startAgreed("connect");
   }
@@ -1205,25 +1494,49 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     void this.stop("connect");
   }
 
-  /** Forgets Octomerge Connect's sign-in in the app's own folder, once it stopped: the person signed out in the app.
-   * Answers its token, for the caller to revoke; null when there is none. */
-  endConnectSignIn(): string | null {
-    const folder = this.ownConnectFolder();
-    if (this.connectSignInIn(folder) !== "this") return null;
-    const { token } = readConnectSettings(folder);
-    fs.rmSync(path.join(folder, CONNECT_SETTINGS), { force: true });
-    return typeof token === "string" ? token : null;
+  /** Forgets Octomerge Connect's sign-in in the app's own folder once it stopped, and what the app keeps in WSL: the person
+   * signed out in the app. Answers Octomerge Connect's tokens, for the caller to revoke. */
+  async endSignIns(): Promise<string[]> {
+    const tokens: string[] = [];
+    const endConnect = async (home: WslHome | null) => {
+      const { own, path: folder } = this.connectFolders(home);
+      if (this.connectSignInIn(own) !== "this") return;
+      const { token } = readConnectSettings(own);
+      if (home) await home.remove(`${folder}/${CONNECT_SETTINGS}`);
+      else fs.rmSync(path.join(own, CONNECT_SETTINGS), { force: true });
+      if (typeof token === "string") tokens.push(token);
+    };
+    await endConnect(null);
+    for (const kind of IN_WSL)
+      for (const distribution of this.signInsInWsl(kind))
+        try {
+          const home = await WslHome.open(distribution);
+          if (kind === "connect") await endConnect(home);
+          else await home.remove(this.signInFile(home));
+          const { signIn: _ended, ...rest } = this.knownPlace(kind, distribution)!;
+          this.rememberPlace(kind, distribution, rest);
+        } catch (error) {
+          log.warn(`Can't forget the sign-in of the ${kind} in ${distribution}:`, describeError(error));
+          // It went with the distribution, when somebody deleted that.
+          if (!(await wslDistributions()).includes(distribution)) this.rememberPlace(kind, distribution, { ...this.knownPlace(kind, distribution)!, signIn: undefined });
+        }
+    return tokens;
+  }
+
+  /** The WSL distributions where the app keeps a sign-in for `kind`. */
+  private signInsInWsl(kind: LocalClientKind): string[] {
+    return Object.entries(settings().places[this.origin]?.[kind]?.known ?? {}).flatMap(([name, { signIn }]) => (signIn ? [name] : []));
   }
 
   /** Whether signing out in the app ends Octomerge Connect's sign-in too. */
   get ownsConnectSignIn(): boolean {
-    return this.connectSignInIn(this.ownConnectFolder()) === "this";
+    return this.connectSignInIn(this.ownConnectFolder()) === "this" || this.signInsInWsl("connect").length > 0;
   }
 
-  /** The folder the server's Octomerge Connect runs with (null: its own), or undefined while it doesn't run. */
-  connectFolderInUse(): string | null | undefined {
+  /** The folder the server's Octomerge Connect runs with (null: its own), and where; undefined while it doesn't run. */
+  connectFolderInUse(): ConnectFolder | undefined {
     const entry = this.processes.get("connect")!;
-    return entry.child || entry.adoptedPid ? entry.folder : undefined;
+    return entry.child || entry.adoptedPid ? { wsl: this.placeOf("connect")?.distribution ?? null, folder: entry.folder } : undefined;
   }
 
   /** A program of the app's that runs outside it, as the executable acting as Node or Bun reads it: a plain file, unpacked
@@ -1232,38 +1545,17 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     return appPath("dist", "main", name).replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
   }
 
-  private spawnClient(kind: LocalClientKind, bin: string, args: string[], runtime: BunRuntime, node: NodeRuntime | null, label: string | null, warning: string | null) {
+  private spawnClient(kind: LocalClientKind, installed: Installed, args: string[], label: string | null, warning: string | null, state: StateFolder | null) {
     const process_ = this.processes.get(kind)!;
-    // Octomerge Connect is a Node program that starts copies of itself with its own executable: it runs on
-    // Node.js itself. The worker's and the browser's launchers start Bun, so the app's executable acting
-    // as Node runs them (client-host.cjs removes that setting before the launcher starts the client).
-    // On Windows all of them run as in a terminal instead: on Node.js, each in a console of its own, without
-    // a window, which gives it the Ctrl+C of its stop (client-console.ts). Bun runs that, and would read
-    // the `.env` files and the bunfig.toml of the home folder first: it gets an empty file for each.
-    const inConsole = node !== null && process.platform === "win32";
-    const onNode = kind === "connect" && node !== null;
-    const [program, programArgs] = inConsole
-      ? [runtime.path, [`--env-file=${os.devNull}`, `--config=${os.devNull}`, this.unpackedPath("client-console.mjs"), node.node, bin, ...args]]
-      : onNode
-        ? [node.node, [bin, ...args]]
-        : [process.execPath, [this.unpackedPath("client-host.cjs"), bin, ...args]];
-    const env: NodeJS.ProcessEnv = {
-      ...this.clientEnvironment(runtime, node),
-      ...(inConsole || onNode ? {} : { ELECTRON_RUN_AS_NODE: "1" }),
-      // The browser starts with the app, often at login: its Chrome opens when an agent first needs it. An earlier release
-      // of otti-browser doesn't know this and opens Chrome at once.
-      ...(kind === "browser" ? { OTTI_BROWSER_OPEN_WHEN_NEEDED: "1" } : {}),
-    };
-    process_.log.write(
-      `\n${new Date().toISOString()} [otti-desktop] Starting ${path.basename(bin)} ${args.join(" ")} (Bun ${runtime.version}, ${runtime.source}${node ? `; Node.js ${node.version}, ${node.source}` : ""})\n`,
-    );
+    const [program, programArgs] = installed.command(args);
+    process_.log.write(`\n${new Date().toISOString()} [otti-desktop] Starting ${path.basename(installed.bin)} ${args.join(" ")} (${installed.with})\n`);
     let child: ChildProcess;
     try {
       child = spawn(program, programArgs, {
-        env,
+        env: installed.env,
         cwd: os.homedir(),
-        // A client's console on Windows takes its stop on stdin; no client reads anything else there.
-        stdio: [inConsole ? "pipe" : "ignore", "pipe", "pipe"],
+        // No client reads anything there itself.
+        stdio: [installed.takesStop ? "pipe" : "ignore", "pipe", "pipe"],
         // Its own process group, so a stop reaches the client and everything it started, as a terminal's Ctrl+C does.
         detached: process.platform !== "win32",
         windowsHide: true,
@@ -1276,16 +1568,17 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     // A stop written as it exits: it is gone already.
     child.stdin?.on("error", () => undefined);
     // It runs now: no start waits any more, and its exit never starts it again (`waitingToStart`).
-    this.waitingToStart.delete(kind);
+    this.callOffStart(kind);
     if (child.pid !== undefined) {
       const record: RunningRecord = { kind, server: this.origin, pid: child.pid, startedAt: new Date().toISOString(), label, ...(kind === "connect" ? { folder: process_.folder } : {}) };
       updateRecords((records) => [...records.filter((item) => item.kind !== kind || item.server !== record.server), record]);
-      // What runs in this worker's state folder from now on is the app's own worker.
-      if (isWorkerKind(kind) && label) this.ownWorkers.set(kind, { directory: workerStateDirectory(this.rootOf(kind), this.origin, label), stoppedAt: null });
+      if (isWorkerKind(kind) && state) this.ownWorkers.set(kind, { ...state, stoppedAt: null });
     }
     let external: string | null = null;
     let unavailable: string | null = null;
     let fromAccount: StoppedFromAccount | null = null;
+    // In WSL, whether the app's program there said that the client ended.
+    let endedInWsl = false;
     let partial = "";
     const onOutput = (chunk: Buffer) => {
       const text = chunk.toString("utf8");
@@ -1294,6 +1587,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
       partial = lines.pop() ?? "";
       for (const line of lines) {
         if (!line.trim()) continue;
+        if (installed.home && line === WSL_CLIENT_ENDED) {
+          endedInWsl = true;
+          continue;
+        }
         process_.recent.push(line);
         if (process_.recent.length > 20) process_.recent.shift();
         if (!external && EXTERNAL_PATTERNS.some((pattern) => pattern.test(line))) external = line.trim();
@@ -1307,6 +1604,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
         // What the client says decides its state: connected is running, a failed start is failed
         // (while its life vest tries again), and connecting again after that is running again.
         if (CONNECTED_PATTERNS[kind].some((pattern) => pattern.test(line))) {
+          if (kind === "worker") this.workerIsInPlace();
           if (process_.state !== "running" || process_.lastError !== warning) this.set(kind, { state: "running", lastError: warning });
           // The browser's label is the server's to tell: its rows are marked "this computer" by it.
           if (kind === "browser" && !process_.label) void this.learnBrowserLabel();
@@ -1341,8 +1639,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
         process_.log.write(`${new Date().toISOString()} [otti-desktop] The ${kind} exited (${error ? error.message : signal ? signal : `code ${code}`})\n`);
         this.ownWorkerStopped(kind, !!external);
         const last = failureWords(process_.recent);
+        const cutOff = installed.home && !endedInWsl && !error && !process_.stopRequested ? installed.home.distribution : null;
         // Stopped, failed, or shut down from its account's settings, which is no failure (client-exit.ts).
-        const end = clientEnd({ code, signal, error, stopRequested: process_.stopRequested, external, unavailable, fromAccount, last });
+        const end = cutOff
+          ? { state: "failed" as const, lastError: this.shutDownUnder(kind, cutOff), stoppedFromAccount: null }
+          : clientEnd({ code, signal, error, stopRequested: process_.stopRequested, external, unavailable, fromAccount, last });
         if (end.stoppedFromAccount) {
           log.info(`The ${kind} for ${this.origin} stopped: its settings ${end.stoppedFromAccount === "shutdown" ? "shut it down" : "removed it from the account"}. It stays stopped until it is started here.`);
           this.rememberStoppedFromAccount(kind, end.stoppedFromAccount);
@@ -1351,8 +1652,49 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
         resolve();
       };
       child.once("error", (error) => finish(null, null, error));
-      child.once("exit", (code, signal) => finish(code, signal));
+      if (installed.home) {
+        // Its last line, which may still be on its way, says whether it ended or was cut off.
+        child.once("close", (code, signal) => finish(code, signal));
+        child.once("exit", (code, signal) => setTimeout(() => finish(code, signal), 2_000));
+      } else child.once("exit", (code, signal) => finish(code, signal));
     });
+  }
+
+  /** The WSL distribution that `kind` ran in was shut down: starts it again later when it is set to start with the app. */
+  private shutDownUnder(kind: LocalClientKind, distribution: string): string {
+    const entry = this.processes.get(kind)!;
+    if (entry.startedAt && Date.now() - Date.parse(entry.startedAt) > SHUT_DOWN_AGAIN_MS.at(-1)!) entry.shutDowns = 0;
+    const starts = this.autoStartOf(kind);
+    if (starts) this.startAgainLater(kind);
+    log.info(`${distribution} was shut down, and the ${kind} for ${this.origin} with it.${entry.again ? ` It starts again in ${entry.again.in}.` : ""}`);
+    // Too often in a row: somebody wants it to stay so.
+    return starts && !entry.again ? `${distribution} was shut down again. ${kind === "connect" ? CONNECT_NAME : `The ${kind}`} stays stopped until you start it.` : `${distribution} was shut down.`;
+  }
+
+  /** Starts `kind` again after the next of `SHUT_DOWN_AGAIN_MS`, unless that is called off meanwhile. WSL may not answer yet
+   * then: it tries again, until it did so often enough. */
+  private startAgainLater(kind: LocalClientKind): void {
+    const entry = this.processes.get(kind)!, wait = SHUT_DOWN_AGAIN_MS[entry.shutDowns++];
+    if (wait === undefined) return;
+    const timer = setTimeout(async () => {
+      entry.again = null;
+      if (this.active(entry)) return;
+      this.waitingToStart.add(kind);
+      await this.startWhenFree(kind).catch(() => undefined);
+      if (this.disposed || entry.state !== "failed" || this.active(entry)) return;
+      this.startAgainLater(kind);
+      this.emitStatuses();
+    }, wait);
+    entry.again = { timer, in: wait < 60_000 ? `${wait / 1_000} seconds` : `${wait / 60_000} minutes` };
+  }
+
+  /** The app doesn't start `kind` by itself any more, neither once nothing else runs it (`waitingToStart`) nor after its WSL
+   * distribution was shut down. Answers whether it waited to. */
+  private callOffStart(kind: LocalClientKind): boolean {
+    const entry = this.processes.get(kind)!, { again } = entry;
+    clearTimeout(again?.timer);
+    entry.again = null;
+    return this.waitingToStart.delete(kind) || again !== null;
   }
 
   async stop(kind: LocalClientKind): Promise<LocalClientStatus> {
@@ -1360,7 +1702,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     if (!process_) throw new Error("Unknown client.");
     process_.stopRequested = true;
     // A start the app waited to make (`waitingToStart`) is called off too.
-    const waited = this.waitingToStart.delete(kind);
+    const waited = this.callOffStart(kind);
     const child = process_.child;
     if ((!child || child.pid === undefined) && process_.adoptedPid) return this.stopAdopted(kind, process_);
     if (!child || child.pid === undefined) {
@@ -1387,7 +1729,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
         stdin.write(kind === "connect" ? `stop ${CONNECT_AGAIN_MS}\n` : "stop\n");
         // A client that hangs ends by force. The browser's Chrome stays open then too: ending the console's program ends
         // the client's own processes, each with the one that started it, and Chrome was started apart from them.
-        process_.stopTimers.push(setTimeout(kind === "browser" ? () => child.kill() : endAll, STOP_GRACE_MS * 2));
+        // In WSL, the app's program there does that itself.
+        process_.stopTimers.push(setTimeout(kind === "browser" ? () => child.kill() : endAll, STOP_GRACE_MS * (this.placeOf(kind) ? 2.5 : 2)));
       }
     } else {
       const signalGroup = (signal: NodeJS.Signals) => {
@@ -1443,7 +1786,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   /** Stops every client the app started for the server (on quit, sign-out, or when the app no longer keeps it), and
    * calls off the starts it waited to make. */
   async stopAll(): Promise<void> {
-    this.waitingToStart.clear();
+    for (const kind of KINDS) this.callOffStart(kind);
     await Promise.all(KINDS.filter((kind) => this.processes.get(kind)!.child || this.processes.get(kind)!.adoptedPid).map((kind) => this.stop(kind)));
   }
 
