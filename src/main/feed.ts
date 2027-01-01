@@ -1,33 +1,26 @@
 import { EventEmitter } from "node:events";
 import { clientHeaders, describeError, requestJson, sleep } from "./http";
 import { log } from "./log";
+import { chatsThatNeedYou, listedSessions, needsYouOf, type ListedSession, type NeedsYou } from "./needs-you";
 
-/** A session that needs the person, as the tray's "Needs you" menu and notifications show it. */
-export interface NeedsYouSession {
-  id: string;
-  name: string;
-  asks: { kind: string; text: string } | null;
-}
+/** Families of the change feed whose changes can change what needs the person. */
+const NEEDS_FAMILIES = new Set(["sessions", "sessionArchives", "chatViews", "teamSessions", "projects", "branches"]);
+/** Those whose changes can mean something to tell of a chat (chat-notices.ts): what the chats do and ask, what their agents
+ * write the person while they work on, and what the person has to do in them. */
+const NOTICE_FAMILIES = new Set(["sessions", "agentMessages", "chatViews"]);
+// Waiting times are counted by `performance.now()`: the computer's clock may be set meanwhile, and one set back would stretch them.
 
-export interface NeedsYou {
-  count: number;
-  sessions: NeedsYouSession[];
-}
-
-/** Families of the change feed whose changes can change the session list's counts. */
-const LIST_FAMILIES = new Set(["sessions", "sessionArchives", "chatViews", "teamSessions", "projects", "branches"]);
-/** Those whose changes can mean something to tell of a chat beside what it asks (chat-notices.ts): what the chats do, and
- * what their agents write the person while they work on. */
-const NOTICE_FAMILIES = new Set(["sessions", "agentMessages"]);
-
-/** What a row of the chat list is called: its name, or what it is while it has none. */
-const rowName = (row: { name?: string | null; parentSessionId?: string | null }) => row.name || (row.parentSessionId ? "Untitled sub-agent" : "Untitled chat");
+/** However much changes, what needs the person is read again after this at the earliest. */
+const INTERVAL_MS = 3_000;
+/** When a server that didn't have the to-do list is asked for it again: it may have a newer version by then. */
+const NOT_THERE_MS = 60 * 60_000;
 
 type FeedEvents = {
   event: [type: string, data: unknown];
   connected: [connected: boolean];
   "needs-you": [needsYou: NeedsYou];
-  asked: [session: NeedsYouSession];
+  /** A session newly asks something, where the app finds that out itself. */
+  asked: [session: ListedSession];
   /** Something changed in the chats, or may have while the feed wasn't connected. */
   chats: [];
 };
@@ -48,21 +41,32 @@ export interface FeedServer {
   token(): string | null;
   /** The server refused the token: the app checks the sign-in again. */
   unauthorized(): void;
+  /** Whether the app finds out itself what agents newly ask: the person wants to hear of it, and the server doesn't tell it
+   * (chat-notices.ts). Null until the server said whether it does. */
+  findsAsks(): boolean | null;
 }
 
 /**
  * A server's change feed (`GET /api/events/user?legacy=0`, server-sent events), one connection
  * held by the main process with the sign-in's token, for what works while the window is closed or
- * shows another server: when the chat list may have changed, the counts are read again for the
- * badge, the tray and notifications. (The web app in the window follows its own feed.)
+ * shows another server: when what needs the person may have changed, it is read again for the badge
+ * and the tray, and what happened in the chats for notifications. (The web app in the window follows
+ * its own feed.)
  */
 export class ChangeFeed extends EventEmitter<FeedEvents> {
   private abort: AbortController | null = null;
   private connected = false;
-  private listTimer: NodeJS.Timeout | null = null;
-  private knownAsks = new Set<string>();
-  private seeded = false;
-  private current: NeedsYou = { count: 0, sessions: [] };
+  private current: NeedsYou = { count: 0, chats: [] };
+  private readTimer: NodeJS.Timeout | null = null;
+  private readAt = -Infinity;
+  /** The connection for which `current` is read now, and whether something changed meanwhile. */
+  private reading: AbortController | null = null;
+  private readAgain = false;
+  /** Whether the last reading succeeded. */
+  private upToDate = false;
+  private noTodosUntil = 0;
+  /** What each session asked when the app last saw it in the chat list; null until its first look, which only learns that. */
+  private knownAsks: Map<string, string> | null = null;
   private helloDigest: string | null = null;
   private helloNotices: string | null = null;
   /** Whether the current stream sent its first state. */
@@ -83,8 +87,9 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
   /** (Re)connects with the server's sign-in. */
   restart(): void {
     this.stop();
-    this.knownAsks.clear();
-    this.seeded = false;
+    this.knownAsks = null;
+    this.upToDate = false;
+    this.readAt = -Infinity;
     this.helloDigest = null;
     this.helloNotices = null;
     const abort = new AbortController();
@@ -96,13 +101,13 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
   stop(clear = false): void {
     this.abort?.abort();
     this.abort = null;
-    if (this.listTimer) clearTimeout(this.listTimer);
-    this.listTimer = null;
+    if (this.readTimer) clearTimeout(this.readTimer);
+    this.readTimer = null;
     this.setConnected(false);
     if (clear) {
-      this.knownAsks.clear();
-      this.seeded = false;
-      this.publish({ count: 0, sessions: [] });
+      this.knownAsks = null;
+      this.upToDate = false;
+      this.publish({ count: 0, chats: [] });
     }
   }
 
@@ -119,7 +124,7 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
       const token = this.server.token();
       if (!token) {
         this.setConnected(false);
-        this.publish({ count: 0, sessions: [] });
+        this.publish({ count: 0, chats: [] });
         return; // Restarted when a sign-in arrives.
       }
       let retryMs = 1_000;
@@ -147,11 +152,11 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
           await response.body.cancel().catch(() => undefined);
           throw new Error(`the change feed answered ${response.headers.get("content-type") || "something"} instead of an event stream`);
         }
-        const openedAt = Date.now();
+        const openedAt = performance.now();
         this.helloSeen = false;
         retryMs = await this.read(response.body, streamSignal, () => stream.abort());
         // A stream that ended on its own after its first state, and not at once, is the server's bounded stream.
-        endedCleanly = !stream.signal.aborted && this.helloSeen && Date.now() - openedAt > 3_000;
+        endedCleanly = !stream.signal.aborted && this.helloSeen && performance.now() - openedAt > 3_000;
         if (endedCleanly) backoffMs = 1_000;
       } catch (error) {
         if (signal.aborted) return;
@@ -227,73 +232,107 @@ export class ChangeFeed extends EventEmitter<FeedEvents> {
       this.helloSeen = true;
       this.setConnected(true);
       // Every stream starts with the whole state, a few times a minute: only what changed in it is read again.
-      const entries = event?.entries ?? [], digest = digestOf(entries, LIST_FAMILIES), notices = digestOf(entries, NOTICE_FAMILIES);
-      if (digest !== this.helloDigest || !this.seeded) this.scheduleListRefresh(0);
+      const entries = event?.entries ?? [], digest = digestOf(entries, NEEDS_FAMILIES), notices = digestOf(entries, NOTICE_FAMILIES);
+      if (digest !== this.helloDigest || !this.upToDate) this.readIn(0);
       if (notices !== this.helloNotices) this.emit("chats");
       this.helloDigest = digest;
       this.helloNotices = notices;
     } else if (type === "invalidate" || event?.type === "invalidate") {
       const changed = (families: ReadonlySet<string>) => event?.changes?.some((change) => change?.family && families.has(change.family)) ?? false;
-      if (changed(LIST_FAMILIES)) this.scheduleListRefresh(400);
+      if (changed(NEEDS_FAMILIES)) this.readIn(400);
       if (changed(NOTICE_FAMILIES)) this.emit("chats");
     }
   }
 
-  private scheduleListRefresh(delayMs: number) {
-    if (this.listTimer) return;
-    this.listTimer = setTimeout(() => {
-      this.listTimer = null;
-      void this.refreshList();
-    }, delayMs);
+  private readIn(delayMs: number) {
+    if (this.readTimer) return;
+    this.readTimer = setTimeout(
+      () => {
+        this.readTimer = null;
+        void this.readNeeds();
+      },
+      Math.max(delayMs, this.readAt + INTERVAL_MS - performance.now()),
+    );
   }
 
-  /** Reads the list's counts and its first conversations (`GET /api/chats/list`, grouped by status:
-   * the first bucket is what needs the person). */
-  async refreshList(): Promise<void> {
-    const origin = this.server.origin;
-    const token = this.server.token();
+  /** Reads what needs the person, one reading at a time: what changes during one is read after it. */
+  private async readNeeds(): Promise<void> {
     const live = this.abort;
-    if (!token || !live) return;
+    if (!live) return;
+    if (this.reading === live) {
+      this.readAgain = true;
+      return;
+    }
+    this.reading = live;
+    this.readAt = performance.now();
+    this.readAgain = false;
+    await this.refresh(live);
+    if (this.reading !== live) return;
+    this.reading = null;
+    if (this.readAgain && this.abort === live) this.readIn(400);
+  }
+
+  /** What there is to do (`GET /api/todos`). The chat list is read beside it where the app finds out itself what agents newly
+   * ask, and instead of it on a server that has no to-do list. */
+  private async refresh(live: AbortController): Promise<void> {
+    const token = this.server.token();
+    if (!token) return;
     try {
-      const result = await requestJson(`${origin}/api/chats/list?open=*:0&limit=10&statusFirst=true`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 20_000 });
-      // Stopped meanwhile (signed out, or the server removed): its answer changes nothing.
+      const todos = await this.todoList(token);
+      const findsAsks = this.server.findsAsks();
+      const list = !todos || findsAsks !== false ? await this.chatList(token) : null;
+      // Stopped meanwhile (signed out, or the server removed): the answers change nothing.
       if (this.abort !== live) return;
-      if (!result.ok || !result.body || typeof result.body !== "object") return;
-      const body = result.body as {
-        counts?: { needsYou?: number };
-        roots?: string[];
-        sessions?: Array<{ id?: string; name?: string | null; parentSessionId?: string | null; asks?: { kind?: string; text?: string } | null }>;
-      };
-      const count = typeof body.counts?.needsYou === "number" ? body.counts.needsYou : 0;
-      const rows = new Map((body.sessions ?? []).filter((row) => typeof row?.id === "string").map((row) => [row.id as string, row]));
-      const sessions: NeedsYouSession[] = [];
-      for (const id of (body.roots ?? []).slice(0, Math.min(10, count))) {
-        const row = rows.get(id);
-        if (!row) continue;
-        sessions.push({
-          id,
-          name: rowName(row),
-          asks: row.asks && typeof row.asks.text === "string" ? { kind: String(row.asks.kind ?? "question"), text: row.asks.text } : null,
-        });
-      }
-      // A question that is new since the last read: notify (the first read only learns what's open).
-      const asking = [...rows.values()].filter((row) => row.asks && typeof row.asks.text === "string" && typeof row.id === "string");
-      const keys = new Set(asking.map((row) => `${row.id}\u0000${row.asks!.kind}\u0000${row.asks!.text}`));
-      if (this.seeded)
-        for (const row of asking) {
-          const key = `${row.id}\u0000${row.asks!.kind}\u0000${row.asks!.text}`;
-          if (!this.knownAsks.has(key)) this.emit("asked", { id: row.id as string, name: rowName(row), asks: { kind: String(row.asks!.kind), text: row.asks!.text! } });
-        }
-      this.knownAsks = keys;
-      this.seeded = true;
-      this.publish({ count, sessions });
+      if (list && findsAsks !== false) this.learnAsks(listedSessions(list), findsAsks === true);
+      else this.knownAsks = null;
+      this.upToDate = true;
+      this.publish(todos ?? chatsThatNeedYou(list));
     } catch (error) {
-      log.warn(`Can't read the session list of ${origin}:`, describeError(error));
+      if (this.abort !== live) return;
+      // Read again with the next stream, also when nothing changes until then.
+      this.upToDate = false;
+      log.warn(`Can't read what needs you on ${this.server.origin}:`, describeError(error));
+    }
+  }
+
+  private async get(path: string, token: string) {
+    return await requestJson(`${this.server.origin}${path}`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 20_000 });
+  }
+
+  /** The server's to-do list, its words without their Markdown; null where it has none. */
+  private async todoList(token: string): Promise<NeedsYou | null> {
+    if (performance.now() < this.noTodosUntil) return null;
+    const result = await this.get("/api/todos?plain=true", token);
+    if (result.ok) return needsYouOf(result.body);
+    if (result.status !== 404) throw new Error(`the to-do list answered ${result.status}`);
+    this.noTodosUntil = performance.now() + NOT_THERE_MS;
+    log.info(`${this.server.origin} has no to-do list: the app lists the chats that need you there.`);
+    return null;
+  }
+
+  /** The chat list's first conversations, those that need the person before the others. */
+  private async chatList(token: string): Promise<unknown> {
+    const result = await this.get("/api/chats/list?open=*:0&limit=10&statusFirst=true", token);
+    if (!result.ok) throw new Error(`the chat list answered ${result.status}`);
+    return result.body;
+  }
+
+  /** Learns what the listed sessions ask, and tells what they didn't when the app last saw them. One that isn't listed keeps
+   * what it asked: its chat leaves the first conversations, and comes back with it. */
+  private learnAsks(sessions: readonly ListedSession[], tell: boolean) {
+    const known = this.knownAsks ?? new Map<string, string>();
+    tell &&= this.knownAsks !== null;
+    this.knownAsks = known;
+    for (const session of sessions) {
+      const asks = session.asks && `${session.asks.kind}\u0000${session.asks.text}`;
+      if (tell && asks && known.get(session.id) !== asks) this.emit("asked", session);
+      if (asks) known.set(session.id, asks);
+      else known.delete(session.id);
     }
   }
 
   private publish(next: NeedsYou) {
-    const same = next.count === this.current.count && JSON.stringify(next.sessions) === JSON.stringify(this.current.sessions);
+    const same = next.count === this.current.count && JSON.stringify(next.chats) === JSON.stringify(this.current.chats);
     this.current = next;
     if (!same) this.emit("needs-you", next);
   }

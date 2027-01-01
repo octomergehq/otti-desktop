@@ -3,7 +3,7 @@ import { app, Menu, nativeImage, Tray, type MenuItemConstructorOptions, type Nat
 import { APP_NAME } from "../shared/app-name";
 import type { LocalClientKind, LocalClientStatus } from "../shared/bridge";
 import { appPath } from "./build-info";
-import type { NeedsYou } from "./feed";
+import { needsYouItem, type NeedsYou } from "./needs-you";
 import { hostOf, serverLabel, serverMenuItems, type ServerChoice, type ServerMenuActions } from "./server-menu";
 
 /** Where the app's icon stays while its window is closed, as people on this system call it. */
@@ -14,8 +14,9 @@ export interface TrayActions extends ServerMenuActions {
   stopClient(origin: string, kind: LocalClientKind): void;
   /** Opens the page of the server's web app with this computer's clients. */
   showThisComputer(origin: string): void;
-  /** Opens a chat of the server (showing that server first when the window shows another). */
-  openSession(origin: string, sessionId: string): void;
+  /** Opens a chat of the server (showing that server first when the window shows another), at what there is to do in it when
+   * `todoId` names it. */
+  openSession(origin: string, sessionId: string, todoId?: string): void;
   newChat(): void;
   showWindow(): void;
   openServerInBrowser(): void;
@@ -150,15 +151,12 @@ export class AppTray {
     ];
   }
 
-  /** What needs the person at the server: its chats open there, showing that server first. */
+  /** What needs the person at the server: what they select opens there, showing that server first. */
   private needsYouItem(server: TrayServer | null): MenuItemConstructorOptions {
-    const needsYou = server?.needsYou ?? { count: 0, sessions: [] };
-    if (!server || needsYou.count === 0) return { label: "Needs you (0)", enabled: false };
-    const sessions: MenuItemConstructorOptions[] = needsYou.sessions.slice(0, 10).map((session) => ({
-      label: `${session.name.slice(0, 60)}${session.asks ? ` — ${session.asks.text.slice(0, 50)}` : ""}`,
-      click: () => this.actions.openSession(server.origin, session.id),
-    }));
-    return { label: `Needs you (${needsYou.count})`, submenu: sessions.length ? sessions : [{ label: "Open the app to see them", click: () => this.actions.switchServer(server.origin) }] };
+    return needsYouItem(server?.needsYou ?? { count: 0, chats: [] }, {
+      open: (sessionId, todoId) => server && this.actions.openSession(server.origin, sessionId, todoId),
+      showApp: () => server && this.actions.switchServer(server.origin),
+    });
   }
 
   /** Another server the app keeps: Show switches the window to it; its clients and what needs the person there. */

@@ -61,7 +61,8 @@
  *   enough, and without it a page can't start one that they never started here. `signIn` takes what they chose beside its
  *   button (`SignInOptions`, capability "start-at-sign-in"), and the app itself then starts that, and the coding agents
  *   they authorized along with it: `startTogether` is gone. On Windows the person can choose the folder of the worker
- *   (capability "worker-folder": `LocalClientStatus.folder`, `chooseWorkerFolder`).
+ *   (capability "worker-folder": `LocalClientStatus.folder`, `chooseWorkerFolder`). A "navigate" event may name something
+ *   that the person has to do in the chat, to show unfolded.
  *
  * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
  * app, the shell page). Change it only together.
@@ -427,7 +428,7 @@ export type DesktopEvent =
   | { type: "macos-vms"; macosVms: MacosVms }
   | { type: "keep-awake"; keepAwake: KeepAwake }
   /** The tray, a notification, the app menu or a deep link asks the UI to show something. */
-  | { type: "navigate"; to: { view: "session"; sessionId: string; notificationId?: string } | { view: "new-chat" } | { view: "settings"; section?: "about" } | { view: "home" } }
+  | { type: "navigate"; to: { view: "session"; sessionId: string; notificationId?: string; todoId?: string } | { view: "new-chat" } | { view: "settings"; section?: "about" } | { view: "home" } }
   /** An item of the app menu or tray menu that the UI handles. */
   | { type: "command"; command: "new-chat" | "find" | "settings" | "reload-data" };
 

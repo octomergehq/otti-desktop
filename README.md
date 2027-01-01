@@ -11,14 +11,14 @@ everything going.
   **Start** and **Stop**, **Start browser on this computer** in the browser menu, **Open in VS
   Code**, **Reveal in Finder** and **Copy path** in a branch's menu, and Settings → **This
   computer**.
-- **A tray icon** with the count of chats that need you, a menu of them, and the status of your
-  worker, browser and, once you use one, remote, with Start and Stop.
+- **A tray icon** with the count of what needs you, a menu that lists it under its chats' names, and
+  the status of your worker, browser and, once you use one, remote, with Start and Stop.
 - **Several servers:** sign in to more than one, such as octomerge.dev and your own installation,
   and switch between them in the **Server** menu; each stays active while the window shows another
   ([Several servers at once](#several-servers-at-once)).
-- **Notifications** when an agent asks you something or writes to you, a task finishes or a chat
-  stops, even while the window is closed. Clicking one shows its chat, on the server it came from
-  ([Notifications and links](#notifications-and-links)).
+- **Notifications** when an agent asks you something, leaves you a to-do or writes to you, a task
+  finishes or a chat stops, even while the window is closed. Clicking one shows its chat, on the
+  server it came from ([Notifications and links](#notifications-and-links)).
 - **This computer's clients:** the app installs and runs the worker and the browser client
   (`otti-worker` and `otti-browser`) for the servers you are signed in to, and keeps them updating
   themselves. On macOS and Linux it can run a remote as well ([A remote beside the
@@ -109,10 +109,10 @@ in the app menu (File on Windows and Linux) and in the tray's menu, lists them w
 each, the one the window shows checked: choose another to show it. The servers you are signed in to
 stay active while the window shows another one:
 
-- their notifications go on, and the chats that need you there count in the badge;
+- their notifications go on, and what needs you there counts in the badge;
 - the worker, browser and Octomerge Connect the app started for each keep running;
 - the tray's menu has a submenu for each other server: **Show** it, its worker and browser with
-  Start and Stop, and the chats that need you there.
+  Start and Stop, and what needs you there.
 
 With several servers, notifications and the window's title name the server; a notification opens its
 chat on its server ([Notifications and links](#notifications-and-links)). **Server → Remove Server**
@@ -137,13 +137,16 @@ code is revoked; an API key is only forgotten on this computer, since you may us
 While its window isn't in front, the app notifies you when:
 
 - an agent asks you something;
+- an agent left you something to do half a minute ago, and you haven't done it yet;
+- something you snoozed is back;
 - an agent sends you a notification;
 - a task finishes and you haven't looked at its chat for half a minute;
 - a chat stops unexpectedly.
 
-**This computer** in Settings → Notifications has a switch for each, and one for all of them. A chat
-that you mute in its menu notifies you of nothing. A server older than the app has it notify you only
-of what agents ask. The app also notifies you when a new version of it is ready.
+**This computer** in Settings → Notifications has a switch for each kind, and one for all of them:
+**When an agent asks me something** is for to-dos too. A chat that you mute in its menu notifies you of
+nothing. A server older than the app may have it notify you of less. The app also notifies you when a
+new version of it is ready.
 
 Clicking a chat's notification shows its server in the window and opens the chat, from the banner and
 from the system's notification center:

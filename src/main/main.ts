@@ -25,10 +25,10 @@ import { APP_SCHEME, appPath, appUserModelId, appVersion, BUILD, isDevelopment, 
 import { ChatNotices, type ChatNotice, type ChatNoticeKind } from "./chat-notices";
 import { ComputerAwake } from "./computer-awake";
 import { dialogOpen, showMessageBox, showOpenDialog } from "./dialogs";
-import { ChangeFeed, type NeedsYouSession } from "./feed";
+import { ChangeFeed } from "./feed";
 import { describeError, normalizeServerOrigin } from "./http";
 import { computerFolder, readAwakeSince } from "./keep-awake";
-import { ABOUT_LINK, parseAppLink, sessionLink, SHOW_LINK } from "./links";
+import { ABOUT_LINK, parseAppLink, sessionLink, SHOW_LINK, type SessionPlace } from "./links";
 import { chooseEditorApplication, editorSettings, openFolderInEditor, revealPath } from "./local-folders";
 import { log } from "./log";
 import { MacosVmSetup } from "./macos-vm";
@@ -71,7 +71,12 @@ const CAPABILITIES: DesktopCapability[] = [
 ];
 const CLIENT_KINDS = new Set<LocalClientKind>([...WORKER_KINDS, "browser", "connect"]);
 /** The switch of each kind of notice that a server tells of (chat-notices.ts). */
-const NOTICE_SWITCHES = { message: "messages", finished: "finished", attention: "attention" } as const satisfies Record<ChatNoticeKind, keyof ChatNotificationSettings>;
+const NOTICE_SWITCHES = { question: "questions", message: "messages", finished: "finished", attention: "attention", todo: "questions" } as const satisfies Record<
+  ChatNoticeKind,
+  keyof ChatNotificationSettings
+>;
+/** What a notification says before a notice's text. The rest say what they are themselves. */
+const NOTICE_WORDS: Partial<Record<ChatNoticeKind, string>> = { question: "Asks: ", finished: "Finished: ", attention: "Stopped: " };
 
 registerAppScheme();
 
@@ -168,7 +173,7 @@ async function main() {
     startClient: (origin, kind) => void runtimes.get(origin)?.supervisor.start(kind, {}, { person: true }),
     stopClient: (origin, kind) => void runtimes.get(origin)?.supervisor.stop(kind),
     showThisComputer: (origin) => void showServer(origin).then(() => navigate({ view: "settings" })),
-    openSession: (origin, sessionId) => void openSession(origin, sessionId),
+    openSession: (origin, sessionId, todoId) => void openSession(origin, sessionId, { todoId }),
     newChat: () => navigate({ view: "new-chat" }),
     showWindow: () => mainWindow.show(),
     openServerInBrowser: () => {
@@ -298,7 +303,7 @@ async function main() {
             .map((other) => other.supervisor.connectFolderInUse())
             .filter((folder): folder is string | null => folder !== undefined),
       ),
-      feed: new ChangeFeed({ origin, token: () => account.token(origin), unauthorized: () => checkSignInSoon(origin) }),
+      feed: new ChangeFeed({ origin, token: () => account.token(origin), unauthorized: () => checkSignInSoon(origin), findsAsks: () => findsAsks(runtime) }),
       notices: new ChatNotices({ origin, token: () => account.token(origin), kinds: noticesWanted, tell: (notice) => notifyNotice(origin, notice) }),
     };
     runtime.supervisor.on("clients", (clients) => {
@@ -310,7 +315,7 @@ async function main() {
       updateBadge();
       renderTray();
     });
-    runtime.feed.on("asked", (asked) => notifyAsked(origin, asked));
+    runtime.feed.on("asked", ({ id, name, asks }) => asks && notifyChat(origin, { id, name }, `Asks: ${asks.text}`));
     runtime.feed.on("chats", () => runtime.notices.changed());
     runtimes.set(origin, runtime);
     return runtime;
@@ -399,9 +404,9 @@ async function main() {
   }
 
   /** Opens a chat of `origin`, showing that server first when the window shows another. */
-  async function openSession(origin: string, sessionId: string, notificationId?: string): Promise<void> {
+  async function openSession(origin: string, sessionId: string, { notificationId, todoId }: SessionPlace = {}): Promise<void> {
     if (origin !== account.server) await showServer(origin);
-    navigate({ view: "session", sessionId, ...(notificationId ? { notificationId } : {}) });
+    navigate({ view: "session", sessionId, ...(notificationId ? { notificationId } : {}), ...(todoId ? { todoId } : {}) });
   }
 
   /** Remove Server: after the person agrees, the app stops keeping `origin`. Its clients and notifications stop, and
@@ -517,16 +522,9 @@ async function main() {
     setBadge(count);
   }
 
-  /** A chat newly asks the person something. */
-  function notifyAsked(origin: string, asked: NeedsYouSession): void {
-    const { enabled, questions } = settings().chatNotifications;
-    if (enabled && questions) notifyChat(origin, asked, asked.asks ? `Asks: ${asked.asks.text}` : "Needs you");
-  }
-
-  /** What else happened in a chat that the person wants to hear of: an agent's message, in its own words, a finished task
-   * or a chat that stopped. */
-  function notifyNotice(origin: string, { kind, sessionId, title, body, notificationId }: ChatNotice): void {
-    notifyChat(origin, { id: sessionId, name: title }, kind === "finished" ? `Finished: ${body}` : kind === "attention" ? `Stopped: ${body}` : body, notificationId);
+  /** What a server says happened in a chat. A finished task that left something to do says that first, in the words of a to-do. */
+  function notifyNotice(origin: string, { kind, sessionId, title, body, notificationId, todoId }: ChatNotice): void {
+    notifyChat(origin, { id: sessionId, name: title }, `${todoId ? "" : (NOTICE_WORDS[kind] ?? "")}${body}`, { notificationId, todoId });
   }
 
   /** The kinds of those that the person wants, which the app asks each server for (chat-notices.ts). */
@@ -535,13 +533,20 @@ async function main() {
     return switches.enabled ? (Object.keys(NOTICE_SWITCHES) as ChatNoticeKind[]).filter((kind) => switches[NOTICE_SWITCHES[kind]]) : [];
   }
 
+  /** Whether the app finds out itself what agents ask there: null until the server said whether it tells of it. */
+  function findsAsks({ notices }: ServerRuntime): boolean | null {
+    if (!noticesWanted().includes("question")) return false;
+    const tells = notices.tells("question");
+    return tells === null ? null : !tells;
+  }
+
   /** A notification from a chat, in the place of the chat's one before. It names the server while the app keeps several,
-   * and a click shows that server and the chat (its link names both), an agent's message in full. */
-  function notifyChat(origin: string, chat: { id: string; name: string }, text: string, notificationId?: string | null): void {
+   * and a click shows that server and the chat (its link names both), an agent's message in full and a to-do unfolded. */
+  function notifyChat(origin: string, chat: { id: string; name: string }, text: string, at: SessionPlace = {}): void {
     // The window shows that server's chats and has the focus: the person sees it there.
     if (origin === account.server && mainWindow.isShown() && mainWindow.window?.isFocused()) return;
     const where = activeOrigins().length > 1 ? `${hostOf(origin)} · ` : "";
-    notifications.show({ title: chat.name, body: `${where}${text}`, tag: `chat:${origin}:${chat.id}`, click: { link: sessionLink(chat.id, origin, notificationId) } });
+    notifications.show({ title: chat.name, body: `${where}${text}`, tag: `chat:${origin}:${chat.id}`, click: { link: sessionLink(chat.id, origin, at) } });
   }
 
   /** A server refused a sign-in the app sent: it is checked again in a moment. */
@@ -628,7 +633,7 @@ async function main() {
           return;
         }
         log.info(`Opening a chat on ${hostOf(origin)} (a link from ${source}).`);
-        await openSession(origin, link.sessionId, link.notificationId);
+        await openSession(origin, link.sessionId, link);
         return;
       }
       case "new-chat":
