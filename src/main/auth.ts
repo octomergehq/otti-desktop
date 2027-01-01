@@ -54,6 +54,11 @@ type AuthStatus = {
   user: { id: string; email: string; name: string | null; handle?: string | null; image?: string | null };
 };
 
+/** How long the server lets a sign-in be decided, counted here from when it started it: one with a code, and one whose
+ * answer the browser brings here, longer, since the person may have to sign up first. It also names the end, but by its own
+ * clock, and this computer's may be minutes or hours away from that. It answers itself that a sign-in has expired. */
+const SIGN_IN_LASTS_MS = { code: 10 * 60_000, page: 30 * 60_000 };
+
 type DeviceStart = { requestId: string; deviceCode: string; userCode: string; verificationUri: string; verificationUriComplete: string; expiresAt: string; intervalMs: number };
 type DevicePoll =
   | { status: "pending"; expiresAt: string; intervalMs: number }
@@ -564,28 +569,30 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
   }
 
   /** What the person decided about a sign-in; null once it ran out, or `signal` stopped it. */
-  private async decided(origin: string, { app, connect, page, expiresAt, callback }: StartedSignIn, signal: AbortSignal): Promise<Exclude<DevicePoll, { status: "pending" }> | null> {
-    const endsAtMs = new Date(expiresAt).getTime();
-    if (!callback) return this.decision(origin, app, endsAtMs, signal);
+  private async decided(origin: string, { app, connect, page, callback }: StartedSignIn, signal: AbortSignal): Promise<Exclude<DevicePoll, { status: "pending" }> | null> {
+    // By a clock that nobody sets meanwhile.
+    const until = performance.now() + (callback ? SIGN_IN_LASTS_MS.page : SIGN_IN_LASTS_MS.code);
+    if (!callback) return this.decision(origin, app, until, signal);
     const waiting = new AbortController();
-    const answer = await Promise.race([callback.answer, sleep(Math.max(0, endsAtMs - Date.now()), AbortSignal.any([signal, waiting.signal]))]);
+    const answer = await Promise.race([callback.answer, sleep(Math.max(0, until - performance.now()), AbortSignal.any([signal, waiting.signal]))]);
     waiting.abort();
     if (!answer) return null;
     if (answer.code === null) return { status: "denied" };
     void sleep(BROWSER_HOLD_MS, signal).then(() => callback.goOn(page));
     // The app has had one half of each device code since the start, and the browser brought the other.
     for (const request of [app, connect]) if (request) request.deviceCode += `.${answer.code}`;
-    return this.decision(origin, app, endsAtMs, signal, 0);
+    return this.decision(origin, app, until, signal, 0);
   }
 
-  /** What became of a device sign-in: polls until the person decided it, or until `endsAtMs` (null then, and once
-   * `signal` stopped it). `firstDelayMs`: before the first poll, the server's interval unless told otherwise. */
-  private async decision(origin: string, start: SignInRequest, endsAtMs: number, signal: AbortSignal, firstDelayMs?: number): Promise<Exclude<DevicePoll, { status: "pending" }> | null> {
+  /** What the person decided about a device sign-in, asked of the server again and again; null once `until` has passed
+   * (`performance.now()`), or `signal` stopped it. `firstDelayMs`: before the first poll, the server's interval unless told
+   * otherwise. */
+  private async decision(origin: string, start: SignInRequest, until: number, signal: AbortSignal, firstDelayMs?: number): Promise<Exclude<DevicePoll, { status: "pending" }> | null> {
     let intervalMs = start.intervalMs || 5_000;
     let nextDelayMs = firstDelayMs ?? intervalMs;
     let transientBackoffMs = 1_000;
-    while (Date.now() < endsAtMs) {
-      await sleep(Math.min(nextDelayMs, Math.max(0, endsAtMs - Date.now())), signal);
+    while (performance.now() < until) {
+      await sleep(Math.min(nextDelayMs, Math.max(0, until - performance.now())), signal);
       if (signal.aborted) return null;
       let polled;
       try {
@@ -710,7 +717,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
   private collectConnectSignIn(origin: string, start: SignInRequest, approved: Promise<boolean>, signal: AbortSignal): void {
     const collected = (async () => {
       if (!(await approved)) return;
-      const state = await this.decision(origin, start, Date.now() + CONNECT_SIGN_IN_WAIT_MS, signal, 0);
+      const state = await this.decision(origin, start, performance.now() + CONNECT_SIGN_IN_WAIT_MS, signal, 0);
       if (state?.status === "denied") this.connect.leftOut(origin);
       if (state?.status !== "approved" || !state.token) {
         log.info(`${CONNECT_NAME} wasn't signed in with the app (${state?.status ?? "not answered"}).`);
