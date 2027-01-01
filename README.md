@@ -167,6 +167,9 @@ Links of the app's own scheme open the app from your browser or another app:
 Any other link of the scheme, and a chat link naming a server the app doesn't keep or that you
 aren't signed in to, only shows the app's window.
 
+A link in the app to a web page opens in your browser, and an email address in your mail program. A
+link to another app, such as `vscode://…`, opens there once you agree.
+
 ## What the clients need
 
 The app gets what the clients run on. If the computer has no [Bun](https://bun.sh) 1.4 or newer,

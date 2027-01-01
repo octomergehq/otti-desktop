@@ -3,6 +3,7 @@ import { APP_NAME } from "../shared/app-name";
 import type { DesktopEvent, DesktopUiKind } from "../shared/bridge";
 import { isDevelopment, isOfficial, SHELL_ORIGIN, UI_PARTITION } from "./build-info";
 import { log } from "./log";
+import { openOtherLink } from "./other-links";
 import { shellAvailable } from "./protocol";
 import { settings, updateSettings } from "./settings";
 import { downloadWithSignIn, isApiPath } from "./ui-session";
@@ -442,9 +443,16 @@ export class MainWindow {
     }
   }
 
-  /** The window's rules: its main frame stays on the UI's origin; links elsewhere open in the system browser (http
-   * and https only); the UI's own pages opened as new windows open in an app window, and its API links download;
-   * frames never show the app's own pages or local files. */
+  /** Opens a link that leaves the app: a web page in the system browser, any other where it belongs (other-links.ts). */
+  private leave(contents: WebContents, link: string) {
+    const external = externalUrl(link);
+    if (external) void shell.openExternal(external);
+    else void openOtherLink(link, BrowserWindow.fromWebContents(contents));
+  }
+
+  /** The window's rules: its main frame stays on the UI's origin; links elsewhere leave the app; the UI's own pages
+   * opened as new windows open in an app window, and its API links download; frames never show the app's own pages or
+   * local files. */
   private secure(contents: WebContents, main: boolean) {
     contents.on("will-navigate", (event) => {
       if (!event.isMainFrame) return;
@@ -470,9 +478,7 @@ export class MainWindow {
         return;
       }
       event.preventDefault();
-      const external = externalUrl(event.url);
-      if (external) void shell.openExternal(external);
-      else log.warn(`Blocked a navigation to ${event.url}`);
+      this.leave(contents, event.url);
     });
     contents.on("will-redirect", (event) => {
       if (!event.isMainFrame || originOf(event.url) === this.target.origin) return;
@@ -496,14 +502,11 @@ export class MainWindow {
     });
     contents.setWindowOpenHandler(({ url, referrer }) => {
       // An app window only for the UI's own page that the UI itself opens (its address as the referrer): never for an
-      // iframe's (an MCP App's, an embed's) window.open, whose link opens in the system browser like any other.
+      // iframe's (an MCP App's, an embed's) window.open, whose link leaves the app like any other.
       const fromUi = !!referrer?.url && originOf(referrer.url) === this.target.origin;
       if (fromUi && this.isUiPage(url)) this.openAppWindow(url);
       else if (fromUi && this.isApiUrl(url)) downloadWithSignIn(contents, url);
-      else {
-        const external = externalUrl(url);
-        if (external) void shell.openExternal(external);
-      }
+      else this.leave(contents, url);
       return { action: "deny" };
     });
     contents.on("will-attach-webview", (event) => event.preventDefault());
