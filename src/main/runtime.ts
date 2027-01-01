@@ -305,6 +305,9 @@ const PINNED_GIT_ARCHIVES: Record<string, { name: string; sha256: string }> = {
   arm64: { name: `PortableGit-${PINNED_GIT.version}-arm64.7z.exe`, sha256: "6f417e0941afd7fb2db81ffea2984bb77b8df23e595cb183bc38fb3b6d43e30e" },
 };
 
+/** 7-Zip's console program, which unpacks those archives without a window (`unpackGit`), with its SHA-256. */
+const PINNED_7ZR = { url: "https://github.com/ip7z/7zip/releases/download/26.06/7zr.exe", sha256: "e80db2dad715a6c5adabe292d31ed54e11f4e9b99ca349827b50573b175891bc" };
+
 const gitFolder = () => path.join(runtimeDirectory(), `git-${PINNED_GIT.version}`);
 /** Written last: without it the folder is what an interrupted download left. */
 const gitIsWhole = () => fs.existsSync(path.join(gitFolder(), ".whole"));
@@ -330,18 +333,15 @@ export async function ensureGit(onProgress?: (message: string) => void): Promise
     const archive = await download(url);
     if (createHash("sha256").update(archive).digest("hex") !== pinned.sha256) throw new Error(`The downloaded ${pinned.name} doesn't match its checksum; nothing was installed.`);
     const target = gitFolder();
-    fs.rmSync(target, { recursive: true, force: true, maxRetries: 5 });
-    fs.mkdirSync(target, { recursive: true });
+    fs.mkdirSync(runtimeDirectory(), { recursive: true });
     const program = path.join(runtimeDirectory(), `${process.pid}-${pinned.name}`);
     fs.writeFileSync(program, archive);
     onProgress?.("Installing Git for Windows…");
     try {
-      const failure = await new Promise<string | null>((resolve) => {
-        execFile(program, ["-y", `-o${target}`], { timeout: 10 * 60_000, windowsHide: true }, (error) => resolve(error ? describeError(error) : null));
-      });
+      const failure = await unpackGit(program, target);
       if (failure || !fs.existsSync(path.join(target, "bin", "bash.exe"))) throw new Error(`Can't unpack ${pinned.name}: ${failure ?? "it holds no Git Bash"}`);
     } finally {
-      fs.rmSync(program, { force: true, maxRetries: 5 });
+      discard(program);
     }
     const version = await versionOf(path.join(target, "cmd", "git.exe"));
     if (!version) throw new Error("The downloaded Git for Windows doesn't run on this computer.");
@@ -353,6 +353,61 @@ export async function ensureGit(onProgress?: (message: string) => void): Promise
   return pendingGit.catch((error) => {
     throw new Error(`Can't get Git for Windows: ${describeError(error)}`);
   });
+}
+
+/** Deletes a program that has done its work. A virus scanner may hold it for longer than that: what is left does no harm. */
+function discard(file: string): void {
+  try {
+    fs.rmSync(file, { force: true, maxRetries: 5 });
+  } catch (error) {
+    log.warn(`${file} can't be deleted yet: ${describeError(error)}`);
+  }
+}
+
+/**
+ * Unpacks the portable Git for Windows, an archive that is a program and unpacks itself, into `target`; answers why it
+ * couldn't, or null. 7-Zip does it where it can: the archive's own program has a window, hidden but with the keyboard for
+ * as long as it works, and when that closes, Windows brings back to the front what the person used before, such as the
+ * browser they signed in with, over the app's setup. 7-Zip's program isn't signed, so where Smart App Control is on, the
+ * archive still does it itself.
+ */
+async function unpackGit(archive: string, target: string): Promise<string | null> {
+  const run = (program: string, args: string[]) =>
+    new Promise<string | null>((resolve) => {
+      fs.mkdirSync(target, { recursive: true });
+      execFile(program, args, { cwd: target, timeout: 10 * 60_000, windowsHide: true }, (error) => resolve(error ? describeError(error) : null));
+    });
+  const empty = () => fs.rmSync(target, { recursive: true, force: true, maxRetries: 5 });
+  const sevenZip = path.join(runtimeDirectory(), `${process.pid}-7zr.exe`);
+  empty();
+  if (!(await smartAppControlIsOn()))
+    try {
+      const program = await download(PINNED_7ZR.url);
+      if (createHash("sha256").update(program).digest("hex") !== PINNED_7ZR.sha256) throw new Error("the downloaded program doesn't match its checksum");
+      fs.writeFileSync(sevenZip, program);
+      const failure = await run(sevenZip, ["x", archive, `-o${target}`, "-y", "-bso0", "-bsp0"]);
+      if (failure) throw new Error(failure);
+      // What the archive starts when it has unpacked itself. The script deletes itself at its end, so the exit code says nothing.
+      const setUp = await run(path.join(target, "git-bash.exe"), ["--needs-console", "--hide", "--no-cd", "--command=post-install.bat"]);
+      if (fs.existsSync(path.join(target, "post-install.bat"))) throw new Error(`its own setup didn't end: ${setUp ?? "no reason"}`);
+      return null;
+    } catch (error) {
+      log.warn(`7-Zip couldn't unpack Git for Windows, so it unpacks itself: ${describeError(error)}`);
+      empty();
+    } finally {
+      discard(sevenZip);
+    }
+  return run(archive, ["-y", `-o${target}`]);
+}
+
+/** Whether Smart App Control is on, which refuses programs that aren't signed and says so to the person. While it only
+ * evaluates a new Windows, it refuses nothing; a Windows 10 has none. True also where it can't be told. */
+function smartAppControlIsOn(): Promise<boolean> {
+  const reg = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "reg.exe");
+  const query = ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Policy", "/v", "VerifiedAndReputablePolicyState"];
+  // Its exit code 1 says that there is no such value. Any other failure is none of its answers.
+  const answer = (error: Error | null, stdout: string) => (error && typeof (error as { code?: unknown }).code !== "number" ? true : /\b0x1\b/.test(stdout));
+  return new Promise<boolean>((resolve) => execFile(reg, query, { encoding: "utf8", windowsHide: true, timeout: 5_000 }, (error, stdout) => resolve(answer(error, stdout)))).catch(() => true);
 }
 
 /** Whether agents' commands can run in Git Bash on this Windows computer: its own, or the app's. Without it, a remote
