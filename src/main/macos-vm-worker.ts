@@ -131,7 +131,7 @@ export async function removeVmWorker(
   // The worker of a VM that no longer runs: the server may still take it for connected, and would wait for its answer.
   if (!options.vmRuns && account.live) {
     say(`Waiting until ${host} sees that its worker ${label} is off…`);
-    for (const until = Date.now() + WORKER_GONE_MS; Date.now() < until && !signal.aborted; ) {
+    for (const until = performance.now() + WORKER_GONE_MS; performance.now() < until && !signal.aborted; ) {
       const listed = await listWorkers(server, token).catch(() => null);
       if (listed && !listed.some((worker) => worker.label === label && worker.live)) break;
       await sleep(3_000, signal);

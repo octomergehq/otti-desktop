@@ -77,7 +77,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
   private ready = false;
   private problem: string | null = null;
   private reading: Promise<void> | null = null;
-  private readAt = 0;
+  private readAt = Number.NEGATIVE_INFINITY;
   private readonly activities = new Map<string, { action: MacosVmAction; message: string | null }>();
   private readonly failures = new Map<string, { message: string; canTurnOff: boolean }>();
   /** The actions under way, for quitting to wait for. */
@@ -135,7 +135,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
   /** The same, and a new look at the VMs when the last one is a few seconds old; an event follows what it finds. */
   checked(): MacosVmsView {
     // Not while the app runs a command of its own on one: the list is read again once that is done.
-    if (!this.reading && !this.actions.size && Date.now() - this.readAt > FRESH_MS) void this.read();
+    if (!this.reading && !this.actions.size && performance.now() - this.readAt > FRESH_MS) void this.read();
     return this.view();
   }
 
@@ -206,7 +206,7 @@ export class MacosVms extends EventEmitter<{ changed: [MacosVmsView] }> {
       for (const name of this.failures.keys()) if (!vms.some((vm) => vm.name === name)) this.failures.delete(name);
     })().finally(() => {
       this.reading = null;
-      this.readAt = Date.now();
+      this.readAt = performance.now();
       this.changed();
     });
     return this.reading;

@@ -4,6 +4,7 @@ import path from "node:path";
 import { app } from "electron";
 import { compareVersions } from "../shared/releases";
 import { isDevelopment } from "./build-info";
+import { msSince, NEVER, thisMoment, type Moment } from "./elapsed";
 import { clientHeaders, sleep } from "./http";
 import { binIn, installedVersionIn, installVerifiedPackages } from "./install";
 import { clientEnvironment } from "./install-archives";
@@ -167,7 +168,7 @@ export class MacosVmCli {
   private readonly replacing = new Map<string, Promise<void>>();
   /** The servers the person declined in this run of the app. */
   private readonly declined = new Set<string>();
-  private readonly checkedAt = new Map<string, number>();
+  private readonly checkedAt = new Map<string, Moment>();
   private node: NodeRuntime | null = null;
 
   constructor(
@@ -235,7 +236,7 @@ export class MacosVmCli {
     const here = await this.installed(origin, options.minimum);
     const prefix = this.prefix(origin);
     const setupRuns = () => [...this.users].some((user) => user.prefix === prefix && user.long);
-    const checkedLately = Date.now() - (this.checkedAt.get(origin) ?? 0) < UPDATE_CHECK_MS;
+    const checkedLately = msSince(this.checkedAt.get(origin) ?? NEVER) < UPDATE_CHECK_MS;
     if (here && (options.update === "never" || (options.update === "sometimes" && checkedLately) || setupRuns())) return here;
 
     let newest: { registry: string; version: string } | null;
@@ -255,7 +256,7 @@ export class MacosVmCli {
     if (here && !newest) return here;
     const { registry, version } = newest!;
     if (here?.version === version) {
-      this.checkedAt.set(origin, Date.now());
+      this.checkedAt.set(origin, thisMoment());
       return here;
     }
     if (setupRuns()) throw new Error("A macOS VM is being set up. Try again once it's done.");
@@ -279,7 +280,7 @@ export class MacosVmCli {
       if (installedVersionIn(prefix, MACOS_VM_PACKAGE) !== version) throw new Error(`The macOS VM tool ${version} didn't install.`);
       return installer;
     });
-    this.checkedAt.set(origin, Date.now());
+    this.checkedAt.set(origin, thisMoment());
     return options.stopped() ? null : this.at(origin, this.node, version);
   }
 

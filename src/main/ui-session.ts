@@ -81,7 +81,7 @@ const downloadPermits = new Map<string, { url: string; until: number }>();
  * new window, which the app turns into a download. */
 export function downloadWithSignIn(contents: WebContents, url: string): void {
   const permit = randomBytes(24).toString("hex");
-  const now = Date.now();
+  const now = performance.now();
   for (const [value, entry] of downloadPermits) if (entry.until < now) downloadPermits.delete(value);
   downloadPermits.set(permit, { url, until: now + 60_000 });
   contents.downloadURL(url, { headers: { [DOWNLOAD_HEADER]: permit } });
@@ -91,7 +91,7 @@ function takeDownloadPermit(value: string | undefined, url: string): boolean {
   if (!value) return false;
   const entry = downloadPermits.get(value);
   downloadPermits.delete(value);
-  return !!entry && entry.url === url && entry.until >= Date.now();
+  return !!entry && entry.url === url && entry.until >= performance.now();
 }
 
 /** A free file name in `folder` for `name`: "report.pdf", then "report (1).pdf", … */

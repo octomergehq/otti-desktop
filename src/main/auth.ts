@@ -18,6 +18,7 @@ import { clientConfigSignIn, clientCredentialKind, defaultClientConfigPath, type
 import { credentialAllows, normalizeCredentialScopes } from "@ricsam/r5d-api/credential-scopes";
 import { CONNECT_NAME } from "../shared/app-name";
 import type { ServerAccount, SignInState } from "../shared/bridge";
+import { msSince, thisMoment, type Moment } from "./elapsed";
 import { describeError, errorOf, requestJson, sleep, clientHeaders, type JsonResult } from "./http";
 import { log } from "./log";
 import { settings, updateSettings } from "./settings";
@@ -140,7 +141,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
   private configSeen: string | undefined;
   /** Per server, the sign-in of the earlier format the app last asked it to swap, when it may ask again, and whether
    * the asks keep failing (the server out of reach, say), which is said once until another answer comes. */
-  private readonly swapAttempts = new Map<string, { value: string; retryAt: number; failing: boolean }>();
+  private readonly swapAttempts = new Map<string, { value: string; at: Moment; againAfterMs: number; failing: boolean }>();
   /** The app's swaps, one after the other (they take the same lock beside the configuration), and each server's while
    * it is under way. */
   private swapQueue: Promise<void> = Promise.resolve();
@@ -249,9 +250,9 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     const credential = this.savedCredential(origin);
     if (!credential || !isEarlierFormatAccountCredential(credential.value)) return;
     const last = this.swapAttempts.get(origin);
-    if (last?.value === credential.value && Date.now() < last.retryAt) return;
+    if (last?.value === credential.value && msSince(last.at) < last.againAfterMs) return;
     // Under way: no other check asks again until it answers.
-    this.swapAttempts.set(origin, { value: credential.value, retryAt: Number.POSITIVE_INFINITY, failing: last?.value === credential.value && last.failing });
+    this.swapAttempts.set(origin, { value: credential.value, at: thisMoment(), againAfterMs: Number.POSITIVE_INFINITY, failing: last?.value === credential.value && last.failing });
     const run = this.swapQueue.then(() => this.swap(origin, credential)).catch((error: unknown) => log.warn(`The swap of the sign-in to ${origin} stopped:`, describeError(error)));
     this.swapQueue = run;
     this.swapping.set(origin, run);
@@ -273,7 +274,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       outcome = { swapped: false, reason: "failed", detail: describeError(error), connection: { origin, credential } };
     }
     const failing = this.swapAttempts.get(origin)?.failing === true;
-    const askAgainIn = (ms: number, stillFailing = false) => this.swapAttempts.set(origin, { value: credential.value, retryAt: Date.now() + ms, failing: stillFailing });
+    const askAgainIn = (ms: number, stillFailing = false) => this.swapAttempts.set(origin, { value: credential.value, at: thisMoment(), againAfterMs: ms, failing: stillFailing });
     if (outcome.swapped) {
       this.swapAttempts.delete(origin);
       if (outcome.by === "this")

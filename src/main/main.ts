@@ -109,9 +109,9 @@ else if (!app.requestSingleInstanceLock()) {
 }
 
 async function quitTheOther() {
-  const deadline = Date.now() + QUIT_TIMEOUT_MS;
+  const deadline = performance.now() + QUIT_TIMEOUT_MS;
   // Each request that is refused passes this start's arguments on (`second-instance`). The lock is free once the app ended.
-  while (!app.requestSingleInstanceLock() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 500));
+  while (!app.requestSingleInstanceLock() && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 500));
   if (process.argv.includes(LEAVE_WSL_SWITCH)) await leaveWsl(foldersInWsl());
   app.exit();
 }
@@ -625,7 +625,7 @@ async function main() {
   async function openLink(url: string, from: "notification" | "system"): Promise<void> {
     await startup;
     const source = from === "notification" ? "a notification's click" : "the system";
-    const now = Date.now();
+    const now = performance.now();
     if (lastLink?.url === url && now - lastLink.at < 5_000) {
       log.info(`The same link again, from ${source}: it is open already.`);
       return;

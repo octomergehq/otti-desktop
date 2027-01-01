@@ -10,6 +10,7 @@ import type { ClientStartOptions, LocalClientKind, LocalClientState, LocalClient
 import type { LockProcess } from "@ricsam/r5d-api/client-update";
 import { appPath } from "./build-info";
 import { clientEnd, failureText, failureWords, stoppedFromAccountIn } from "./client-exit";
+import { msSince, thisMoment, type Moment } from "./elapsed";
 import { describeError, requestJson, sleep } from "./http";
 import { log, RotatingLog } from "./log";
 import { binIn, installedVersionIn, installVerifiedPackages } from "./install";
@@ -297,7 +298,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   private installing: Promise<void> = Promise.resolve();
   /** The start of the coding agents that the person authorized with a sign-in in the app (`saveConnectSignIn`). */
   private agentsStart: Promise<void> = Promise.resolve();
-  private release: { origin: string; value: ClientRelease | null; at: number } | null = null;
+  private release: { origin: string; value: ClientRelease | null; at: Moment } | null = null;
   /** The account's workers that run on this computer, as the last check found them: the web app's lists mark them
    * "this computer". */
   private here: ThisComputersWorker[] = [];
@@ -307,18 +308,18 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   /** The server's list of the account's workers, as the last check read it (null: unreadable). */
   private listed: { origin: string; at: number; workers: ListedWorker[] | null } | null = null;
   private checking: Promise<void> | null = null;
-  private checkedAt = 0;
+  private checkedAt = Number.NEGATIVE_INFINITY;
   /** The state folders of the worker and the remote the app runs (or ran): while one runs, and after it stopped until
    * its locks are released (at most OWN_WORKER_GRACE_MS), what runs there is the app's own, never one started without
    * it. */
   private readonly ownWorkers = new Map<WorkerKind, StateFolder & { stoppedAt: number | null }>();
   /** This computer's WSL distributions that the clients can run in, as the last look found them. */
   private distributions: string[] = [];
-  private distributionsAt = 0;
+  private distributionsAt = Number.NEGATIVE_INFINITY;
   /** The state folder of the app's worker in WSL, as the last look found it. */
   private workerInWsl: string | null = null;
   /** When the server was last asked for the running browser's label. */
-  private browserLookupAt = 0;
+  private browserLookupAt = Number.NEGATIVE_INFINITY;
 
   /** When the app last looked for its worker's workspace (`ownWorkspace`), and what it found. */
   private ownWorkspaceRead: { directory: string; at: number; workspace: string | null } | null = null;
@@ -479,7 +480,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     try {
       this.set(kind, { state: "starting", startedAt: null, lastError: null, stoppedFromAccount: null });
       if (isWorkerKind(kind)) {
-        for (const until = Date.now() + EARLIER_RUN_RELEASE_MS; Date.now() < until; ) {
+        for (const until = performance.now() + EARLIER_RUN_RELEASE_MS; performance.now() < until; ) {
           let holder: number | null;
           try {
             const state = await this.stateFolder(kind, this.workerLabel(kind));
@@ -681,9 +682,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     if (!directory) return null;
     const cached = this.ownWorkspaceRead;
     // A folder found is kept a moment; none is looked for again at once (it appears at the worker's first start).
-    if (cached && cached.workspace && cached.directory === directory && Date.now() - cached.at < OWN_WORKSPACE_READ_MS) return cached.workspace;
+    if (cached && cached.workspace && cached.directory === directory && performance.now() - cached.at < OWN_WORKSPACE_READ_MS) return cached.workspace;
     const workspace = workspaceIn(directory);
-    this.ownWorkspaceRead = { directory, at: Date.now(), workspace };
+    this.ownWorkspaceRead = { directory, at: performance.now(), workspace };
     return workspace;
   }
 
@@ -737,9 +738,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     const origin = this.origin;
     const token = this.server.token();
     if (!token) return null;
-    if (!force && this.release?.origin === origin && Date.now() - this.release.at < 5 * 60_000) return this.release.value;
+    if (!force && this.release?.origin === origin && msSince(this.release.at) < 5 * 60_000) return this.release.value;
     const value = await this.loadRelease(origin, token);
-    this.release = { origin, value, at: Date.now() };
+    this.release = { origin, value, at: thisMoment() };
     this.refreshInstalled();
     return value;
   }
@@ -818,7 +819,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
 
   /** Looks which WSL distributions the clients can run in here. */
   private async lookForDistributions(): Promise<string[]> {
-    this.distributionsAt = Date.now();
+    this.distributionsAt = performance.now();
     const found = await wslDistributions();
     if (found.join("\n") === this.distributions.join("\n")) return found;
     this.distributions = found;
@@ -1031,12 +1032,12 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
    * asks when it shows them); what it finds follows as a "clients" event. A running browser whose label the server
    * hasn't told yet is looked up again. */
   statusesChecked(): LocalClientStatus[] {
-    if (!this.checking && Date.now() - this.checkedAt > 3_000) {
+    if (!this.checking && performance.now() - this.checkedAt > 3_000) {
       void this.checkThisComputer(true);
-      if (Date.now() - this.distributionsAt > THIS_COMPUTER_CHECK_MS) void this.lookForDistributions();
+      if (performance.now() - this.distributionsAt > THIS_COMPUTER_CHECK_MS) void this.lookForDistributions();
     }
     const browser = this.processes.get("browser")!;
-    if (this.active(browser) && browser.state === "running" && !browser.label && Date.now() - this.browserLookupAt > BROWSER_LOOKUP_MS) void this.learnBrowserLabel();
+    if (this.active(browser) && browser.state === "running" && !browser.label && performance.now() - this.browserLookupAt > BROWSER_LOOKUP_MS) void this.learnBrowserLabel();
     return this.statuses();
   }
 
@@ -1050,7 +1051,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     const origin = this.origin;
     const token = this.server.token();
     if (!token || !this.active(entry)) return;
-    this.browserLookupAt = Date.now();
+    this.browserLookupAt = performance.now();
     let label: string | null;
     try {
       const result = await requestJson(`${origin}/api/user/browsers`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 10_000 });
@@ -1073,7 +1074,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     if (!isWorkerKind(kind) || !own) return;
     // A start that found another copy holding the same state never ran: those locks are that copy's.
     if (startedElsewhere) this.ownWorkers.delete(kind);
-    else own.stoppedAt ??= Date.now();
+    else own.stoppedAt ??= performance.now();
     // Looks again soon, so that what runs here settles once the locks are released.
     setTimeout(() => void this.checkThisComputer(), 2_000).unref?.();
   }
@@ -1083,7 +1084,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   private async ownWorkerDirectory(kind: WorkerKind): Promise<string | null> {
     const own = this.ownWorkers.get(kind);
     if (!own) return null;
-    if (own.stoppedAt !== null && (Date.now() - own.stoppedAt > OWN_WORKER_GRACE_MS || (await workerRunningIn(own.directory, own.runs)) === null)) {
+    if (own.stoppedAt !== null && (performance.now() - own.stoppedAt > OWN_WORKER_GRACE_MS || (await workerRunningIn(own.directory, own.runs)) === null)) {
       if (this.ownWorkers.get(kind) === own) this.ownWorkers.delete(kind);
       return null;
     }
@@ -1105,10 +1106,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
       let here: ThisComputersWorker[] = [];
       if (token) {
         let listed: ListedWorker[] | null;
-        if (this.listed?.origin === origin && Date.now() - this.listed.at < (fresh ? FRESH_LIST_MS : THIS_COMPUTER_CHECK_MS - 5_000)) listed = this.listed.workers;
+        if (this.listed?.origin === origin && performance.now() - this.listed.at < (fresh ? FRESH_LIST_MS : THIS_COMPUTER_CHECK_MS - 5_000)) listed = this.listed.workers;
         else {
           listed = await this.listWorkers(origin, token);
-          this.listed = { origin, at: Date.now(), workers: listed };
+          this.listed = { origin, at: performance.now(), workers: listed };
         }
         // A list that can't be read keeps what the last one found.
         here = this.here;
@@ -1129,7 +1130,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
       if (!this.disposed) this.applyFound(here, held);
     })().finally(() => {
       this.checking = null;
-      this.checkedAt = Date.now();
+      this.checkedAt = performance.now();
     });
     this.checking = run;
     return run;

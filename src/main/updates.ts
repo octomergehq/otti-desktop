@@ -8,6 +8,7 @@ import { APP_NAME } from "../shared/app-name";
 import type { UpdateStatus } from "../shared/bridge";
 import { compareVersions, isLoopbackHttp, isReleaseVersion, parseReleaseManifest, RELEASE_MANIFEST, RELEASES_BASE, releaseDownload, releaseFileUrl, type InstallKind } from "../shared/releases";
 import { appVersion, isOfficial, UPDATE_FEED, UPDATE_RELEASES_BASE } from "./build-info";
+import { msSince, NEVER, thisMoment } from "./elapsed";
 import { describeError, requestJson } from "./http";
 import { log } from "./log";
 
@@ -115,7 +116,7 @@ export class Updates extends EventEmitter<UpdateEvents> {
   /** What the connected server says (its bootstrap): used only until the feed answers. */
   private server: { latest: string | null; downloadUrl: string | null } = { latest: null, downloadUrl: null };
   private checking: Promise<UpdateStatus> | null = null;
-  private lastCheck = 0;
+  private lastCheck = NEVER;
   private timer: NodeJS.Timeout | null = null;
 
   /** Starts checking: soon after the app starts, then every four hours (also after the computer sleeps). */
@@ -124,7 +125,7 @@ export class Updates extends EventEmitter<UpdateEvents> {
     log.info(`Updates: checking ${UPDATE_FEED}${isOfficial ? "" : " (a test feed)"}`);
     setTimeout(() => void this.check(), FIRST_CHECK_AFTER_MS);
     this.timer = setInterval(() => {
-      if (Date.now() - this.lastCheck >= CHECK_EVERY_MS) void this.check();
+      if (msSince(this.lastCheck) >= CHECK_EVERY_MS) void this.check();
     }, 30 * 60_000);
   }
 
@@ -132,7 +133,7 @@ export class Updates extends EventEmitter<UpdateEvents> {
   async checkNow(): Promise<UpdateStatus> {
     if (!UPDATE_FEED) return this.status();
     if (this.checking) return this.checking;
-    if (Date.now() - this.lastCheck < ASKED_CHECK_GAP_MS) return this.status();
+    if (msSince(this.lastCheck) < ASKED_CHECK_GAP_MS) return this.status();
     return this.check();
   }
 
@@ -235,7 +236,7 @@ export class Updates extends EventEmitter<UpdateEvents> {
 
   private async runCheck(): Promise<UpdateStatus> {
     if (this.state === "restarting") return this.status();
-    this.lastCheck = Date.now();
+    this.lastCheck = thisMoment();
     const mode = await (this.modeKnown ??= detectMode().then((value) => {
       this.mode = value;
       log.info(`Updates: ${value.mode}${value.reason ? ` (${value.reason})` : ""}`);

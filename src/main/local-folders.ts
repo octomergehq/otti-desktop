@@ -154,14 +154,14 @@ let vscodeCheck: { at: number; installed: boolean } | null = null;
 /** Whether something on this computer opens `vscode://` links: VS Code is installed. Asked at most every 15 seconds
  * (on Linux it runs xdg-mime), and again when `fresh`. */
 export function vscodeInstalled(fresh = false): boolean {
-  if (!fresh && vscodeCheck && Date.now() - vscodeCheck.at < 15_000) return vscodeCheck.installed;
+  if (!fresh && vscodeCheck && performance.now() - vscodeCheck.at < 15_000) return vscodeCheck.installed;
   let installed = false;
   try {
     installed = app.getApplicationNameForProtocol("vscode://open").trim().length > 0;
   } catch {
     installed = false;
   }
-  vscodeCheck = { at: Date.now(), installed };
+  vscodeCheck = { at: performance.now(), installed };
   return installed;
 }
 

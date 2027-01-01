@@ -29,13 +29,13 @@ export function startAutoUpdate(options: {
   /** `version` has waited a day: the person should hear of it. */
   overdue(version: string): void;
 }): void {
-  let lastInFront = Date.now();
+  let lastInFront = performance.now();
   let looking = false;
   let waitingFor: string | null = null;
   const inFront = () => {
-    lastInFront = Date.now();
+    lastInFront = performance.now();
   };
-  const outOfFront = () => !windowInFront() && Date.now() - lastInFront >= OUT_OF_FRONT_MS;
+  const outOfFront = () => !windowInFront() && performance.now() - lastInFront >= OUT_OF_FRONT_MS;
   app.on("browser-window-focus", inFront);
   app.on("browser-window-blur", inFront);
   powerMonitor.on("resume", inFront);
