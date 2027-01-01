@@ -83,11 +83,10 @@ function heldReason(kind: WorkerKind, held: HeldWorker, waiting = false): string
   return `Another process (PID ${held.pid}) runs the app's ${kind} with its state folder, so the app doesn't start a second copy. ${waiting ? `The app starts the ${kind} once that process stops.` : `Start ${kind} comes back once that process stops.`}`;
 }
 
-/** Why `kind` can't run on this computer, whatever release the server offers; null for a client that can. Octomerge Connect
- * refuses to start on Windows. */
-function unsupportedHere(kind: LocalClientKind): string | null {
-  return kind === "connect" && process.platform === "win32" ? `${CONNECT_NAME} doesn't run on Windows yet. Run it in WSL.` : null;
-}
+/** When Octomerge Connect gets the next Ctrl+C of its stop on Windows (`client-console.ts`). It takes a second one as "at
+ * once", which leaves its server without word of the turns it ends, so that comes only after the time its own stop takes
+ * (8 s). */
+const CONNECT_AGAIN_MS = 10_000;
 
 /** What the remote's card says while agents' commands run in PowerShell, for want of Git Bash. */
 const POWERSHELL_NOTE = "Agents' commands run in PowerShell. To run them in Git Bash, install Git for Windows and start the remote again.";
@@ -301,13 +300,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     for (const kind of KINDS)
       this.processes.set(kind, {
         kind,
-        state: unsupportedHere(kind) ? "unavailable" : "not-installed",
+        state: "not-installed",
         child: null,
         adoptedPid: null,
         version: null,
         label: null,
         startedAt: null,
-        lastError: unsupportedHere(kind),
+        lastError: null,
         // A client its settings on the server stopped in an earlier run stays stopped, and says why.
         stoppedFromAccount: settings().stoppedFromAccount[server.origin]?.[kind]?.stop ?? null,
         stopRequested: false,
@@ -610,7 +609,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
   async setAutoStart(kind: LocalClientKind, autoStart: boolean, fromPerson = false): Promise<LocalClientStatus> {
     const origin = this.origin;
     if (autoStart && !this.letIn(kind)) {
-      if (!fromPerson || unsupportedHere(kind)) return this.status(kind);
+      if (!fromPerson) return this.status(kind);
       const release = await this.currentRelease(true);
       if (!release) throw new Error(`${origin} didn't say which client release to install.`);
       if (kind === "worker") await this.settleWorkerFolder();
@@ -820,7 +819,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     if (by.person) this.waitingToStart.delete(kind);
     const process_ = this.processes.get(kind);
     if (!process_) throw new Error("Unknown client.");
-    if (this.disposed || unsupportedHere(kind)) return this.status(kind);
+    if (this.disposed) return this.status(kind);
     if (!by.person && !this.letIn(kind)) {
       log.info(`Not starting the ${kind} for ${this.origin}: nobody has started it on this computer yet, and the page alone can't.`);
       return this.status(kind);
@@ -1169,10 +1168,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     return typeof saved.token === "string" && saved.token ? (saved.baseUrl === this.origin ? "this" : "another") : "none";
   }
 
-  /** Whether Octomerge Connect can use a sign-in for the server: it runs on this system, has none there yet, and doesn't
-   * ask for one itself just now. */
+  /** Whether Octomerge Connect can use a sign-in for the server: it has none there yet, and doesn't ask for one itself just
+   * now. */
   wantsConnectSignIn(): boolean {
-    if (this.disposed || unsupportedHere("connect") || this.connectFolderInUse() !== undefined) return false;
+    if (this.disposed || this.connectFolderInUse() !== undefined) return false;
     return this.connectSignInIn(SHARED_CONNECT_FOLDER) !== "this" && this.connectSignInIn(this.ownConnectFolder()) !== "this";
   }
 
@@ -1238,10 +1237,10 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
     // Octomerge Connect is a Node program that starts copies of itself with its own executable: it runs on
     // Node.js itself. The worker's and the browser's launchers start Bun, so the app's executable acting
     // as Node runs them (client-host.cjs removes that setting before the launcher starts the client).
-    // On Windows they run as in a terminal instead: on Node.js, each in a console of its own, without
+    // On Windows all of them run as in a terminal instead: on Node.js, each in a console of its own, without
     // a window, which gives it the Ctrl+C of its stop (client-console.ts). Bun runs that, and would read
     // the `.env` files and the bunfig.toml of the home folder first: it gets an empty file for each.
-    const inConsole = kind !== "connect" && node !== null && process.platform === "win32";
+    const inConsole = node !== null && process.platform === "win32";
     const onNode = kind === "connect" && node !== null;
     const [program, programArgs] = inConsole
       ? [runtime.path, [`--env-file=${os.devNull}`, `--config=${os.devNull}`, this.unpackedPath("client-console.mjs"), node.node, bin, ...args]]
@@ -1383,8 +1382,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; a
         // The client stops on Ctrl+C in its console, as in a terminal. The worker tells the commands and terminals it
         // runs to end, waits up to 10 s for them, and ends what is left, also of commands from before it last started
         // again (after a crash or an update), which are no longer among the processes it started. The browser finishes
-        // its current action and leaves its Chrome open for the next start.
-        stdin.write("stop\n");
+        // its current action and leaves its Chrome open for the next start. Octomerge Connect ends the turns that run,
+        // and tells its server, within 8 s.
+        stdin.write(kind === "connect" ? `stop ${CONNECT_AGAIN_MS}\n` : "stop\n");
         // A client that hangs ends by force. The browser's Chrome stays open then too: ending the console's program ends
         // the client's own processes, each with the one that started it, and Chrome was started apart from them.
         process_.stopTimers.push(setTimeout(kind === "browser" ? () => child.kill() : endAll, STOP_GRACE_MS * 2));

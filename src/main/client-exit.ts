@@ -8,6 +8,7 @@
  * says too. A shutdown or a removal is what the person asked for: the client is stopped, not failed. Every other 78 is
  * a failure, which the client's last lines explain.
  */
+import { CONNECT_NAME } from "../shared/app-name";
 import type { LocalClientState, StoppedFromAccount } from "../shared/bridge";
 
 /** The exit code of a client that stopped for good (see above). */
@@ -67,6 +68,8 @@ export function failureWords(lines: readonly string[], count = 3): string {
  * - A worker of an earlier release on Windows, which knew only the first place, when the user's profile has a long
  *   path (a folder name of 19 bytes or more): its words ask for a shorter `--root`. The app installs the worker release
  *   the server names, so a later one comes with the server's next release.
+ * - Octomerge Connect, when one that somebody started in a terminal runs with the same sign-in, as people on Windows did
+ *   until 0.1.18: its words offer a `--config-dir` as another way.
  */
 const APP_WORDS: ReadonlyArray<{ pattern: RegExp; words: (match: RegExpExecArray) => string }> = [
   {
@@ -82,6 +85,10 @@ const APP_WORDS: ReadonlyArray<{ pattern: RegExp; words: (match: RegExpExecArray
     pattern: /The keeper's socket .+ is \d+ bytes long, and Windows takes at most (\d+): start the remote with a shorter --root/,
     words: (match) =>
       `The remote can't start on this computer yet: Windows takes at most ${match[1]} bytes for the path of its socket, and its path in your user folder is longer. Later releases of the remote keep the socket elsewhere: it starts once your server offers one.`,
+  },
+  {
+    pattern: /Octomerge Connect already runs with the sign-in in .+ \(process (\d+)\)/,
+    words: (match) => `${CONNECT_NAME} already runs on this computer, started outside the app (process ${match[1]}). Stop it there, then start it here.`,
   },
 ];
 
@@ -135,5 +142,5 @@ export function clientEnd(exit: ClientExit): ClientEnd {
   if (exit.code === 0) return end("stopped");
   // Ended from outside, such as by a system short of memory, or crashed: its last lines tell of its work, not of that.
   if (exit.signal) return end("failed", `It stopped unexpectedly (${exit.signal}).`);
-  return end("failed", exit.last || `It exited (${exit.error ? exit.error.message : exit.code}).`);
+  return end("failed", failureText(exit.last) || `It exited (${exit.error ? exit.error.message : exit.code}).`);
 }

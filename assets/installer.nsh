@@ -12,6 +12,9 @@
 !define WORKER_FOLDER "otti"
 # In the app's folder: the folders that the person chose for it instead, numbered from 0 (src/main/worker-folder.ts).
 !define WORKER_FOLDERS_FILE "worker-folders.ini"
+# In the person's home folder: where the app's Octomerge Connect keeps its sign-in and the coding agents that it downloads,
+# in a folder for each server (src/main/supervisor.ts).
+!define CONNECT_FOLDER ".local\share\otti-desktop\connect"
 
 # What electron-builder includes for its own check, which customCheckAppRunning replaces.
 !include "getProcessInfo.nsh"
@@ -116,6 +119,16 @@ Var pid
         CreateDirectory "$APPDATA\${APP_DATA_FOLDER}"
         !insertmacro moveSettings "$APPDATA\${APP_DATA_FOLDER}.${SETTINGS_FILE}" "$APPDATA\${APP_DATA_FOLDER}\${SETTINGS_FILE}"
       ${endIf}
+      # The coding agents, about 1 GB for each server. The sign-in beside them stays, as the app's own does.
+      FindFirst $R4 $R5 "$PROFILE\${CONNECT_FOLDER}\*.*"
+      ${doUntil} $R5 == ""
+        ${if} $R5 != "."
+        ${andIf} $R5 != ".."
+          !insertmacro deleteFolder "$PROFILE\${CONNECT_FOLDER}\$R5\agents"
+        ${endIf}
+        FindNext $R4 $R5
+      ${loop}
+      FindClose $R4
       # The updater's folder, where the installer keeps a copy of itself.
       !searchparse "${APP_INSTALLER_STORE_FILE}" "" UPDATER_FOLDER "\installer.exe"
       !insertmacro deleteFolder "$LOCALAPPDATA\${UPDATER_FOLDER}"

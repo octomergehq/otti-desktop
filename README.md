@@ -208,9 +208,8 @@ Settings → **This computer** shows what each server installed and turns **Star
   You can quit it at any time: it opens again, still signed in to its sites, at the next tab.
 - Stopping the browser, with **Stop**, by quitting the app or by signing out, leaves your agents'
   Chrome open, with its tabs, and the next start picks it up again.
-- On Windows, the app runs the worker, the remote and the browser in a console without a window, and
-  stops them as Ctrl+C does in a terminal. Octomerge Connect doesn't run on Windows yet: run it in
-  WSL.
+- On Windows, the app runs each of them in a console without a window, and stops it as Ctrl+C does in a
+  terminal.
 - Up to version 0.1.17, the app connected a Windows computer as a remote, which keeps no projects. It
   stays that remote after the update. Start the worker beside it in Settings → This computer.
 
