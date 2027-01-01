@@ -242,7 +242,7 @@ async function main() {
    * server goes back to the page it showed. */
   async function showServerPicker(): Promise<void> {
     mainWindow.show();
-    if (mainWindow.showsShell("choose") || !(await agreeToLeave("Choosing another server"))) return;
+    if (mainWindow.showsShell("choose") || !(await mainWindow.agreeToLeave("Choosing another server"))) return;
     if (mainWindow.target.kind !== "shell") mainWindow.dropTrust();
     await mainWindow.load(shellTarget({ state: "choose", server: account.server ?? "" }), "over");
   }
@@ -252,50 +252,6 @@ async function main() {
       return new URL(url).origin === new URL(origin).origin;
     } catch {
       return false;
-    }
-  }
-
-  /** While `agreeToLeave` asks: the window that its question stands on, once a page needs one. */
-  let leaveQuestion: { on: BrowserWindow | null } | null = null;
-
-  /**
-   * Asks before the app leaves a page with unsaved changes: for another server (`what`) the main window's page goes, and
-   * so do the windows beside it. Resolves with whether to go ahead. It comes before anything else of such a change: a page
-   * that stays keeps its bridge and its sign-in.
-   */
-  async function agreeToLeave(what: string): Promise<boolean> {
-    const toFront = (window: BrowserWindow) => {
-      if (window.isMinimized()) window.restore();
-      window.show();
-      window.focus();
-    };
-    // One question at a time, for the choice that it names. Another choice only brings it forward again: each shows the
-    // main window first, which would cover a question on another one.
-    if (leaveQuestion) {
-      if (leaveQuestion.on && !leaveQuestion.on.isDestroyed()) toFront(leaveQuestion.on);
-      return false;
-    }
-    const question: { on: BrowserWindow | null } = { on: null };
-    leaveQuestion = question;
-    try {
-      const [window, ...others] = await mainWindow.unsavedWindows();
-      if (!window) return true;
-      question.on = window;
-      toFront(window);
-      const also = others.length === 0 ? "" : others.length === 1 ? " and another window with unsaved changes" : ` and ${others.length} other windows with unsaved changes`;
-      const { response } = await showMessageBox(window, {
-        type: "warning",
-        buttons: ["Discard", "Cancel"],
-        defaultId: 1,
-        cancelId: 1,
-        noLink: true,
-        title: APP_NAME,
-        message: "Discard your unsaved changes?",
-        detail: `${what} closes this page${also}.`,
-      });
-      return response === 0;
-    } finally {
-      leaveQuestion = null;
     }
   }
 
@@ -417,10 +373,10 @@ async function main() {
   /**
    * Shows `origin` in the window: its web app, signed in or not. Nothing stops: the servers the app keeps go on in
    * the background, the one the window showed among them. The UI showing loses the bridge and the sign-in first.
-   * Resolves with whether the window shows it: a person with unsaved changes may stay (`agreeToLeave`).
+   * Resolves with whether the window shows it: a person with unsaved changes may stay (`MainWindow.agreeToLeave`).
    */
   async function switchServer(origin: string): Promise<boolean> {
-    if (origin !== account.server && !(await agreeToLeave(`Showing ${hostOf(origin)}`))) {
+    if (origin !== account.server && !(await mainWindow.agreeToLeave(`Showing ${hostOf(origin)}`))) {
       // The click has checked it in the Server menu already.
       menuServers = "";
       renderMenus();
@@ -524,10 +480,9 @@ async function main() {
 
   /** What the app menu's items do. */
   const focusedContents = () => (BrowserWindow.getFocusedWindow() ?? mainWindow.window)?.webContents;
-  /** That window's history, while Back and Forward may take a step in it. */
-  const focusedSteps = () => {
+  const step = (offset: -1 | 1) => {
     const contents = focusedContents();
-    return contents && mainWindow.takesSteps(contents) ? contents.navigationHistory : null;
+    if (contents && !contents.isDestroyed()) mainWindow.step(contents, offset);
   };
   const menuActions: MenuActions = {
     newChat: () => navigate({ view: "new-chat" }),
@@ -540,19 +495,12 @@ async function main() {
     reload: () => {
       const contents = focusedContents();
       if (!contents || contents.isDestroyed()) return;
-      if (contents !== mainWindow.window?.webContents) contents.reload();
       // The shell page chooses again (a retry); the web app reloads the page it shows.
-      else if (mainWindow.target.kind === "shell") void reloadUi(true);
-      else mainWindow.reload();
+      if (contents === mainWindow.window?.webContents && mainWindow.target.kind === "shell") void reloadUi(true);
+      else mainWindow.reload(contents);
     },
-    back: () => {
-      const history = focusedSteps();
-      if (history?.canGoBack()) history.goBack();
-    },
-    forward: () => {
-      const history = focusedSteps();
-      if (history?.canGoForward()) history.goForward();
-    },
+    back: () => step(-1),
+    forward: () => step(1),
     toggleDevTools: () => focusedContents()?.toggleDevTools(),
     quit: () => app.quit(),
   };
@@ -1065,7 +1013,7 @@ async function main() {
       const local = typeof value?.local === "string" && value.local.trim() ? value.local.trim() : null;
       if (source === "local" && !parseUiHostSource(local))
         throw new Error("A local UI is a folder with index.html (its full path), an http://localhost address, or a server's https:// address.");
-      if (!(await agreeToLeave("Showing another UI"))) return settings().ui;
+      if (!(await mainWindow.agreeToLeave("Showing another UI"))) return settings().ui;
       updateSettings((current) => {
         current.ui = { source, local };
       });
@@ -1200,11 +1148,13 @@ async function main() {
     else mainWindow.show();
   };
 
-  let quitAsked = false;
+  /** When the uninstaller last asked the app to quit. It repeats that until the app has ended (`quitTheOther`), also once the
+   * person wants to keep unsaved changes: only a later uninstaller asks anew. */
+  let quitAskedAt = Number.NEGATIVE_INFINITY;
   app.on("second-instance", (_event, argv) => {
     if (argv.includes(QUIT_SWITCH)) {
-      if (!quitAsked) app.quit();
-      quitAsked = true;
+      if (performance.now() - quitAskedAt > 5_000) app.quit();
+      quitAskedAt = performance.now();
       return;
     }
     const link = argv.find((value) => value.startsWith(`${APP_SCHEME}://`));
@@ -1227,8 +1177,8 @@ async function main() {
   let stoppedClients = false;
   // A logout or shutdown is never held up: the clients get the system's own stop.
   let systemEnding = false;
-  // The person agreed to stop the macOS VM's setup that runs (quitting, or restarting to update).
-  let setupStopAgreed = false;
+  // The person agreed to what goes with the app: unsaved changes, and a macOS VM's setup.
+  let quitAgreed = false;
   let setupStopAsked: Promise<boolean> | null = null;
   /** Asks before the app quits or restarts while it sets up a macOS VM: setup stops then, and goes on where it stopped
    * when it starts again. Resolves with whether to go ahead. */
@@ -1270,14 +1220,13 @@ async function main() {
   }
 
   async function restartIntoUpdate(): Promise<void> {
-    if (macosVm?.running()) {
-      if (!askedByPerson || !(await agreeToStopSetup("restart"))) return;
-      setupStopAgreed = true;
-    }
+    if (macosVm?.running() && (!askedByPerson || !(await agreeToStopSetup("restart")))) return;
     await updates.prepare();
     // By itself it restarts only while nothing runs: a newer version may have taken a while to download. A click of
     // the person's meanwhile goes ahead.
     if (!askedByPerson && (await restartBlocker()) && !askedByPerson) return;
+    // A click asks about unsaved changes, before anything stops.
+    if (askedByPerson && !(await mainWindow.agreeToLeave("Restarting to update"))) return;
     const record = restartRecord(!askedByPerson);
     let stopped = false;
     try {
@@ -1299,13 +1248,14 @@ async function main() {
         stoppedClients = true;
         // The window closes for real now, instead of hiding in the tray.
         mainWindow.quitting = true;
+        mainWindow.discarding = !record.automatic;
       });
     } catch (error) {
       // The app didn't restart: it goes on, and what it stopped starts again.
       if (stopped) {
         stoppedClients = false;
-        setupStopAgreed = false;
         mainWindow.quitting = false;
+        mainWindow.discarding = false;
         updateSettings((current) => {
           current.afterRestart = null;
         });
@@ -1351,16 +1301,19 @@ async function main() {
     if (await mainWindow.holdsUnsavedWork()) return "a page of the app holds unsaved work, or doesn't answer";
     return null;
   }
+  /** Quits once the person agreed to what goes with the app. Nothing has stopped until then. */
+  async function quitOnceAgreed(): Promise<void> {
+    if (!(await mainWindow.agreeToLeave("Quitting")) || !(await agreeToStopSetup("quit"))) return;
+    quitAgreed = true;
+    mainWindow.discarding = true;
+    await Promise.race([macosVm?.stop("The app quit."), new Promise((resolve) => setTimeout(resolve, 25_000))]);
+    app.quit();
+  }
   app.on("before-quit", (event) => {
-    // A macOS VM's setup stops with the app, once the person agrees (a logout or shutdown doesn't wait for that).
-    if (!setupStopAgreed && !systemEnding && macosVm?.running()) {
+    // A logout or shutdown doesn't wait for an answer, and a restart into an update has had it.
+    if (!quitAgreed && !stoppedClients && !systemEnding) {
       event.preventDefault();
-      void agreeToStopSetup("quit").then(async (quit) => {
-        if (!quit) return;
-        setupStopAgreed = true;
-        await Promise.race([macosVm?.stop("The app quit."), new Promise((resolve) => setTimeout(resolve, 25_000))]);
-        app.quit();
-      });
+      void quitOnceAgreed();
       return;
     }
     mainWindow.quitting = true;

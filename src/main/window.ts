@@ -2,6 +2,7 @@ import { app, BrowserWindow, nativeTheme, screen, shell, type WebContents, type 
 import { APP_NAME } from "../shared/app-name";
 import type { DesktopEvent, DesktopUiKind } from "../shared/bridge";
 import { isDevelopment, isOfficial, SHELL_ORIGIN, UI_PARTITION } from "./build-info";
+import { showMessageBox } from "./dialogs";
 import { log } from "./log";
 import { openOtherLink } from "./other-links";
 import { shellAvailable } from "./protocol";
@@ -31,6 +32,10 @@ export type ShellState =
 /** How a page that the app loads comes into the window (`MainWindow.load`): in the place of all that it showed, over the page
  * it shows (the server picker), or as a step back to the page that the picker lies over (its Cancel). */
 type Arrival = "instead" | "over" | "back";
+
+/** What takes a page away, as the question about its unsaved changes names it, and how to do it again once the person
+ * agreed. */
+type Leaving = { contents: WebContents; what: string; again: () => void };
 
 /** An http(s) URL that may be handed to the system browser. */
 export function externalUrl(value: string): string | null {
@@ -67,6 +72,14 @@ export function shellTarget(state: ShellState): UiTarget {
             ? state.detail
             : null;
   return { kind: "shell", url: `${SHELL_ORIGIN}/?${query}`, origin: SHELL_ORIGIN, notice };
+}
+
+/** Shows a window in front. A Mac brings the app there only when told to, as after Quit in the Dock or the menu bar. */
+function toFront(window: BrowserWindow): void {
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+  if (process.platform === "darwin") app.focus({ steal: true });
 }
 
 /** How long a page may take to say whether it holds unsaved work, and how long while the person waits for that. */
@@ -122,6 +135,14 @@ export class MainWindow {
   private arriving: Arrival | null = null;
   /** Another step or page began in the window since the app began to load that one. */
   private crossed = false;
+  /** While the app asks about unsaved changes. `again`: opens the question anew, in front and with the keys. */
+  private question: { again: () => void } | null = null;
+  /** What takes a page away just now, until it goes or refuses. A step through the history shows by itself. */
+  private leaving: Leaving | null = null;
+  /** The page that goes with its unsaved changes: the person agreed. */
+  private released: WebContents | null = null;
+  /** Every page goes with them: the person agreed to quit, or to restart into an update. */
+  discarding = false;
   /** What the windows' titles end with: the shown server's host, while the app keeps more than one server. */
   private titleSuffix: string | null = null;
 
@@ -144,12 +165,68 @@ export class MainWindow {
     return (await Promise.all(this.windows().map((window) => askPage(window.webContents)))).includes(true);
   }
 
-  /** The windows whose unsaved work would go with a change of server, the main one first. The main window's page doesn't
-   * count once the app is replacing it. */
-  async unsavedWindows(): Promise<BrowserWindow[]> {
+  /** The windows with unsaved work, the main one first. The main window's page doesn't count once the app is replacing it. */
+  private async unsavedWindows(): Promise<BrowserWindow[]> {
     const windows = this.windows().filter((window) => window !== this.window || (this.target.kind !== "shell" && !this.arriving));
     const unsaved = await Promise.all(windows.map((window) => askPage(window.webContents, true)));
     return windows.filter((window, index) => unsaved[index] && !window.isDestroyed());
+  }
+
+  /**
+   * Asks before the app takes away pages with unsaved changes: to show another server, which also closes the windows beside
+   * the main one, to quit, or to restart into an update (`what`). Resolves with whether to go ahead. It comes before anything
+   * else of these: pages that stay keep their bridge and sign-in, and the clients run on.
+   */
+  async agreeToLeave(what: string): Promise<boolean> {
+    const also = (others: number) => (others === 0 ? "" : others === 1 ? " and another window with unsaved changes" : ` and ${others} other windows with unsaved changes`);
+    return (await this.askToDiscard(() => this.unsavedWindows(), (others) => `${what} closes this page${also(others)}.`)) !== false;
+  }
+
+  /** Asks about a page that refused to go, and has it go once the person agreed. */
+  private async askForPage({ contents, what, again }: Leaving): Promise<void> {
+    const window = BrowserWindow.fromWebContents(contents);
+    // A frame in the page can refuse too. Only the page's own unsaved changes count.
+    const unsaved = async () => (window && (await askPage(contents, true)) ? [window] : []);
+    if (!(await this.askToDiscard(unsaved, () => `${what} loses them.`)) || contents.isDestroyed()) return;
+    this.released = contents;
+    again();
+  }
+
+  /** The question, on the first of the windows that `find` finds; `detail` is told how many others there are. Resolves with
+   * the person's answer, or null where nothing is unsaved. */
+  private async askToDiscard(find: () => Promise<BrowserWindow[]>, detail: (others: number) => string): Promise<boolean | null> {
+    // One question at a time, for what it names. Anything else meanwhile only brings it forward again.
+    if (this.question) {
+      this.question.again();
+      return false;
+    }
+    const question = { again: () => {} };
+    this.question = question;
+    try {
+      const [window, ...others] = await find();
+      if (!window) return null;
+      for (;;) {
+        // A window shown over the question, or under it, takes the keys from it: on Windows, Escape then goes to the page.
+        // Nothing gives them back to a message box but a new one.
+        const closing = new AbortController();
+        question.again = () => closing.abort();
+        toFront(window);
+        const { response } = await showMessageBox(window, {
+          type: "warning",
+          buttons: ["Discard", "Cancel"],
+          defaultId: 1,
+          cancelId: 1,
+          noLink: true,
+          title: APP_NAME,
+          message: "Discard your unsaved changes?",
+          detail: detail(others.length),
+          signal: closing.signal,
+        });
+        if (!closing.signal.aborted || window.isDestroyed()) return response === 0;
+      }
+    } finally {
+      this.question = null;
+    }
   }
 
   /** Ends every window's title with `suffix` (the shown server's host), or with nothing. */
@@ -245,10 +322,8 @@ export class MainWindow {
   show(above = false): void {
     if (!this.window || this.window.isDestroyed()) this.create(true);
     const window = this.window!;
-    if (window.isMinimized()) window.restore();
-    window.show();
-    window.focus();
-    if (process.platform === "darwin") app.focus({ steal: true });
+    toFront(window);
+    this.question?.again();
     if (above && process.platform === "win32") {
       window.setAlwaysOnTop(true);
       window.setAlwaysOnTop(false);
@@ -361,11 +436,6 @@ export class MainWindow {
       if (this.target.kind === "server") void this.load(shellTarget({ state: "unreachable", server: this.target.origin, detail: description }));
       else if (this.target.kind === "local") void this.load(shellTarget({ state: "local", detail: `The local UI didn't load (${description}).` }));
     });
-    // The person was asked before (`agreeToLeave` in main.ts), and the page has lost the bridge and the sign-in by now: it
-    // can't refuse to go.
-    contents.on("will-prevent-unload", (event) => {
-      if (this.arriving) event.preventDefault();
-    });
     contents.on("did-start-navigation", ({ isMainFrame, url }) => {
       if (isMainFrame && originOf(url) !== this.target.origin) this.crossed = true;
     });
@@ -382,11 +452,6 @@ export class MainWindow {
       log.error(`The UI's process ended: ${details.reason} (${details.exitCode})`);
       if (details.reason !== "clean-exit" && !this.quitting) setTimeout(() => this.reload(), 1_000);
     });
-    // Chromium follows a mouse's side buttons through the history by itself. (Electron's types leave these two out.)
-    contents.on("before-mouse-event", (event, mouse) => {
-      const button: string | undefined = mouse.button;
-      if ((button === "back" || button === "forward") && !this.takesSteps(contents)) event.preventDefault();
-    });
     contents.on("console-message", (details) => {
       if (details.level === "error") log.warn(`[page] ${details.message} (${details.sourceId}:${details.lineNumber})`);
     });
@@ -402,6 +467,7 @@ export class MainWindow {
     this.followTitle(window);
     this.secure(window.webContents, false);
     window.once("ready-to-show", () => window.show());
+    window.on("close", () => (this.leaving = { contents: window.webContents, what: "Closing this window", again: () => window.destroy() }));
     window.on("closed", () => this.extras.delete(window));
     log.info(`Opening ${url} in an app window`);
     void window.loadURL(url).catch(() => undefined);
@@ -454,8 +520,8 @@ export class MainWindow {
       // did-fail-load handles the rest.
       if (target.kind === "shell" && !this.crossed) log.error("The shell page didn't load:", error instanceof Error ? error.message : String(error));
     }
-    // A step that the person took just before can begin after this load and take its place: a mouse's side button and the
-    // page's own Back count only once the page has got to them. The app's page still has to come.
+    // A step that the person took just before can begin after this load and take its place: the page's own Back counts only
+    // once the page has got to it. The app's page still has to come.
     if (this.crossed && this.arriving && this.target === target && !window.isDestroyed()) await this.load(target, arrival);
   }
 
@@ -475,18 +541,21 @@ export class MainWindow {
     }
   }
 
-  /** Whether Back and Forward may take a step in `contents` now. In the main window they stay within the UI that it shows:
-   * they lead nowhere from the app's own page, nor while the app's next page is on its way. */
-  takesSteps(contents: WebContents): boolean {
-    return contents !== this.window?.webContents || (this.target.kind !== "shell" && !this.arriving);
+  /** Takes a step back (-1) or forward (1) in `contents`. In the main window steps stay within the UI that it shows: they
+   * lead nowhere from the app's own page, nor while the app's next page is on its way. */
+  step(contents: WebContents, offset: -1 | 1): void {
+    if (contents === this.window?.webContents && (this.target.kind === "shell" || this.arriving)) return;
+    if (contents.navigationHistory.canGoToOffset(offset)) contents.navigationHistory.goToOffset(offset);
   }
 
-  /** Loads the main window's page again. One that the app is replacing doesn't come back: the next one's load starts over. */
-  reload(): void {
-    const window = this.window;
-    if (!window || window.isDestroyed()) return;
-    if (this.arriving) void this.load(this.target, this.arriving);
-    else window.webContents.reload();
+  /** Loads a window's page again, the main one's by default. One that the app is replacing doesn't come back: the next one's
+   * load starts over. */
+  reload(contents = this.window?.webContents): void {
+    if (!contents || contents.isDestroyed()) return;
+    if (contents === this.window?.webContents && this.arriving) return void this.load(this.target, this.arriving);
+    const again = () => contents.reload();
+    this.leaving = { contents, what: "Reloading", again };
+    again();
   }
 
   /** Shows the shell page that says why `target` doesn't run in the app unless it calls the bridge within `ms`: from its
@@ -535,6 +604,38 @@ export class MainWindow {
    * opened as new windows open in an app window, and its API links download; frames never show the app's own pages or
    * local files. */
   private secure(contents: WebContents, main: boolean) {
+    // A page with unsaved changes refuses to go. It can't once the person agreed, or once the app has taken its bridge and
+    // sign-in to show another one. It stays as it is where the system ends, and where the app restarts by itself.
+    contents.on("will-prevent-unload", (event) => {
+      if ((main && this.arriving) || this.discarding || this.released === contents) return event.preventDefault();
+      const leaving = this.leaving?.contents === contents ? this.leaving : null;
+      this.leaving = null;
+      if (this.quitting) return;
+      // Of a step through the history, also the page's own, the entry that it led to counts as the current one until now.
+      const history = contents.navigationHistory, to = history.getActiveIndex();
+      setImmediate(() => {
+        if (contents.isDestroyed()) return;
+        const offset = to - history.getActiveIndex();
+        if (offset) void this.askForPage({ contents, what: offset < 0 ? "Going back" : "Going forward", again: () => history.goToIndex(to) });
+        else if (leaving) void this.askForPage(leaving);
+        // What nobody named is the page's own reload. In the window that the person uses it is theirs, such as a click in the
+        // web app. In the background the page does it by itself, as for a new version: asking would bring its window up.
+        else if (BrowserWindow.fromWebContents(contents)?.isFocused()) void this.askForPage({ contents, what: "Reloading", again: () => contents.reload() });
+      });
+    });
+    contents.on("did-start-navigation", () => {
+      if (this.leaving?.contents === contents) this.leaving = null;
+    });
+    contents.on("did-navigate", () => {
+      if (this.released === contents) this.released = null;
+    });
+    // Chromium would follow a mouse's side buttons by itself. (Electron's types leave these two out.)
+    contents.on("before-mouse-event", (event, mouse) => {
+      const button: string | undefined = mouse.button;
+      if (button !== "back" && button !== "forward") return;
+      event.preventDefault();
+      if (mouse.type === "mouseUp") this.step(contents, button === "back" ? -1 : 1);
+    });
     contents.on("will-navigate", (event) => {
       if (!event.isMainFrame) return;
       // Only the page itself (or the app) moves the window: an iframe (an MCP App, an embed) that navigates the

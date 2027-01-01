@@ -129,7 +129,9 @@ Octomerge Connect keeps its sign-in in `~/.otti-connect`, one server's at a time
 another server's with its sign-in and agents in a folder of its own.
 
 Closing the window keeps the app running in the tray. Quit it from the tray's menu; quitting stops
-the worker and browser the app started, for every server. Signing out asks first: it signs out `otti`, `otti-worker`
+the worker and browser the app started, for every server. If a window holds unsaved changes, quitting,
+**Restart to update**, **Reload** and closing a second window ask before they discard them, and before
+anything stops. Signing out asks first: it signs out `otti`, `otti-worker`
 and `otti-browser` on the computer too, since they share the sign-in. A sign-in made with a device
 code is revoked; an API key is only forgotten on this computer, since you may use it elsewhere too
 (revoke it in the web app's Settings → CLI & API).
