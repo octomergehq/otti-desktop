@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -41,6 +41,23 @@ const ASKED_CHECK_GAP_MS = 30_000;
 const RESTART_MS = 60_000;
 
 type Mode = { mode: "automatic" | "manual" | "none"; reason: string | null; install: InstallKind | null; unattended: boolean };
+
+/**
+ * Windows' updater. electron-updater quits the app whether or not Windows let the new version's installer start, and
+ * Windows doesn't always: Smart App Control refuses an unsigned one that Microsoft doesn't know yet. The app would then be
+ * gone, with everything it runs, until somebody opened it. This one quits only once the installer runs.
+ */
+class WindowsUpdater extends NsisUpdater {
+  protected override doInstall(): boolean {
+    const installer = this.installerPath;
+    if (!installer) throw new Error("No update is ready to install.");
+    // Throws where Windows refuses it, or has no process ID and says why in an event. Either way the app stays.
+    const started = spawn(installer, ["--updated", "/S", "--force-run"], { detached: true, stdio: "ignore" });
+    started.once("error", (error) => this.dispatchError(error));
+    started.unref();
+    return started.pid !== undefined;
+  }
+}
 
 type UpdateEvents = {
   status: [UpdateStatus];
@@ -154,9 +171,13 @@ export class Updates extends EventEmitter<UpdateEvents> {
       });
     } catch (error) {
       if (failed) updater.removeListener("error", failed);
-      this.error = describeUpdateError(error);
-      this.setState("ready");
-      throw error;
+      const why = describeUpdateError(error);
+      this.error = why;
+      // The downloaded file is gone, such as after a virus scanner took it: the next check downloads it again.
+      const gone = (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
+      if (gone) this.ready = null;
+      this.setState(gone ? "error" : "ready");
+      throw new Error(why, { cause: error });
     }
   }
 
@@ -244,7 +265,7 @@ export class Updates extends EventEmitter<UpdateEvents> {
   private createUpdater(): AppUpdater {
     // One byte range per request: the release host's CDN answers a single range, not several in one request.
     const options = { provider: "generic" as const, url: UPDATE_FEED!, useMultipleRangeRequest: false };
-    const updater = process.platform === "darwin" ? new MacUpdater(options) : process.platform === "win32" ? new NsisUpdater(options) : new AppImageUpdater(options);
+    const updater = process.platform === "darwin" ? new MacUpdater(options) : process.platform === "win32" ? new WindowsUpdater(options) : new AppImageUpdater(options);
     // Downloads start only after the check's files are checked (feedRefusal).
     updater.autoDownload = false;
     // Squirrel.Mac's install when the app quits replaces the app in one step. The Windows installer
@@ -403,6 +424,10 @@ function describeUpdateError(error: unknown): string {
   const text = describeError(error).split("\n")[0] ?? "";
   if (/ERR_UPDATER_INVALID_SIGNATURE|not signed by the application owner/i.test(text)) return "The new version's signature doesn't match this app's: it wasn't installed.";
   if (/code (failed to satisfy|signature)/i.test(text)) return "The new version's signature doesn't match this app's: it wasn't installed.";
+  // The Windows installer, with its path or without.
+  const notStarted = process.platform === "win32" ? /^spawn (?:.+ )?(E?[A-Z]+)$/.exec(text)?.[1] : null;
+  if (notStarted === "ENOENT") return "The downloaded installer of the new version is gone. Check now downloads it again.";
+  if (notStarted) return "Windows didn't let the new version's installer start. Smart App Control refuses programs that Microsoft doesn't know yet: try again tomorrow.";
   return text.length > 300 ? `${text.slice(0, 300)}…` : text || "Unknown error";
 }
 

@@ -188,7 +188,13 @@ async function main() {
       const url = download ? externalUrl(download) : null;
       if (url) void shell.openExternal(url);
     },
-    installUpdate: () => void installUpdate(true).catch((error) => log.warn("Can't install the update:", describeError(error))),
+    installUpdate: () =>
+      void installUpdate(true).catch((error: unknown) => {
+        log.warn("Can't install the update:", describeError(error));
+        // Nothing else says so to who clicked in the tray.
+        const detail = error instanceof Error ? error.message : String(error);
+        void showMessageBox(windowForDialog(), { type: "warning", buttons: ["OK"], noLink: true, title: APP_NAME, message: "Couldn't restart to update", detail });
+      }),
     setUpMacosVm: () => showMacosVmSetup(),
     quit: () => app.quit(),
   });
@@ -1267,6 +1273,9 @@ async function main() {
         });
         for (const [origin, kinds] of Object.entries(record.clients)) void runtimes.get(origin)?.supervisor.startAgain(kinds);
       }
+      // It doesn't try that version by itself again (`autoUpdateTried`), so it is the person's from now on.
+      const { ready } = updates.status();
+      if (record.automatic && ready && settings().autoUpdateTried === ready) announceUpdate(ready, true);
       throw error;
     }
   }
