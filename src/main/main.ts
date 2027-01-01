@@ -14,6 +14,7 @@ import {
   type MenuItem,
   type NotificationRequest,
   type ServerAccount,
+  type SignInOptions,
   type UiSource,
   type UpdateStatus,
 } from "../shared/bridge";
@@ -39,7 +40,7 @@ import { Notifications } from "./notifications";
 import { registerAppScheme, serveShellPage, shellDirectory } from "./protocol";
 import { fetchBootstrap, resolveClientRelease, type DesktopBootstrap } from "./server-info";
 import { hostOf, type ServerChoice } from "./server-menu";
-import { chatNotificationChange, MAX_SERVERS, settings, updateSettings, type AfterRestart } from "./settings";
+import { chatNotificationChange, MAX_SERVERS, settings, updateSettings, withdrawConsent, type AfterRestart } from "./settings";
 import { Supervisor, type Person } from "./supervisor";
 import { isWorkerKind, WORKER_KINDS } from "./this-computer";
 import { AppTray, assetsDirectory, TRAY_NAME, type TrayServer } from "./tray";
@@ -47,7 +48,7 @@ import { parseUiHostSource, UiHost } from "./ui-host";
 import { installUiSession } from "./ui-session";
 import { acceptedDownloadUrl, Updates } from "./updates";
 import { externalUrl, MainWindow, shellTarget, type UiTarget } from "./window";
-import { noteWorkerFolders } from "./worker-folder";
+import { CHOOSES_WORKER_FOLDER, noteWorkerFolders } from "./worker-folder";
 
 const CAPABILITIES: DesktopCapability[] = [
   "local-clients",
@@ -63,8 +64,8 @@ const CAPABILITIES: DesktopCapability[] = [
   "chrome-when-needed",
   "chat-notifications",
   "local-remote",
-  // Octomerge Connect doesn't run on Windows.
-  ...(process.platform === "win32" ? [] : (["start-together"] as const)),
+  "start-at-sign-in",
+  ...(CHOOSES_WORKER_FOLDER ? (["worker-folder"] as const) : []),
   ...(macosVmSupported() ? (["macos-vms"] as const) : []),
   ...(isOfficial ? [] : (["ui-source"] as const)),
 ];
@@ -128,6 +129,8 @@ async function main() {
     leftOut: (origin) => runtimeOf(origin).supervisor.leaveConnectOut(),
     end: (origin) => runtimeOf(origin).supervisor.endConnectSignIn(),
   });
+  /** What the person chose beside the button of the sign-in under way: whether their agents work on this computer. */
+  let chosenAtSignIn: { origin: string; agentsWorkHere: boolean } | null = null;
   const updates = new Updates();
   let pendingNavigation: DesktopEvent | null = null;
   // A fork's UI (builds from source): served on this computer, its API requests passed to the connected server.
@@ -162,8 +165,9 @@ async function main() {
     });
   });
   const tray = new AppTray({
-    startClient: (origin, kind) => void runtimes.get(origin)?.supervisor.start(kind, {}, true),
+    startClient: (origin, kind) => void runtimes.get(origin)?.supervisor.start(kind, {}, { person: true }),
     stopClient: (origin, kind) => void runtimes.get(origin)?.supervisor.stop(kind),
+    showThisComputer: (origin) => void showServer(origin).then(() => navigate({ view: "settings" })),
     openSession: (origin, sessionId) => void openSession(origin, sessionId),
     newChat: () => navigate({ view: "new-chat" }),
     showWindow: () => mainWindow.show(),
@@ -252,13 +256,8 @@ async function main() {
     return window;
   }
 
-  /** Native dialogs of the clients' supervisors: a server's request to install and run a client here. */
+  /** Native dialogs of the clients' supervisors: the folder of this computer's worker, on Windows. */
   const person: Person = {
-    confirm: async (message, detail, decline, other) => {
-      const buttons = ["Allow", ...(other ? [other] : []), decline], cancel = buttons.length - 1;
-      const { response } = await showMessageBox(windowForDialog(), { type: "question", buttons, defaultId: cancel, cancelId: cancel, noLink: true, title: APP_NAME, message, detail });
-      return response === 0 || (response !== cancel && "other");
-    },
     chooseFolder: async (start) => {
       const chosen = await showOpenDialog(windowForDialog(), { title: "Choose the folder for your projects", buttonLabel: "Choose", defaultPath: start, properties: ["openDirectory", "createDirectory", "dontAddToRecent"] });
       return chosen.canceled ? null : (chosen.filePaths[0] ?? null);
@@ -306,6 +305,7 @@ async function main() {
       if (origin === account.server) send({ type: "clients", clients });
       renderTray();
     });
+    runtime.supervisor.on("allowed", () => send({ type: "app-settings", settings: visibleAppSettings() }));
     runtime.feed.on("needs-you", () => {
       updateBadge();
       renderTray();
@@ -811,7 +811,11 @@ async function main() {
   });
   account.on("sign-in", (signIn) => {
     send({ type: "sign-in", signIn: signIn.state === "approved" ? { ...signIn, account: visibleAccount(signIn.account) } : signIn });
-    if (signIn.state === "approved") mainWindow.show(true);
+    if (signIn.state !== "approved") return;
+    mainWindow.show(true);
+    const chosen = chosenAtSignIn;
+    chosenAtSignIn = null;
+    if (chosen?.origin === signIn.account.baseUrl) void runtimeOf(chosen.origin).supervisor.startAfterSignIn(chosen.agentsWorkHere);
   });
   account.on("unauthorized", (origin) => checkSignInSoon(origin));
   // otti on this computer signed in or out somewhere, or a sign-in was swapped for the current format (by the app or
@@ -841,15 +845,20 @@ async function main() {
         }
         return visibleAccount(await account.refresh());
       }
-      // A UI loses the bridge and the sign-in before the switch: it never acts with another server's sign-in.
-      const fromUi = mainWindow.target.kind !== "shell";
-      await switchServer(origin);
-      // The page that asked is about to be replaced and no longer trusted: it learns nothing of the other server's sign-in.
-      if (fromUi) return { baseUrl: origin, signedIn: false, user: null, scopes: [], canRunWorker: false, credentialFile: null, recentServers: [], problem: null } satisfies ServerAccount;
-      return visibleAccount(account.account(origin));
+      // Another server is the person's own choice, since they let it run programs here: only the app's own page switches.
+      // A server's page gets the app to show that page, and learns nothing of another server's sign-in.
+      if (mainWindow.target.kind === "shell") await switchServer(origin);
+      else await showServerPicker();
+      return visibleAccount(account.account());
     },
-    signIn: async () => {
-      const state = await account.signIn();
+    // `clicked`, here and below, is the preload's word: a click or key press of the person's asked for it. Without one,
+    // nothing is started that they never started here.
+    signIn: async (options: SignInOptions | undefined, clicked: boolean) => {
+      const origin = account.server, agentsWorkHere = typeof options?.agentsWorkHere === "boolean" ? options.agentsWorkHere : null;
+      const supervisor = origin === null ? null : runtimeOf(origin).supervisor;
+      chosenAtSignIn = origin && agentsWorkHere !== null && (clicked === true || !agentsWorkHere) ? { origin, agentsWorkHere } : null;
+      if (clicked === true && agentsWorkHere) supervisor?.letAgentsWorkAgain();
+      const state = await account.signIn(clicked === true && agentsWorkHere !== false && supervisor?.mayStart("connect") === true);
       return state.state === "approved" ? { ...state, account: visibleAccount(state.account) } : state;
     },
     chooseServer: () => showServerPicker(),
@@ -889,7 +898,6 @@ async function main() {
     },
     // The shown server's clients. The statuses, and a new look at this computer's workers (an event follows).
     clients: () => shownRuntime().supervisor.statusesChecked(),
-    // `clicked` is the preload's word: a click or key press of the person's asked for it.
     startClient: async (kind: LocalClientKind, options: { label?: string } | undefined, clicked: boolean) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
       const supervisor = shownRuntime().supervisor;
@@ -898,10 +906,9 @@ async function main() {
       const refused = await supervisor.refusal(kind, start);
       if (refused) return refused;
       // Answers at once ("installing", or why it can't start); "clients" events follow the rest.
-      supervisor.start(kind, start, clicked === true, isWorkerKind(kind)).catch((error) => log.error(`Starting the ${kind} failed:`, error));
+      supervisor.start(kind, start, { person: clicked === true, checked: isWorkerKind(kind) }).catch((error) => log.error(`Starting the ${kind} failed:`, error));
       return supervisor.status(kind);
     },
-    startTogether: (clicked: boolean) => shownRuntime().supervisor.startTogether(clicked === true),
     stopClient: (kind: LocalClientKind) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
       return shownRuntime().supervisor.stop(kind);
@@ -910,6 +917,7 @@ async function main() {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
       return shownRuntime().supervisor.setAutoStart(kind, autoStart === true, clicked === true);
     },
+    chooseWorkerFolder: () => shownRuntime().supervisor.chooseWorkerFolder(),
     clientLog: (kind: LocalClientKind) => {
       if (!CLIENT_KINDS.has(kind)) throw new Error("Unknown client.");
       return shownRuntime().supervisor.clientLog(kind);
@@ -1050,12 +1058,7 @@ async function main() {
       // A macOS VM's setup for that server stops too: it runs what the server's registry installed.
       await macosVm?.stopFor(String(server), "Its server's permission to install and run software on this computer was withdrawn.");
       if (runtime) await runtime.supervisor.revokeConsent();
-      else
-        updateSettings((current) => {
-          delete current.clientConsent[String(server)];
-          delete current.autoStart[String(server)];
-          delete current.stoppedFromAccount[String(server)];
-        });
+      else withdrawConsent(String(server));
       // The macOS VMs run on; the app lists them without that server's otti-macos-vm.
       void macosVms?.refresh();
       const next = visibleAppSettings();

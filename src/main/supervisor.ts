@@ -9,13 +9,13 @@ import { CONNECT_NAME } from "../shared/app-name";
 import type { ClientStartOptions, LocalClientKind, LocalClientState, LocalClientStatus, StoppedFromAccount } from "../shared/bridge";
 import { appPath } from "./build-info";
 import { clientEnd, failureText, failureWords, stoppedFromAccountIn } from "./client-exit";
-import { describeError, requestJson } from "./http";
+import { describeError, requestJson, sleep } from "./http";
 import { log, RotatingLog } from "./log";
 import { binIn, clientEnvironment, installedVersionIn, installVerifiedPackages } from "./install";
 import { ensureGit, ensureNodeRuntime, ensureRuntime, hasGitBash, ownGitDirectory, type BunRuntime, type NodeRuntime } from "./runtime";
 import type { ClientRelease } from "./server-info";
-import { consentCovers, rememberConsent, settings, updateSettings } from "./settings";
-import { ASKS_WORKER_FOLDER, folderIn, folderProblem, otherFolderFrom, rememberWorkerFolder, workerFolder, workerFolderAsked } from "./worker-folder";
+import { consentCovers, rememberConsent, settings, updateSettings, withdrawConsent } from "./settings";
+import { CHOOSES_WORKER_FOLDER, folderIn, folderProblem, otherFolderFrom, rememberWorkerFolder, statesIn, workerFolder, workerFolderSettled } from "./worker-folder";
 import {
   appStateFolder,
   appWorkerRoot,
@@ -37,14 +37,9 @@ import {
 } from "./this-computer";
 
 const KINDS: readonly LocalClientKind[] = [...WORKER_KINDS, "browser", "connect"];
-/** What `startTogether` starts: the person's coding agents, what runs their commands, and their browser. */
-const TOGETHER: readonly LocalClientKind[] = ["connect", "worker", "browser"];
-/** The clients of `startTogether` in the one question about them: what each does for the agents. */
-const TOGETHER_FOR: Partial<Record<LocalClientKind, string>> = {
-  connect: `${CONNECT_NAME}, which runs the coding agents you have on this computer`,
-  worker: "a worker, which runs their commands and keeps your projects",
-  browser: "a browser client, which opens a Chrome of their own when they need one",
-};
+/** How long, at most, the worker's start after a sign-in waits for the coding agents, which the person authorized along
+ * with it (`startAfterSignIn`). */
+const AGENTS_FIRST_MS = 15_000;
 /** How long a stop waits after SIGINT before SIGTERM, and after SIGTERM before SIGKILL. The worker and the browser on
  * Windows, which get Ctrl+C, have as long altogether before the end by force. */
 const STOP_GRACE_MS = 10_000;
@@ -130,11 +125,20 @@ interface RunningRecord {
 
 /** What a supervisor asks the person and tells them, in native dialogs. */
 export interface Person {
-  /** A question with Allow, `decline` and, where something in it can be changed first, `other`. */
-  confirm(message: string, detail: string, decline: string, other?: string): Promise<boolean | "other">;
   /** Lets them choose a folder, from `start` on; null when they closed the dialog. */
   chooseFolder(start: string): Promise<string | null>;
   tell(message: string, detail: string): Promise<void>;
+}
+
+/** Who starts a client, and when. */
+interface StartedBy {
+  /** The person: a click in the window, a menu or the tray, or what they agreed to as they signed in. */
+  person?: boolean;
+  /** The caller looked just now at what holds the app's worker's state (`refusal`), so the start goes ahead at once and
+   * answers "installing". */
+  checked?: boolean;
+  /** What installs before it. It shows as installing meanwhile. */
+  after?: Promise<unknown>;
 }
 
 /** The server a supervisor runs clients for, and its sign-in as the app last checked it. */
@@ -243,14 +247,11 @@ function serverKey(origin: string): string {
  * server the window shows. Everything they keep is the server's own: the installs and logs, the
  * worker's and the browser's state, and Octomerge Connect's sign-in (`connectFolder`).
  */
-export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }> {
+export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]]; allowed: [] }> {
   private readonly processes = new Map<LocalClientKind, ClientProcess>();
   private installing: Promise<void> = Promise.resolve();
-  /** Servers and clients the person declined in this run: only a start of theirs (a click, the tray) asks again, never
-   * a page by itself. */
-  private declined = new Set<string>();
-  /** The questions open now (`consent`): what asks about the same client meanwhile gets the same answer. */
-  private readonly asking = new Map<LocalClientKind, Promise<boolean>>();
+  /** The start of the coding agents that the person authorized with a sign-in in the app (`saveConnectSignIn`). */
+  private agentsStart: Promise<void> = Promise.resolve();
   private release: { origin: string; value: ClientRelease | null; at: number } | null = null;
   /** The account's workers that run on this computer, as the last check found them: the web app's lists mark them
    * "this computer". */
@@ -483,17 +484,43 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     this.emitStatuses();
   }
 
-  /** Whether the person let `kind` run here for the server: they allowed its package, or it was installed under a
-   * permission they gave (a server whose registry or packages changed since asks again when it starts). */
+  /** Whether the person let `kind` run here for the server: they started it here before (`allow`), and didn't withdraw it
+   * since. */
   private letIn(kind: LocalClientKind): boolean {
     const given = settings().clientConsent[this.origin];
     const name = this.packageOf(kind, this.release?.value ?? null);
-    return !!given && ((name !== null && given.packages.includes(name)) || fs.existsSync(this.prefix(kind))) && (kind !== "worker" || workerFolderAsked(this.origin));
+    return !!given && ((name !== null && given.packages.includes(name)) || fs.existsSync(this.prefix(kind))) && (kind !== "worker" || workerFolderSettled(this.origin));
   }
 
   /** Whether `kind` starts with the app: it is set to, and the person let it in here. */
   private autoStartOf(kind: LocalClientKind): boolean {
     return settings().autoStart[this.origin]?.[kind] === true && this.letIn(kind);
+  }
+
+  /** Whether the worker (`entry`) starts with the next sign-in unless the person chooses otherwise there: as they last
+   * decided about its start with the app, and until then yes. Null on a computer that is set up without it, such as one
+   * that they use as a remote alone, where a worker would copy every project: what starts with the app there starts again
+   * with the sign-in, and the person isn't asked. */
+  private startsAtSignIn(entry: ClientProcess): boolean | null {
+    const { worker, ...others } = settings().autoStart[this.origin] ?? {};
+    const starts = entry.stoppedFromAccount ? false : worker;
+    const withoutWorker = Object.values(others).includes(true) || (entry.version === null && this.processes.get("remote")!.version !== null);
+    return starts !== true && withoutWorker ? null : starts !== false;
+  }
+
+  /** Whether `kind` may start by itself after a sign-in: unless the person turned its start with the app off, or let no agents
+   * work here in an earlier one. */
+  mayStart(kind: LocalClientKind): boolean {
+    return settings().autoStart[this.origin]?.[kind] !== false;
+  }
+
+  /** The person signs in with the box ticked. Where they had left it unticked before (`startsAtSignIn`), they changed their
+   * mind: everything for agents may start again. Else what they turned off since stays off. */
+  letAgentsWorkAgain(): void {
+    if (this.startsAtSignIn(this.processes.get("worker")!) !== false) return;
+    updateSettings((current) => {
+      delete current.autoStart[this.origin];
+    });
   }
 
   /** Whether the app runs the client, or is about to: started, adopted from an earlier run, or starting. */
@@ -520,7 +547,13 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       lastError: held && isWorkerKind(kind) ? heldReason(kind, held, this.waitingToStart.has(kind)) : entry.lastError,
       stoppedFromAccount: !held && entry.state === "stopped" ? entry.stoppedFromAccount : null,
       autoStart: this.autoStartOf(kind),
-      ...(kind === "worker" ? { workspace: this.ownWorkspace(entry, held) } : {}),
+      ...(kind === "worker"
+        ? {
+            workspace: this.ownWorkspace(entry, held),
+            startAtSignIn: this.startsAtSignIn(entry),
+            ...(CHOOSES_WORKER_FOLDER ? { folder: { path: workerFolder(this.origin), used: this.workerWasHere() } } : {}),
+          }
+        : {}),
       ...(others ? { otherWorkersHere: others.map(({ label, wsl, workspace }) => ({ label, wsl, workspace })) } : {}),
     };
   }
@@ -572,19 +605,16 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return this.processes.get(kind)?.log.tail() ?? "";
   }
 
-  /** Sets whether `kind` starts with the app. Turned on for a client the person hasn't let in here yet, it asks them
-   * now, as the client's start would, and stays off when they cancel: the app never asks about it when it starts.
-   * `clicked`: a click of theirs turned it on, which asks again for what they declined before; what isn't theirs leaves
-   * that off. */
-  async setAutoStart(kind: LocalClientKind, autoStart: boolean, clicked = false): Promise<LocalClientStatus> {
+  /** Sets whether `kind` starts with the app. Turning it on lets in a client that never ran here, so that takes the
+   * person's own click (`fromPerson`). */
+  async setAutoStart(kind: LocalClientKind, autoStart: boolean, fromPerson = false): Promise<LocalClientStatus> {
     const origin = this.origin;
-    if (autoStart && clicked) this.declined.delete(`${origin}\u0000${kind}`);
-    if (autoStart && this.declined.has(`${origin}\u0000${kind}`)) return this.status(kind);
     if (autoStart && !this.letIn(kind)) {
-      if (unsupportedHere(kind)) return this.status(kind);
+      if (!fromPerson || unsupportedHere(kind)) return this.status(kind);
       const release = await this.currentRelease(true);
       if (!release) throw new Error(`${origin} didn't say which client release to install.`);
-      if ((await this.consent(kind, origin, release)) !== true) return this.status(kind);
+      if (kind === "worker") await this.settleWorkerFolder();
+      this.allow(kind, release);
     }
     updateSettings((current) => {
       current.autoStart[origin] = { ...current.autoStart[origin], [kind]: autoStart };
@@ -608,145 +638,131 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
   }
 
   /**
-   * Whether the person allows `origin` to install and run `kind` here, from the release's registry:
-   * asked in a native dialog the first time, and again when the registry or the packages change.
-   * The server's UI can't answer it: only the main process shows it. Null: they declined before in
-   * this run, and no start of theirs asks again (`declined`), so they weren't asked. `open`: the
-   * question about it that a start found open when it began, answered or not by now.
+   * Lets the server install and run `kind` here. The person's own start of it is the permission: a click in the window or
+   * the tray, or what they chose as they signed in. A page can't give it (`start`). It covers the server's later releases
+   * too, wherever they come from by then, and is kept with what is installed now, which Settings shows and withdraws.
    */
-  private async consent(kind: LocalClientKind, origin: string, release: ClientRelease, open = this.asking.get(kind)): Promise<boolean | null> {
-    if (this.allowed(kind, release)) return true;
-    // An answer about two clients counts for this one with the packages it was about.
-    if (open) return (await open) && this.allowed(kind, release);
-    if (this.declined.has(`${origin}\u0000${kind}`)) return null;
-    return this.ask([kind], release);
+  private allow(kind: LocalClientKind, release: ClientRelease): void {
+    const packages = this.offered(kind, release).map(({ name }) => name);
+    if (consentCovers(this.origin, release.registry, packages)) return;
+    rememberConsent(this.origin, release.registry, packages);
+    this.emit("allowed");
   }
 
-  /** Whether the person allowed everything `kind` installs at the release, from its registry, and where the worker keeps
-   * the projects. */
-  private allowed(kind: LocalClientKind, release: ClientRelease): boolean {
-    return consentCovers(this.origin, release.registry, this.packageNames(kind, release)) && (kind !== "worker" || workerFolderAsked(this.origin));
+  /** Whether the worker has its state in the folder it uses now, and with it the projects: it started there before. */
+  private workerWasHere(label?: string): boolean {
+    return fs.existsSync(workerStateDirectory(this.rootOf("worker"), this.origin, this.workerLabel("worker", label)));
   }
 
-  /** Asks the person about `kinds` in one question, and keeps the answer for each of them: allowed, with the packages it
-   * installs, as if it had been asked alone, or declined. What asks about one of them meanwhile waits for it. */
-  private ask(kinds: LocalClientKind[], release: ClientRelease): Promise<boolean> {
-    const origin = this.origin;
-    const answer = this.answerTo(kinds, release)
-      .then((allowed) => {
-        for (const kind of kinds) {
-          if (allowed) rememberConsent(origin, release.registry, this.packageNames(kind, release));
-          else this.declined.add(`${origin}\u0000${kind}`);
-        }
-        if (!allowed) log.info(`Not installing the ${kinds.join(" and the ")} for ${origin}: the person cancelled.`);
-        return allowed;
-      })
-      .finally(() => {
-        for (const kind of kinds) this.asking.delete(kind);
-      });
-    for (const kind of kinds) this.asking.set(kind, answer);
-    return answer;
+  /** Settles the folder of the worker, which is about to start under `label`, on Windows. Until it has started there, each
+   * start looks at the folder again: much may have happened to one that was chosen a while ago. Throws why it can't be used. */
+  private async settleWorkerFolder(label?: string): Promise<void> {
+    if (!CHOOSES_WORKER_FOLDER) return;
+    const folder = workerFolder(this.origin), problem = this.workerWasHere(label) ? null : await folderProblem(this.origin, folder);
+    if (problem) throw new Error(problem);
+    if (!workerFolderSettled(this.origin)) rememberWorkerFolder(this.origin, folder);
   }
 
-  /** The person's answer to the question. Where it names the worker's folder (`worker-folder.ts`), they can choose another
-   * one first, and the question comes again with that. */
-  private async answerTo(kinds: LocalClientKind[], release: ClientRelease): Promise<boolean> {
-    if (!ASKS_WORKER_FOLDER || !kinds.includes("worker")) return (await this.person.confirm(...this.question(kinds, release, null))) === true;
-    for (let folder = workerFolder(this.origin); ; ) {
-      const answer = await this.person.confirm(...this.question(kinds, release, folder), "Change Folder…");
-      if (!answer) return false;
-      const chosen = answer === "other" ? await this.person.chooseFolder(await otherFolderFrom(folder)) : null, next = chosen === null ? folder : folderIn(chosen);
-      // They closed that dialog.
-      if (answer === "other" && chosen === null) continue;
-      const problem = await folderProblem(next);
-      if (problem) await this.person.tell("Choose another folder for your projects", problem);
-      else if (answer === "other") folder = next;
-      else {
+  /** Lets the person choose the folder where the worker keeps their projects, in the app's own dialog, while it doesn't
+   * run. One that can't work is refused there with why, and they choose again. */
+  async chooseWorkerFolder(): Promise<LocalClientStatus> {
+    if (!CHOOSES_WORKER_FOLDER) throw new Error("The worker's folder can't be chosen on this system.");
+    const entry = this.processes.get("worker")!;
+    const mustStop = () => {
+      if (this.active(entry) || this.startingWhenFree.has("worker") || this.held.worker) throw new Error("Stop the worker first.");
+    };
+    mustStop();
+    const before = workerFolder(this.origin);
+    for (let start = await otherFolderFrom(before); ; ) {
+      const chosen = await this.person.chooseFolder(start);
+      if (chosen === null) return this.status("worker");
+      const folder = folderIn(chosen), problem = await folderProblem(this.origin, folder);
+      if (!problem) {
+        // It may have been started meanwhile, such as from the tray.
+        mustStop();
         rememberWorkerFolder(this.origin, folder);
-        return true;
+        break;
       }
+      await this.person.tell("Choose another folder for your projects", problem);
+      start = chosen;
     }
+    // A start that failed may have done so for the folder before.
+    if (entry.state === "failed") Object.assign(entry, { state: entry.version ? "stopped" : "not-installed", lastError: null });
+    this.emitStatuses();
+    void this.checkThisComputer();
+    const now = workerFolder(this.origin), left = workerStateDirectory(before, this.origin, this.workerLabel("worker"));
+    if (before !== now && fs.existsSync(left)) {
+      // What never synchronizes, and what they changed while the worker was stopped, is only there. Another server's worker
+      // may use that folder too.
+      const others = statesIn(before).some((state) => state !== left);
+      await this.person.tell(
+        "Your projects go to the new folder",
+        others
+          ? `The worker copies them to ${now} when it starts. This server's projects in ${before} no longer synchronize. Copy what is only there, such as .env files.`
+          : `The worker copies them to ${now} when it starts. ${before} no longer synchronizes. Before you delete it, copy what is only there, such as .env files.`,
+      );
+    }
+    return this.status("worker");
   }
 
-  /** The question: a short heading (Windows cuts a long one off, and a server's host name can be long), the details, and
-   * the button that declines. */
-  private question(kinds: LocalClientKind[], release: ClientRelease, folder: string | null): [message: string, detail: string, decline: string] {
-    const host = new URL(this.origin).host;
-    // What a worker's start downloads beside the packages (`launch`), and from where.
-    const also = kinds.includes("worker") && process.platform === "win32" && !hasGitBash() ? "\nAlso: a copy of Git for Windows for the app itself, from github.com" : "";
-    const projects = folder ? `Folder for your projects: ${folder}\n` : "";
-    // Only `startTogether` asks about more than one. What follows from it comes first: a native dialog can't set it in
-    // bold. The packages are in Settings: a newcomer, who meets this question first, can do nothing with their names.
-    if (kinds.length > 1) {
-      const programs = kinds.map((kind) => TOGETHER_FOR[kind]!);
-      const last = programs.pop()!;
-      const [count, list] = programs.length > 1 ? ["three", `${programs.join("; ")}; and ${last}`] : ["two", `${programs[0]}, and ${last}`];
-      return [
-        "Let your agents work on this computer?",
-        `They can then run commands on this computer and use its files, as you can.\n\n${host} asks to install ${count} programs for that: ${list}.\n\n${projects}From: ${release.registry}${also}\nYou can withdraw this in Settings.`,
-        "Not Now",
-      ];
-    }
-    const kind = kinds[0]!;
-    const names = { worker: "the worker", remote: "the remote", browser: "the browser client", connect: CONNECT_NAME };
-    const what = {
-      worker: "It will run commands and open terminals for your agents on this computer.",
-      remote: "It will run commands and open terminals for your agents on this computer.",
-      browser: "It will run a Chrome that your agents control on this computer.",
-      connect: "It will run your coding agents on this computer for that server.",
-    } as const;
-    return [
-      `Install ${names[kind]} on this computer?`,
-      `${host} asks to install and run it here. ${what[kind]}\n\n${projects}Server: ${this.origin}\nPackages: ${this.packageNames(kind, release).join(", ")}\nFrom: ${release.registry}${also}\n\nYou can withdraw this in Settings.`,
-      "Cancel",
-    ];
+  /** Starts `kind`, which the person agreed to as they signed in, now (once `after` is there) and from then on with the
+   * app. Resolves once it runs, or didn't start. */
+  private async startAgreed(kind: LocalClientKind, after?: Promise<unknown>): Promise<void> {
+    await Promise.all([
+      this.start(kind, {}, { person: true, after }).catch((error: unknown) => log.error(`Starting the ${kind} failed:`, error)),
+      // The start says why it fails, too.
+      this.setAutoStart(kind, true, true).catch((error: unknown) => log.warn(`Can't set the ${kind} for ${this.origin} to start with the app:`, describeError(error))),
+    ]);
   }
 
   /**
-   * Starts Octomerge Connect, the worker and the browser, which together let the person's coding agents work on this
-   * computer. One question asks for those the person didn't allow here yet. From then on each is on its own, as if it had
-   * been asked alone: what it installs is asked again when that changes, and one that was declined when the person starts it.
-   * `fromPerson` as in `start`.
+   * What the person chose as they signed in to the app: whether their agents work on this computer. The worker then starts
+   * and, in an account without a computer that keeps its projects, the browser for its agents (unless they turned that off,
+   * `mayStart`), so that a new account has all that its agents need. The coding agents that they authorized along with the
+   * app start on their own (`saveConnectSignIn`). Otherwise nothing that agents use here starts with the app, as it may
+   * have been set to before.
    */
-  async startTogether(fromPerson = false): Promise<LocalClientStatus[]> {
-    const release = await this.currentRelease(true).catch(() => null);
-    const kinds: LocalClientKind[] = [];
-    for (const kind of TOGETHER) {
-      // One that can't run here isn't asked about: a server that offers none, a sign-in without the access it needs, or a
-      // worker whose state another process holds.
-      if (unsupportedHere(kind) || (release && !this.packageNames(kind, release).length)) continue;
-      if ((kind === "worker" && !this.server.canRunWorker()) || (kind === "browser" && !this.server.canRunBrowser()) || (await this.refusal(kind))) continue;
-      // One they declined stays as it is, also where they allowed its packages for another since: the worker and the
-      // remote have the same. A start that isn't theirs would be refused, which reads like a failure.
-      if (!fromPerson && this.declined.has(`${this.origin}\u0000${kind}`)) continue;
-      kinds.push(kind);
+  async startAfterSignIn(agentsWorkHere: boolean): Promise<void> {
+    if (!agentsWorkHere) {
+      for (const kind of KINDS) await this.setAutoStart(kind, false);
+      return;
     }
-    const toAsk = release ? kinds.filter((kind) => !this.allowed(kind, release) && !this.asking.has(kind)) : [];
-    // Asked before they start: each start finds the question about its own client open, and waits for it.
-    if (release && toAsk.length > 1) this.ask(toAsk, release).catch((error: unknown) => log.warn("Can't ask about the agents, the worker and the browser:", describeError(error)));
-    for (const kind of kinds) this.start(kind, {}, fromPerson).catch((error: unknown) => log.error(`Starting the ${kind} failed:`, error));
-    return TOGETHER.map((kind) => this.status(kind));
+    const token = this.server.token();
+    if (!token || !this.server.canRunWorker()) return;
+    // As the account was before this computer.
+    const listed = await this.listWorkers(this.origin, token);
+    if (!this.workerWasHere() && (await this.anotherKeepsProjectsHere(listed ?? []))) {
+      log.info(`Not starting the worker for ${this.origin} after the sign-in: another worker of the account's keeps the projects on this computer.`);
+      return;
+    }
+    // One installs at a time. The coding agents go first, where the person authorized them too: they then download on their
+    // own while the rest installs.
+    const worker = this.startAgreed("worker", Promise.race([this.server.connectSignedIn().then(() => this.agentsStart), sleep(AGENTS_FIRST_MS)]));
+    if (this.mayStart("browser") && listed?.every((listedWorker) => listedWorker.remote)) await this.startAgreed("browser", worker);
+    await worker;
   }
 
-  /** Withdraws what the server was allowed to install and run here; the clients started for it stop. */
+  /** Whether a worker beside the app's, such as one that the person started with otti-worker, runs on this computer and
+   * keeps the account's projects here: the app's would copy every one a second time. */
+  private async anotherKeepsProjectsHere(listed: ListedWorker[]): Promise<boolean> {
+    try {
+      return (await findWorkersOnThisComputer({ origin: this.origin, listed: listed.filter((worker) => !worker.remote && worker.label !== this.workerLabel("worker")) })).length > 0;
+    } catch (error) {
+      log.warn("Can't look for the workers on this computer:", describeError(error));
+      return false;
+    }
+  }
+
+  /** Withdraws what the server may install and run here; the clients started for it stop, and start again only where the
+   * person starts them. */
   async revokeConsent(): Promise<void> {
-    const origin = this.origin;
     await this.stopAll();
-    updateSettings((current) => {
-      delete current.clientConsent[origin];
-      if (current.autoStart[origin]) delete current.autoStart[origin];
-      if (current.stoppedFromAccount[origin]) delete current.stoppedFromAccount[origin];
-    });
+    withdrawConsent(this.origin);
     this.emitStatuses();
   }
 
-  /** The packages `kind` installs at the server's release: what the person allows. */
-  private packageNames(kind: LocalClientKind, release: ClientRelease): string[] {
-    return this.wantedPackages(kind, release).map(({ name }) => name);
-  }
-
-  /** What `kind` installs at the server's release: the front doors and their versions. */
-  private wantedPackages(kind: LocalClientKind, release: ClientRelease): Array<{ name: string; version: string }> {
+  /** What `kind` installs at the server's release: the front doors and their versions. Throws where the server has none. */
+  private offered(kind: LocalClientKind, release: ClientRelease): Array<{ name: string; version: string }> {
     const wanted: Array<{ name: string; version: string }> = [];
     const add = (name: string | null, version: string | null) => {
       if (name && version) wanted.push({ name, version });
@@ -756,6 +772,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       add(release.packages.cli, release.targetVersion);
     } else if (kind === "browser") add(release.packages.browser, release.targetVersion);
     else add(release.packages.connect, release.connectVersion);
+    if (!wanted.length) throw new Error(kind === "connect" ? `This server offers no ${CONNECT_NAME}.` : "This server names no client release.");
     return wanted;
   }
 
@@ -766,8 +783,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    * archives without running any package scripts.
    */
   private async install(kind: LocalClientKind, release: ClientRelease, runtime: BunRuntime, systemOrOwnNode: NodeRuntime): Promise<void> {
-    const wanted = this.wantedPackages(kind, release);
-    if (!wanted.length) throw new Error(kind === "connect" ? `This server offers no ${CONNECT_NAME}.` : "This server names no client release.");
+    const wanted = this.offered(kind, release);
     if (wanted.every(({ name, version }) => this.installedVersion(kind, name) === version)) return;
     const processLog = this.processes.get(kind)!.log;
     const log = (text: string) => processLog.write(text.endsWith("\n") ? text : `${text}\n`);
@@ -796,18 +812,19 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     return binIn(this.prefix(kind), name);
   }
 
-  /** Starts `kind` for the server. `fromPerson`: a click of theirs starts it (in the window, a menu or the tray), which
-   * asks again for what they declined before. `checked`: the caller looked just now at what holds the app's worker's
-   * state (`refusal`), so the start goes ahead at once and answers "installing". */
-  async start(kind: LocalClientKind, options: ClientStartOptions = {}, fromPerson = false, checked = false): Promise<LocalClientStatus> {
-    if (fromPerson) {
-      this.declined.delete(`${this.origin}\u0000${kind}`);
-      // The person's start answers now, and a start the app waited to make is no longer needed.
-      this.waitingToStart.delete(kind);
-    }
+  /** Starts `kind` for the server, and installs it first where it isn't yet. The person's own start is all it takes to let
+   * it in (`allow`). Without that, one that they never started here stays as it is: a page can't install anything by
+   * itself. */
+  async start(kind: LocalClientKind, options: ClientStartOptions = {}, by: StartedBy = {}): Promise<LocalClientStatus> {
+    // The person's start answers now, and a start the app waited to make is no longer needed.
+    if (by.person) this.waitingToStart.delete(kind);
     const process_ = this.processes.get(kind);
     if (!process_) throw new Error("Unknown client.");
     if (this.disposed || unsupportedHere(kind)) return this.status(kind);
+    if (!by.person && !this.letIn(kind)) {
+      log.info(`Not starting the ${kind} for ${this.origin}: nobody has started it on this computer yet, and the page alone can't.`);
+      return this.status(kind);
+    }
     if (process_.launching || process_.adoptedPid) return this.status(kind);
     if (process_.child) {
       // A client that runs but fails to start (its life vest restarting it) is stopped and started afresh.
@@ -819,13 +836,11 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     process_.stoppedFromAccount = null;
     this.rememberStoppedFromAccount(kind, null);
     process_.launching = true;
-    // The answer to a question about it that is open now is this start's, also when it comes before the start needs it.
-    const question = this.asking.get(kind);
     let refused = false;
     try {
       // Another process that holds the app's worker's state answers the start: a second copy of it can't run.
-      refused = isWorkerKind(kind) && !checked && (await this.checkHeld(kind, options.label)) !== null;
-      if (!refused) return await this.launch(kind, process_, options, question);
+      refused = isWorkerKind(kind) && !by.checked && (await this.checkHeld(kind, options.label)) !== null;
+      if (!refused) return await this.launch(kind, process_, options, by.after);
     } finally {
       process_.launching = false;
     }
@@ -1032,7 +1047,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     }
   }
 
-  private async launch(kind: LocalClientKind, process_: ClientProcess, options: ClientStartOptions, question?: Promise<boolean>): Promise<LocalClientStatus> {
+  private async launch(kind: LocalClientKind, process_: ClientProcess, options: ClientStartOptions, after?: Promise<unknown>): Promise<LocalClientStatus> {
     const origin = this.origin;
     const token = this.server.token();
     if (!token) {
@@ -1055,6 +1070,9 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
     let runtime: BunRuntime;
     let node: NodeRuntime | null = null;
     try {
+      if (after) await after;
+      // Called off while it waited.
+      if (process_.stopRequested) throw new Error("Stopped");
       const release = await this.currentRelease(true);
       // Out of reach of the server, a client installed before starts as it is (it updates itself later).
       const installedBefore = this.installedVersion(kind, this.packageOf(kind, null));
@@ -1063,13 +1081,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
         log.info(message);
         process_.log.write(`${new Date().toISOString()} [otti-desktop] ${message}\n`);
       };
-      // The person allows this server, with this registry and these packages, to run code here (asked once).
-      const allowed = release ? await this.consent(kind, origin, release, question) : kind !== "worker" || workerFolderAsked(origin) || null;
-      if (!allowed) {
-        // Cancel is no failure: the client stays as it was, and Start asks again.
-        this.set(kind, { state: installedBefore ? "stopped" : "not-installed", lastError: allowed === null ? "Not allowed on this computer. Click Start to be asked again." : null });
-        return this.status(kind);
-      }
+      if (kind === "worker") await this.settleWorkerFolder(options.label);
+      if (release) this.allow(kind, release);
       runtime = await ensureRuntime(progress);
       // npm installs the verified packages; the worker's keeper opens terminals with Node.js, Octomerge Connect's agents need
       // it, and on Windows the browser's launcher runs on it (`spawnClient`).
@@ -1167,7 +1180,8 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
    * Keeps a sign-in of Octomerge Connect's that the person approved with the app's, in the app's own folder, where
    * `connectFolder` finds it: signing out in the app ends it too (`endConnectSignIn`), and a folder somebody signed in by
    * hand stays theirs. As Octomerge Connect writes it: a file only the person can read, renamed into place. Throws when it
-   * can't be kept, or when Octomerge Connect has a sign-in there by now.
+   * can't be kept, or when Octomerge Connect has a sign-in there by now. The approval was for running their coding agents
+   * here, so Octomerge Connect starts.
    */
   saveConnectSignIn(token: string): void {
     if (!this.wantsConnectSignIn()) throw new Error(`${CONNECT_NAME} doesn't need it any more`);
@@ -1182,6 +1196,7 @@ export class Supervisor extends EventEmitter<{ clients: [LocalClientStatus[]] }>
       fs.rmSync(temporary, { force: true });
       throw error;
     }
+    this.agentsStart = this.startAgreed("connect");
   }
 
   /** The person approved the app without Octomerge Connect: it doesn't start by itself, as it may have been set to before,

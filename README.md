@@ -56,9 +56,10 @@ and open it:
 
 Open the app and choose **Sign in with your browser**: it signs in to Octomerge
 (`https://octomerge.dev`). Your browser asks whether to authorize the app. Choose **Authorize**, and
-the app is signed in, with full access to your account. It never asks for your password itself, and
-its window never holds a web session. The sign-in is
-saved in the computer's shared otti configuration
+the app is signed in, with full access to your account. With **Let my agents work on this
+computer** ticked, as it is at first, the app also starts a worker on this computer ([What the
+clients need](#what-the-clients-need)). It never asks for your password itself, and its window never
+holds a web session. The sign-in is saved in the computer's shared otti configuration
 (`~/.config/otti/config.json`), which `otti`, `otti-worker` and `otti-browser` on the same
 computer use too: if one of them is signed in already, the app uses that sign-in. A sign-in saved
 in the earlier format (`r5d_…`) is exchanged in place for one in the current format (`otti_…`)
@@ -182,13 +183,20 @@ server expects, from the server's package registry, into the app's data folder t
 uses your computer's default state folder, so starting `otti-browser` by hand later finds the same
 browser; the worker keeps its state in a folder of its own (below).
 
-The app asks you before your server installs or runs anything here. When you approve the app together with your coding
-agents for a new account, it asks once: "Let your agents work on this computer?" **Allow** covers three programs from that
-server's package registry: Octomerge Connect, which runs the coding agents you have, the worker, which runs their commands
-and keeps your projects, and the browser client, which opens a Chrome of their own when they need one. All three then start
-with the app. Your agents can then run commands on the computer and use its files, as you can.
-**Not Now** installs nothing, and each can still be started on its own, with a question of its own. Settings → **This
-computer** shows what each server may install, and **Revoke** there stops its clients and withdraws the permission.
+Starting a client installs it, from the package registry of the server you are signed in to. Nothing else asks, so sign in
+only to a server you trust to run programs on your computer. With **Let my agents work on this computer** ticked beside the
+sign-in's button, these start by themselves once you signed in, and from then on with the app:
+
+- **the worker,** which keeps your projects and runs your agents' commands: they can use the computer's files, as you can.
+  It doesn't start beside another worker of yours that keeps your projects here already;
+- **Octomerge Connect,** which runs the coding agents you have, when your browser's page says that it covers them;
+- **the browser client,** which opens a Chrome of your agents' own when they need one, in an account that has no computer
+  yet.
+
+Untick it, and none of them starts until you choose **Start**. A computer that you made a remote gets no such box: it stays
+one. A server's page can't start a client by itself that you never started: that takes a click of yours in the app's window.
+Settings → **This computer** shows what each server installed and turns **Start with the app** off for each client.
+**Revoke** there stops all of a server's clients until you start them again.
 
 - On macOS and Linux, the worker uses Git 2.42 or newer: install Git if your computer doesn't have it.
   On Windows it uses [Git for Windows](https://git-scm.com/download/win), whose Git Bash runs your
@@ -220,9 +228,12 @@ followed by `-desktop` (such as `studio-mac-desktop`), so it is never the same w
 start with `otti-worker`.
 
 On Windows the folder is `%LOCALAPPDATA%\otti`, unless you choose another one, for example on
-another disk: the app names it when it asks whether to install the worker, with **Change Folder…**.
-It has to be on a disk of the computer that is formatted as NTFS or ReFS, and not in a folder that
-OneDrive or a similar program synchronizes.
+another disk: it stands with **Change…** beside what starts the worker for the first time, and in
+Settings → This computer, where you can change it while the worker is stopped. It has to be on a
+disk of the computer that is formatted as NTFS or ReFS, and not in a folder that OneDrive or a
+similar program synchronizes. After a change the worker copies your projects to the new folder, and
+the old one no longer synchronizes: before you delete it, copy what is only there, such as `.env`
+files.
 
 Stopping the worker, with **Stop**, by quitting the app or by signing out, ends the commands and
 terminals it runs, also those it ran before it last started again, after a crash or an update. They
@@ -271,8 +282,7 @@ projects, and runs beside the worker or without it.
 
 Start it in Settings → **This computer**, or under **This computer** in the worker menus, which have
 it once you have a worker on another machine. Its label is this computer's name followed by
-`-remote`, and its state is in `~/.local/share/otti-desktop/remote`. It is the same program as the
-worker, so what you allowed your server for one covers the other, and its commands get what a
+`-remote`, and its state is in `~/.local/share/otti-desktop/remote`. Its commands get what a
 worker's get: your secrets and your account's full access.
 
 ### Staying awake
@@ -332,7 +342,7 @@ starts:
   window shows. You approve that sign-in, as for any new computer: the window shows its code and opens the approval page.
 
 **Start** installs `otti-macos-vm` from the server's package registry, at the newest release there, as the app
-installs the clients: the first time, the app asks you to allow it in the same dialog. It then runs `otti-macos-vm
+installs the clients: the first time, the app asks you in a dialog to allow it. It then runs `otti-macos-vm
 setup`, and the window shows each of its steps with its progress: checking this Mac, downloading and installing macOS,
 starting it once, creating the account, starting the VM, preparing macOS, installing the tools, checking Terminal's
 privacy permissions, signing the worker in and starting it. What setup warns about, such as a permission it couldn't
@@ -513,16 +523,18 @@ source update from a feed on your own computer, for testing.
   (such as signing out of browser sessions or deleting the account) opens in your browser.
 - The app can only reveal local files in their folder, never open them. Downloads go to your
   Downloads folder.
-- A server can't start software on this computer by itself: the first time it starts a client, the
-  app asks in a native dialog (again when its registry or packages change), and Settings can
-  withdraw it. When you cancel, nothing changes, and only a click of yours asks again: a page can't
-  bring the dialog up again by itself. Installs download each package from the registry's own
+- A server's page can't start a client by itself that you never started here: that takes a click or a
+  key press of yours in the app's window, which the page can't make up, or your choice as you signed
+  in. The app can't tell what the page showed you when you clicked, and counts a click for a few
+  seconds, so a server that you sign in to can get its clients installed. Choose only servers that
+  you trust with that. Settings can withdraw it.
+- Installs download each package from the registry's own
   origin, check its SHA-512 against what the server states (the working packages also against the
   release's source revision) and run no package scripts, except a rebuild of the worker's terminal
   library when its prebuilt binary doesn't load on the computer. The front doors' digests are what
   the server reads from its registry, so they are as trustworthy as that registry, as with any npm
-  install of them. `otti-macos-vm` installs the same way, with the same permission; its digests are
-  the registry's own.
+  install of them. `otti-macos-vm` installs the same way, once you allowed it in the app's own dialog;
+  its digests are the registry's own.
 - The web app can't set up a macOS VM: it opens the app's setup window, and only you press Start there. It can ask to
   start and stop the VMs the app lists, and the app asks you in its own dialog before it deletes a VM, turns one off, or
   starts or stops one that is set up for another server. The web app learns that a VM belongs to another server, never

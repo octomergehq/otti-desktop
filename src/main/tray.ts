@@ -12,6 +12,8 @@ export const TRAY_NAME = process.platform === "darwin" ? "menu bar" : "tray";
 export interface TrayActions extends ServerMenuActions {
   startClient(origin: string, kind: LocalClientKind): void;
   stopClient(origin: string, kind: LocalClientKind): void;
+  /** Opens the page of the server's web app with this computer's clients. */
+  showThisComputer(origin: string): void;
   /** Opens a chat of the server (showing that server first when the window shows another). */
   openSession(origin: string, sessionId: string): void;
   newChat(): void;
@@ -133,15 +135,17 @@ export class AppTray {
     // A client whose process is up can be stopped, also while its start fails and its life vest retries.
     const running = state === "running" || state === "starting" || state === "installing" || (status?.pid ?? null) !== null;
     const words = state === "stopped" && status?.stoppedFromAccount ? STOPPED_FROM_ACCOUNT_WORDS[status.stoppedFromAccount] : STATE_WORDS[state];
+    // Before the worker's first start the person can choose the folder for their projects, which the window shows.
+    const folderFirst = status?.folder?.used === false;
     const label = `${title}: ${words}${status?.label && running ? ` (${status.label})` : ""}`;
     return [
       { label, enabled: false },
       running
         ? { label: `Stop ${kind}`, click: () => server && this.actions.stopClient(server.origin, kind) }
         : {
-            label: `Start ${kind}`,
+            label: `Start ${kind}${folderFirst ? "…" : ""}`,
             enabled: !!server?.signedIn && state !== "stopping" && state !== "unavailable",
-            click: () => server && this.actions.startClient(server.origin, kind),
+            click: () => server && (folderFirst ? this.actions.showThisComputer(server.origin) : this.actions.startClient(server.origin, kind)),
           },
     ];
   }

@@ -31,6 +31,8 @@ import { runningWslDistributions, wslBootId, wslLockRuns, wslPath, type WslDistr
 /** A worker of the account as `GET /api/user/workers` lists it: what this computer needs of it. */
 export interface ListedWorker {
   label: string;
+  /** Whether it is a remote, which keeps no projects. */
+  remote: boolean;
   /** Connected, possibly with a late heartbeat (`stale`); a worker past its lease is not. */
   connected: boolean;
   liveness: "connected" | "stale" | "disconnected" | null;
@@ -126,6 +128,7 @@ export function readListedWorkers(body: unknown): ListedWorker[] {
     const liveness = worker.liveness === "connected" || worker.liveness === "stale" || worker.liveness === "disconnected" ? worker.liveness : null;
     workers.push({
       label,
+      remote: !!worker.remote,
       connected: (worker.status === "connected" || worker.live === true) && liveness !== "disconnected",
       liveness,
       hostname: text(identity.hostname) ?? text(hostInfo.hostname),

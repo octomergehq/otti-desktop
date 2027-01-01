@@ -57,12 +57,17 @@
  * - 14: what the app notifies of in the chats, each kind with a switch and one over all of them (capability
  *   "chat-notifications": `AppSettings.chatNotifications`). An app without it notifies only of what a chat asks
  *   (`notifyQuestions`). A "navigate" event may name a message that the chat's agent sent the person, to show in full.
+ * - 15: the app no longer asks before it installs a client. A click or key press of the person's that starts one is
+ *   enough, and without it a page can't start one that they never started here. `signIn` takes what they chose beside its
+ *   button (`SignInOptions`, capability "start-at-sign-in"), and the app itself then starts that, and the coding agents
+ *   they authorized along with it: `startTogether` is gone. On Windows the person can choose the folder of the worker
+ *   (capability "worker-folder": `LocalClientStatus.folder`, `chooseWorkerFolder`).
  *
  * Owners: the main process implements it (src/main/**, src/preload/**); the UIs consume it (the web
  * app, the shell page). Change it only together.
  */
 
-export const BRIDGE_VERSION = 14;
+export const BRIDGE_VERSION = 15;
 
 /** The capabilities this app offers; UIs feature-check against them. */
 export type DesktopCapability =
@@ -90,8 +95,12 @@ export type DesktopCapability =
   | "macos-vms"
   /** `keepAwake` and `setKeepAwake`: whether this computer is kept awake while agents work on it. */
   | "keep-awake"
-  /** `startTogether`. Not on Windows, where Octomerge Connect doesn't run. */
-  | "start-together"
+  /** `signIn`'s options and `LocalClientStatus.startAtSignIn`: whether the person lets their agents work on this computer as
+   * they sign in, which starts its worker. An app without it asks in its own dialog before it installs a client. */
+  | "start-at-sign-in"
+  /** `LocalClientStatus.folder` and `chooseWorkerFolder`: the person can choose where the worker keeps their projects. Only
+   * on Windows. */
+  | "worker-folder"
   /** The browser opens its Chrome when an agent first needs it, not when the browser starts. */
   | "chrome-when-needed"
   /** `AppSettings.chatNotifications`: what the app notifies of in the chats, kind by kind. */
@@ -133,8 +142,8 @@ export interface AppSettings {
   chatNotifications?: ChatNotificationSettings;
   /** Show the count of chats that need the person on the dock or taskbar icon and the tray icon. */
   badge: boolean;
-  /** The servers allowed to install and run clients on this computer (each asked once, in a
-   * native dialog of the app), with the registry and packages allowed. */
+  /** The servers whose clients the person started on this computer, which lets each install and run them here, with the
+   * registry and packages it installs. */
   clientConsent: Array<{ server: string; registry: string; packages: string[] }>;
   /** What opens folders (Open in editor). Absent from apps without the "editor" capability. */
   editor?: EditorSettings;
@@ -287,6 +296,23 @@ export interface LocalClientStatus {
    * (`projects/<slug>/<branch>` in it); null while it runs none (stopped, before its first copy, or where it is
    * a remote, as in an app for Windows until 0.1.17). Absent from apps that predate it. */
   workspace?: string | null;
+  /** The worker's status only (capability "start-at-sign-in"): whether it starts after the next sign-in unless the person
+   * chooses otherwise there. It does until they decide, and then as they last did. Null on a computer that is set up
+   * without it, such as one that they use as a remote alone: the sign-in then asks nothing, and brings back what is set to
+   * start with the app. */
+  startAtSignIn?: boolean | null;
+  /** The worker's status only (capability "worker-folder"): the folder it keeps its copy of the projects in, and whether it
+   * has started there (`used`). Until it has, what starts it shows the folder, so that the person can choose first. */
+  folder?: { path: string; used: boolean };
+}
+
+/** What the person chose beside the sign-in's button. */
+export interface SignInOptions {
+  /** Whether they let their agents work on this computer. Its worker then starts once they are signed in, and with the app
+   * from then on; an account without a computer that keeps its projects gets its agents' browser along with it. That takes
+   * their click or key press, as every first start does. `false`: the app asks for no sign-in of their coding agents, and
+   * nothing that agents use here starts with the app any more. */
+  agentsWorkHere?: boolean;
 }
 
 export interface ClientStartOptions {
@@ -410,15 +436,17 @@ export interface OttiDesktopBridge {
 
   // The server and the sign-in
   account(): Promise<ServerAccount>;
-  /** Switches to another server (an origin); the window then shows that server's UI. */
+  /** Switches to another server (an origin); the window then shows that server's UI. Only the app's own page does: for
+   * another one, the app shows its server picker, as `chooseServer` does. */
   setServer(baseUrl: string): Promise<ServerAccount>;
   /** Shows the app's server picker in the window instead of the page (it lists the servers this computer used, which
    * a server's own web app doesn't learn); keeping the server shows the page's server again. A new install uses the
    * default server, so the picker is for people who mean to use another one. */
   chooseServer(): Promise<void>;
   /** Signs in through the system browser: opens the server's page there, which asks the person, and reports
-   * progress as "sign-in" events. Never signs in inside the app. */
-  signIn(): Promise<SignInState>;
+   * progress as "sign-in" events. Never signs in inside the app. Once signed in, the app starts what `options` say, and
+   * this computer's coding agents where the person authorized them too, and sets each to start with the app. */
+  signIn(options?: SignInOptions): Promise<SignInState>;
   cancelSignIn(): Promise<void>;
   /** Asks in a native dialog, then revokes the sign-in (POST /api/otti/auth/logout) and forgets
    * it; resolves with the account as it is after (still signed in when the person cancelled). */
@@ -426,19 +454,15 @@ export interface OttiDesktopBridge {
 
   // Local clients
   clients(): Promise<LocalClientStatus[]>;
-  /** Starts a client. The app asks the person in its own dialog before a server's first install here. When they cancel,
-   * the client stays as it was, without a `lastError`, and from then on only a start that a click or key press asked for
-   * brings the dialog up again. */
+  /** Starts a client, and installs it first where it isn't yet. One that the person never started here starts only when
+   * their click or key press asked for it; otherwise it stays as it was, without a `lastError`. */
   startClient(kind: LocalClientKind, options?: ClientStartOptions): Promise<LocalClientStatus>;
-  /** Starts Octomerge Connect, the worker and, from bridge 12 on, the browser, so that the person's coding agents can work
-   * on this computer (capability "start-together"). For those that weren't allowed here yet, the app asks the person once;
-   * its answer counts for each as if it had been asked alone. Answers at once with the status of each client it covers, as
-   * `startClient` does. */
-  startTogether(): Promise<LocalClientStatus[]>;
   stopClient(kind: LocalClientKind): Promise<LocalClientStatus>;
-  /** Turned on for a client the person hasn't allowed here yet, it asks them in the same dialog, and stays off when they
-   * cancel. */
+  /** Turning it on for a client that the person never started here takes their click or key press, as its start does. */
   setClientAutoStart(kind: LocalClientKind, autoStart: boolean): Promise<LocalClientStatus>;
+  /** Lets the person choose the folder where the worker keeps their projects, in the app's own dialog, while it doesn't run
+   * (capability "worker-folder"). Resolves with the worker's status, unchanged when they closed the dialog. */
+  chooseWorkerFolder(): Promise<LocalClientStatus>;
   /** The client's recent output (the last lines of its log). */
   clientLog(kind: LocalClientKind): Promise<string>;
 

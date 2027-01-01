@@ -29,13 +29,13 @@ export interface StoredSettings {
   workerLabels: Record<string, string>;
   /** Per server origin: the label of the app's remote where it isn't `<computer name>-remote` (`withWindowsRemotes`). */
   remoteLabels: Record<string, string>;
-  /** Per server origin, on Windows: the folder where the app's worker keeps the projects, once the person was asked
-   * (worker-folder.ts). */
+  /** Per server origin, on Windows: the folder where the app's worker keeps the projects, once the person chose it or the
+   * worker started there (worker-folder.ts). */
   workerFolders: Record<string, string>;
   /** Per server origin: who the sign-in was the last time the server answered (no secrets), so the
    * app shows the person as signed in while the server is out of reach. */
   knownAccounts: Record<string, unknown>;
-  /** Per server origin: the registry and packages the person allowed it to install and run here. */
+  /** Per server origin: what the person lets it install and run here, by its packages, and the registry they come from. */
   clientConsent: Record<string, { registry: string; packages: string[] }>;
   openAtLogin: boolean;
   /** What the app notifies of in the chats: everything, until the person turns some or all of it off. */
@@ -293,19 +293,29 @@ export function updateSettings(change: (current: StoredSettings) => void): Store
   return next;
 }
 
-/** Whether the person allowed `origin` to install and run `packages` here from `registry` (the native dialog that a
- * client's first start, or the macOS VM's setup, shows). A registry that changed is asked about again. */
+/** Whether the person let `origin` install and run `packages` here from `registry`: they started a client that installs
+ * them, or allowed the macOS VM tool in its dialog, which asks again once the registry changed. */
 export function consentCovers(origin: string, registry: string, packages: string[]): boolean {
   const given = settings().clientConsent[origin];
   return !!given && given.registry === registry && packages.every((name) => given.packages.includes(name));
 }
 
-/** Keeps that the person allowed `origin` to install and run `packages` from `registry`, with what they allowed
- * before from the same registry. Settings can withdraw it. */
+/** Keeps that the person lets `origin` install and run `packages` from `registry`, with what they let in before from the
+ * same registry. Settings can withdraw it (`withdrawConsent`). */
 export function rememberConsent(origin: string, registry: string, packages: string[]): void {
   updateSettings((current) => {
     const previous = current.clientConsent[origin];
     const kept = previous && previous.registry === registry ? previous.packages : [];
     current.clientConsent[origin] = { registry, packages: [...new Set([...kept, ...packages])].sort() };
+  });
+}
+
+/** Withdraws what `origin` may install and run here. Its worker doesn't come back with the next sign-in unless the person
+ * chooses it there. */
+export function withdrawConsent(origin: string): void {
+  updateSettings((current) => {
+    delete current.clientConsent[origin];
+    delete current.stoppedFromAccount[origin];
+    current.autoStart[origin] = { worker: false };
   });
 }

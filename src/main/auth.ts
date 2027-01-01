@@ -96,7 +96,7 @@ class SignInFailure extends Error {
 export interface ConnectSignIn {
   /** Whether Octomerge Connect can use one at `origin`: it runs on this system, and isn't signed in there yet. */
   wanted(origin: string): boolean;
-  /** Keeps the approved one where Octomerge Connect reads it when it starts. Throws when it can't. */
+  /** Keeps the approved one where Octomerge Connect reads it, and starts Octomerge Connect. Throws when it can't be kept. */
   save(origin: string, token: string): void;
   /** The person left it out, and approved the app alone. */
   leftOut(origin: string): void;
@@ -432,9 +432,11 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
    * page shows its approval page instead, with a code to compare, and the app polls for the decision.
    * A device sign-in already saved for the server that allows less than Full access is upgraded in place (sent as the
    * start's bearer), so the other clients on this computer keep working with the same credential.
-   * Where Octomerge Connect isn't signed in yet, its sign-in is asked for as well (`ConnectSignIn`).
+   * Where Octomerge Connect isn't signed in yet, its sign-in is asked for as well (`ConnectSignIn`), if it may start here
+   * after it (`withConnect`): the person asked for this one with a click, since a page can't start it by itself, and
+   * didn't say, now or before, that no agents work on this computer.
    */
-  async signIn(): Promise<SignInState> {
+  async signIn(withConnect: boolean): Promise<SignInState> {
     const origin = this.server;
     if (!origin) {
       const failed: SignInState = { state: "failed", reason: "error", message: "Choose a server first." };
@@ -477,8 +479,9 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
       this.signingIn.set(origin, abort.signal);
       await this.swapped(origin);
       const deviceName = defaultClientDeviceName();
+      const connect = withConnect && this.connect.wanted(origin);
       const started =
-        (await this.startInBrowser(origin, deviceName, upgradeToken, abort.signal)) ?? (await this.startWithCode(origin, deviceName, upgradeToken, abort.signal));
+        (await this.startInBrowser(origin, deviceName, connect, upgradeToken, abort.signal)) ?? (await this.startWithCode(origin, deviceName, connect, upgradeToken, abort.signal));
       if (abort.signal.aborted) return this.signInState;
       const waiting: SignInState = {
         state: "waiting",
@@ -515,7 +518,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
 
   /** Starts a sign-in that the person authorizes with one click, in the browser on this computer. Null where that
    * doesn't work: with a server from before it, or where the app can't wait for the answer here. */
-  private async startInBrowser(origin: string, deviceName: string, upgradeToken: string | null, signal: AbortSignal): Promise<StartedSignIn | null> {
+  private async startInBrowser(origin: string, deviceName: string, withConnect: boolean, upgradeToken: string | null, signal: AbortSignal): Promise<StartedSignIn | null> {
     let callback: SignInCallback;
     try {
       callback = await waitForSignInAnswer();
@@ -527,7 +530,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     try {
       const started = await requestJson(`${origin}/api/auth/device/desktop`, {
         method: "POST",
-        body: { deviceName, callback: callback.url, agents: this.connect.wanted(origin) },
+        body: { deviceName, callback: callback.url, agents: withConnect },
         headers: upgradeToken ? { authorization: `Bearer ${upgradeToken}` } : {},
         timeoutMs: 20_000,
         signal,
@@ -538,7 +541,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
         return null;
       }
       const { url, agents, expiresAt, ...app } = startOf<SignInRequest & { url: string; expiresAt: string; agents?: SignInRequest }>(origin, started);
-      return { app, connect: agents ?? null, page: ownPage(origin, url).toString(), userCode: null, expiresAt, callback };
+      return { app, connect: (withConnect && agents) || null, page: ownPage(origin, url).toString(), userCode: null, expiresAt, callback };
     } catch (error) {
       callback.close();
       throw error;
@@ -546,7 +549,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
   }
 
   /** Starts one whose approval page shows a code, for the person to compare with the app's. */
-  private async startWithCode(origin: string, deviceName: string, upgradeToken: string | null, signal: AbortSignal): Promise<StartedSignIn> {
+  private async startWithCode(origin: string, deviceName: string, withConnect: boolean, upgradeToken: string | null, signal: AbortSignal): Promise<StartedSignIn> {
     const started = await requestJson(`${origin}/api/auth/device/start`, {
       method: "POST",
       body: { deviceName, client: DESKTOP_CLIENT_ID, scopes: [...REQUESTED_SCOPES] },
@@ -556,7 +559,7 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     });
     const app = startOf<DeviceStart>(origin, started);
     // After the app's own: a server that takes only so many sign-ins from one address takes that one first.
-    const connect = await this.startConnectSignIn(origin, deviceName, signal);
+    const connect = withConnect ? await this.startConnectSignIn(origin, deviceName, signal) : null;
     return { app, connect, page: approvalPage(origin, app, connect), userCode: app.userCode, expiresAt: app.expiresAt, callback: null };
   }
 
@@ -683,10 +686,8 @@ export class AccountService extends EventEmitter<{ account: [ServerAccount]; "si
     }
   }
 
-  /** Starts Octomerge Connect's sign-in, where it can use one. Null where it can't, or when the server starts none: it
-   * then asks for its own when it starts. */
+  /** Starts Octomerge Connect's sign-in. Null when the server starts none: it then asks for its own when it starts. */
   private async startConnectSignIn(origin: string, deviceName: string, signal: AbortSignal): Promise<DeviceStart | null> {
-    if (!this.connect.wanted(origin)) return null;
     try {
       const started = await requestJson(`${origin}/api/auth/device/start`, {
         method: "POST",

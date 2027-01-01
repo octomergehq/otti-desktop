@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
+import fs from "node:fs";
 import http, { type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
+import os from "node:os";
 
 /** What the browser brought: the half of the device code that completes the sign-in; null when the person refused it. */
 export type SignInAnswer = { code: string | null };
@@ -23,7 +25,8 @@ export interface SignInCallback {
  * answer to an app on the same computer, never to somebody else's.
  *
  * Other programs and pages can reach the port too. Only a request with the random path is answered, and what it brings is
- * worth nothing without the app's own half of the device code, which never leaves the app but to the server.
+ * worth nothing without the app's own half of the device code, which never leaves the app but to the server. Another user
+ * of the computer could bring an answer of their own, and sign the app in to their account (`fromThisUser`).
  */
 export async function waitForSignInAnswer(): Promise<SignInCallback> {
   const path = `/${randomBytes(24).toString("base64url")}`;
@@ -39,7 +42,7 @@ export async function waitForSignInAnswer(): Promise<SignInCallback> {
   const server = http.createServer((request, response) => {
     const { pathname, searchParams } = URL.parse(request.url ?? "", origin) ?? {};
     const code = searchParams?.get("code") || null;
-    if (request.method !== "GET" || `http://${request.headers.host}` !== origin || pathname !== path || (!code && !searchParams?.has("error"))) {
+    if (request.method !== "GET" || `http://${request.headers.host}` !== origin || pathname !== path || (!code && !searchParams?.has("error")) || !fromThisUser(request.socket)) {
       response.writeHead(404, { "cache-control": "no-store", connection: "close" }).end();
       return;
     }
@@ -67,4 +70,29 @@ export async function waitForSignInAnswer(): Promise<SignInCallback> {
     },
     close: () => void server.close(),
   };
+}
+
+/**
+ * Whether a program of the person's own sent the request. Asked on Linux, whose process list shows every user of the
+ * computer the page that the app opened: another one could authorize the sign-in for their own account there and bring the
+ * answer here, and the app's programs would then run for them. The system's table of connections names each one's user, and
+ * only while it is open, as a browser that waits for the answer keeps it; one that is gone already has no ports here any
+ * more. Root's programs count as well: nothing here keeps them out. Not asked in WSL, whose person uses a browser of
+ * Windows', which that table names root's, or not at all.
+ */
+function fromThisUser({ remotePort, localPort }: Socket): boolean {
+  if (process.platform !== "linux" || /microsoft/i.test(os.release())) return true;
+  if (remotePort === undefined || localPort === undefined) return false;
+  const hex = (port: number) => port.toString(16).toUpperCase().padStart(4, "0");
+  const from = `:${hex(remotePort)}`, to = `0100007F:${hex(localPort)}`;
+  let table = "";
+  for (const file of ["/proc/net/tcp", "/proc/net/tcp6"])
+    try {
+      table += fs.readFileSync(file, "utf8");
+    } catch {
+      // A system without it can't say.
+    }
+  if (!table) return true;
+  const connections = table.split("\n").map((line) => line.trim().split(/\s+/)).filter(([, local, remote]) => local?.endsWith(from) && remote?.endsWith(to));
+  return connections.length > 0 && connections.every(([, , , state, , , , user]) => state === "01" && (user === "0" || user === String(process.getuid!())));
 }
